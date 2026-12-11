@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "aether/core/status.hpp"
+
+namespace aether {
+
+struct AddedToken {
+  std::string content;
+  int32_t id = -1;
+  bool special = false;
+};
+
+// Byte-level BPE tokenizer compatible with Hugging Face tokenizer.json (GPT-2 / Llama / Qwen).
+class BpeTokenizer {
+ public:
+  static Result<BpeTokenizer> load_from_json_str(std::string_view json_text);
+  static Result<BpeTokenizer> load_from_file(const std::filesystem::path& path);
+
+  Result<std::vector<int32_t>> encode(std::string_view text) const;
+  Result<std::string> decode(std::span<const int32_t> token_ids,
+                             bool skip_special_tokens = false) const;
+
+  size_t vocab_size() const { return id_to_token_.size(); }
+  int32_t unk_token_id() const { return unk_id_; }
+
+ private:
+  void init_byte_tables();
+  std::vector<std::string> bpe_merge(std::string_view raw_bytes) const;
+
+  std::unordered_map<std::string, int32_t> vocab_;
+  std::unordered_map<int32_t, std::string> id_to_token_;
+  std::unordered_map<std::string, int32_t> merge_ranks_;
+  std::vector<AddedToken> added_tokens_;
+  std::unordered_map<int32_t, bool> special_ids_;
+  int32_t unk_id_ = -1;
+
+  std::string byte_to_utf8_[256];
+  std::unordered_map<uint32_t, uint8_t> codepoint_to_byte_;
+};
+
+}  // namespace aether

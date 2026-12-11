@@ -1,0 +1,391 @@
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "aether/core/dtype.hpp"
+#include "aether/core/sha256.hpp"
+#include "aether/format/gguf.hpp"
+#include "aether/format/json.hpp"
+#include "aether/format/safetensors.hpp"
+#include "aether/model/config.hpp"
+#include "aether/runtime/engine.hpp"
+
+namespace {
+
+std::vector<int32_t> parse_csv_tokens(const std::string& csv) {
+  std::vector<int32_t> out;
+  std::stringstream ss(csv);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    if (!item.empty()) out.push_back(std::stoi(item));
+  }
+  return out;
+}
+
+bool is_gguf_path(const std::filesystem::path& p) {
+  return p.extension() == ".gguf" || p.extension() == ".GGUF";
+}
+
+void print_usage() {
+  std::cout << "Aether CLI (Mashiron Labs) — Phase 1 CPU Reference Engine\n"
+            << "Usage:\n"
+            << "  aether-cli inspect <model_dir_or_file> [--json]\n"
+            << "  aether-cli verify <model_dir_or_file> [--json]\n"
+            << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
+               "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--json]\n"
+            << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
+               "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
+               "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] [--json]\n";
+}
+
+int cmd_inspect(const std::filesystem::path& path, bool as_json) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    std::cerr << "Path does not exist: " << path.string() << "\n";
+    return 1;
+  }
+
+  if (std::filesystem::is_regular_file(path, ec) && is_gguf_path(path)) {
+    auto gf_res = aether::GgufFile::open(path);
+    if (!gf_res) {
+      std::cerr << gf_res.status().to_string() << "\n";
+      return 1;
+    }
+    const auto& gf = *gf_res.value();
+    if (as_json) {
+      std::cout << "{"
+                << "\"format\":\"gguf\","
+                << "\"version\":" << gf.version() << ","
+                << "\"alignment\":" << gf.alignment() << ","
+                << "\"data_offset\":" << gf.data_offset() << ","
+                << "\"file_size\":" << gf.file_size() << ","
+                << "\"kv_count\":" << gf.kv_count() << ","
+                << "\"tensor_count\":" << gf.tensor_count()
+                << "}\n";
+    } else {
+      std::cout << "Format: GGUF v" << gf.version() << "\n"
+                << "File size: " << gf.file_size() << " bytes\n"
+                << "Alignment: " << gf.alignment() << " | Data offset: " << gf.data_offset() << "\n"
+                << "KV entries: " << gf.kv_count() << " | Tensors: " << gf.tensor_count() << "\n";
+    }
+    return 0;
+  }
+
+  auto arch_res = aether::SafetensorsArchive::open(path);
+  if (!arch_res) {
+    std::cerr << arch_res.status().to_string() << "\n";
+    return 1;
+  }
+  const auto& arch = *arch_res.value();
+
+  std::string model_type = "unknown";
+  int32_t layers = 0, hidden = 0, vocab = 0;
+  if (std::filesystem::is_directory(path, ec) && std::filesystem::exists(path / "config.json", ec)) {
+    auto cfg_res = aether::ModelConfig::load_from_file(path / "config.json");
+    if (cfg_res) {
+      model_type = cfg_res.value().model_type;
+      layers = cfg_res.value().num_hidden_layers;
+      hidden = cfg_res.value().hidden_size;
+      vocab = cfg_res.value().vocab_size;
+    }
+  }
+
+  if (as_json) {
+    std::cout << "{"
+              << "\"format\":\"safetensors\","
+              << "\"shards\":" << arch.shard_count() << ","
+              << "\"tensor_count\":" << arch.tensor_count() << ","
+              << "\"model_type\":" << aether::json_escape(model_type) << ","
+              << "\"num_hidden_layers\":" << layers << ","
+              << "\"hidden_size\":" << hidden << ","
+              << "\"vocab_size\":" << vocab
+              << "}\n";
+  } else {
+    std::cout << "Format: Safetensors (" << arch.shard_count() << " shard(s))\n"
+              << "Tensors: " << arch.tensor_count() << "\n"
+              << "Model type: " << model_type << " (layers=" << layers << ", hidden=" << hidden
+              << ", vocab=" << vocab << ")\n";
+  }
+  return 0;
+}
+
+int cmd_verify(const std::filesystem::path& path, bool as_json) {
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(path, ec) && is_gguf_path(path)) {
+    auto gf_res = aether::GgufFile::open(path);
+    if (!gf_res) {
+      std::cerr << gf_res.status().to_string() << "\n";
+      return 1;
+    }
+    auto sha = gf_res.value()->sha256_hex();
+    if (!sha) {
+      std::cerr << sha.status().to_string() << "\n";
+      return 1;
+    }
+    if (as_json) {
+      std::cout << "{\"ok\":true,\"format\":\"gguf\",\"tensors\":" << gf_res.value()->tensor_count()
+                << ",\"sha256\":" << aether::json_escape(sha.value()) << "}\n";
+    } else {
+      std::cout << "Verified GGUF (" << gf_res.value()->tensor_count() << " tensors)\n"
+                << "SHA-256: " << sha.value() << "\n";
+    }
+    return 0;
+  }
+
+  auto arch_res = aether::SafetensorsArchive::open(path);
+  if (!arch_res) {
+    std::cerr << arch_res.status().to_string() << "\n";
+    return 1;
+  }
+  auto res = arch_res.value()->verify_and_checksum();
+  if (!res) {
+    std::cerr << res.status().to_string() << "\n";
+    return 1;
+  }
+  if (as_json) {
+    std::cout << "{\"ok\":true,\"format\":\"safetensors\",\"shards\":[";
+    for (size_t i = 0; i < res.value().size(); ++i) {
+      if (i > 0) std::cout << ",";
+      std::cout << "{\"file\":" << aether::json_escape(res.value()[i].first.filename().string())
+                << ",\"sha256\":" << aether::json_escape(res.value()[i].second) << "}";
+    }
+    std::cout << "]}\n";
+  } else {
+    for (const auto& [shard_p, digest] : res.value()) {
+      std::cout << "OK " << shard_p.filename().string() << "  sha256=" << digest << "\n";
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    print_usage();
+    return 1;
+  }
+
+  const std::string cmd = argv[1];
+  bool as_json = false;
+  for (int i = 2; i < argc; ++i) {
+    if (std::string(argv[i]) == "--json") as_json = true;
+  }
+
+  if (cmd == "inspect") {
+    if (argc < 3) {
+      print_usage();
+      return 1;
+    }
+    return cmd_inspect(std::filesystem::path(argv[2]), as_json);
+  }
+  if (cmd == "verify") {
+    if (argc < 3) {
+      print_usage();
+      return 1;
+    }
+    return cmd_verify(std::filesystem::path(argv[2]), as_json);
+  }
+
+  std::filesystem::path model_dir;
+  std::string prompt;
+  std::string tokens_csv;
+  std::filesystem::path logits_out;
+  bool dump_layer_stats = false;
+  int32_t max_tokens = 32;
+  int32_t top_k = (cmd == "forward") ? 5 : 40;
+  float temp = 0.0f;
+  float top_p = 0.9f;
+  float min_p = 0.0f;
+  float repeat_penalty = 1.0f;
+  uint64_t seed = 42;
+  int32_t ctx = 512;
+  size_t threads = 0;
+
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    auto next_val = [&](const char* flag) -> std::string {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for " << flag << "\n";
+        std::exit(1);
+      }
+      return argv[++i];
+    };
+    if (arg == "--model") model_dir = next_val("--model");
+    else if (arg == "--prompt") prompt = next_val("--prompt");
+    else if (arg == "--tokens") tokens_csv = next_val("--tokens");
+    else if (arg == "--logits-out") logits_out = next_val("--logits-out");
+    else if (arg == "--dump-layer-stats") dump_layer_stats = true;
+    else if (arg == "--max-tokens") max_tokens = std::stoi(next_val("--max-tokens"));
+    else if (arg == "--top-k") top_k = std::stoi(next_val("--top-k"));
+    else if (arg == "--temp") temp = std::stof(next_val("--temp"));
+    else if (arg == "--top-p") top_p = std::stof(next_val("--top-p"));
+    else if (arg == "--min-p") min_p = std::stof(next_val("--min-p"));
+    else if (arg == "--repeat-penalty") repeat_penalty = std::stof(next_val("--repeat-penalty"));
+    else if (arg == "--seed") seed = std::stoull(next_val("--seed"));
+    else if (arg == "--ctx") ctx = std::stoi(next_val("--ctx"));
+    else if (arg == "--threads") threads = static_cast<size_t>(std::stoul(next_val("--threads")));
+    else if (arg == "--json") as_json = true;
+    else {
+      std::cerr << "Unknown option: " << arg << "\n";
+      return 1;
+    }
+  }
+
+  if (model_dir.empty()) {
+    std::cerr << "--model is required\n";
+    return 1;
+  }
+
+  aether::EngineOptions opts;
+  opts.context_limit = ctx;
+  opts.num_threads = threads;
+  auto eng_res = aether::InferenceEngine::load(model_dir, opts);
+  if (!eng_res) {
+    std::cerr << eng_res.status().to_string() << "\n";
+    return 1;
+  }
+  auto& engine = *eng_res.value();
+
+  std::vector<int32_t> input_tokens;
+  if (!tokens_csv.empty()) {
+    input_tokens = parse_csv_tokens(tokens_csv);
+  } else if (!prompt.empty()) {
+    if (!engine.has_tokenizer()) {
+      std::cerr << "Model directory lacks tokenizer.json; pass --tokens instead\n";
+      return 1;
+    }
+    auto enc = engine.tokenizer().encode(prompt);
+    if (!enc) {
+      std::cerr << enc.status().to_string() << "\n";
+      return 1;
+    }
+    input_tokens = std::move(enc.value());
+  } else {
+    std::cerr << "Either --prompt or --tokens must be provided\n";
+    return 1;
+  }
+
+  if (cmd == "forward") {
+    std::vector<aether::LayerStats> stats;
+    auto logits_res = engine.forward(input_tokens, dump_layer_stats ? &stats : nullptr);
+    if (!logits_res) {
+      std::cerr << logits_res.status().to_string() << "\n";
+      return 1;
+    }
+    const auto& logits = logits_res.value();
+    if (!logits_out.empty()) {
+      std::ofstream out(logits_out, std::ios::binary);
+      if (!out) {
+        std::cerr << "Failed to write logits to: " << logits_out.string() << "\n";
+        return 1;
+      }
+      out.write(reinterpret_cast<const char*>(logits.data()),
+                static_cast<std::streamsize>(logits.size() * sizeof(float)));
+    }
+
+    std::vector<int32_t> indices(logits.size());
+    std::iota(indices.begin(), indices.end(), 0);
+    const size_t k = std::min(static_cast<size_t>(std::max(1, top_k)), indices.size());
+    std::partial_sort(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(k),
+                      indices.end(),
+                      [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+
+    if (as_json) {
+      std::cout << "{\"vocab_size\":" << logits.size() << ",\"top_k\":[";
+      for (size_t i = 0; i < k; ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << "{\"id\":" << indices[i] << ",\"logit\":" << std::setprecision(7)
+                  << logits[indices[i]] << "}";
+      }
+      std::cout << "]";
+      if (dump_layer_stats) {
+        std::cout << ",\"layer_stats\":[";
+        for (size_t i = 0; i < stats.size(); ++i) {
+          if (i > 0) std::cout << ",";
+          std::cout << "{\"layer\":" << stats[i].layer_index
+                    << ",\"l2\":" << stats[i].l2_norm
+                    << ",\"min\":" << stats[i].min_val
+                    << ",\"max\":" << stats[i].max_val
+                    << ",\"mean\":" << stats[i].mean_val << "}";
+        }
+        std::cout << "]";
+      }
+      std::cout << "}\n";
+    } else {
+      for (size_t i = 0; i < k; ++i) {
+        std::cout << "top[" << i << "] id=" << indices[i] << " logit=" << logits[indices[i]] << "\n";
+      }
+      if (dump_layer_stats) {
+        for (const auto& ls : stats) {
+          std::cout << "layer=" << ls.layer_index << " l2=" << ls.l2_norm
+                    << " min=" << ls.min_val << " max=" << ls.max_val
+                    << " mean=" << ls.mean_val << "\n";
+        }
+      }
+    }
+    return 0;
+  }
+
+  if (cmd == "generate") {
+    aether::SamplingParams sp;
+    sp.temperature = temp;
+    sp.top_k = top_k;
+    sp.top_p = top_p;
+    sp.min_p = min_p;
+    sp.repeat_penalty = repeat_penalty;
+    sp.seed = seed;
+
+    auto gen_res = engine.generate(input_tokens, max_tokens, sp,
+                                   as_json ? nullptr
+                                           : std::function<void(int32_t, std::string_view)>(
+                                                 [](int32_t id, std::string_view piece) {
+                                                   if (!piece.empty()) std::cout << piece << std::flush;
+                                                   else std::cout << "[" << id << "]" << std::flush;
+                                                 }));
+    if (!gen_res) {
+      std::cerr << gen_res.status().to_string() << "\n";
+      return 1;
+    }
+    const auto& r = gen_res.value();
+    if (as_json) {
+      std::cout << "{"
+                << "\"prompt_tokens\":[";
+      for (size_t i = 0; i < r.prompt_tokens.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << r.prompt_tokens[i];
+      }
+      std::cout << "],\"generated_tokens\":[";
+      for (size_t i = 0; i < r.generated_tokens.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << r.generated_tokens[i];
+      }
+      std::cout << "],\"generated_text\":" << aether::json_escape(r.generated_text)
+                << ",\"prefill_ms\":" << r.prefill_ms
+                << ",\"decode_ms\":" << r.decode_ms
+                << ",\"ttft_ms\":" << r.ttft_ms
+                << ",\"prefill_tok_per_sec\":" << r.prefill_tok_per_sec
+                << ",\"decode_tok_per_sec\":" << r.decode_tok_per_sec
+                << ",\"mapped_model_bytes\":" << r.memory_stats.mapped_model_bytes
+                << ",\"ram_state_bytes\":" << r.memory_stats.ram_state_bytes
+                << "}\n";
+    } else {
+      std::cout << "\n---\n"
+                << "prefill: " << r.prompt_tokens.size() << " tok in " << r.prefill_ms << " ms ("
+                << r.prefill_tok_per_sec << " tok/s)\n"
+                << "decode: " << r.generated_tokens.size() << " tok in " << r.decode_ms << " ms ("
+                << r.decode_tok_per_sec << " tok/s), ttft=" << r.ttft_ms << " ms\n";
+    }
+    return 0;
+  }
+
+  print_usage();
+  return 1;
+}

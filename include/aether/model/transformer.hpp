@@ -1,0 +1,95 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "aether/backend/device.hpp"
+#include "aether/core/status.hpp"
+#include "aether/core/tensor.hpp"
+#include "aether/format/safetensors.hpp"
+#include "aether/model/config.hpp"
+#include "aether/model/sequence_state.hpp"
+
+namespace aether {
+
+struct LayerStats {
+  int32_t layer_index = 0;  // -1 = embedding, 0..N-1 = layers, N = final norm
+  float l2_norm = 0.0f;
+  float min_val = 0.0f;
+  float max_val = 0.0f;
+  float mean_val = 0.0f;
+};
+
+using LayerStatsCallback = std::function<void(const LayerStats&)>;
+
+struct AttentionBlockWeights {
+  TensorView q_proj;
+  TensorView k_proj;
+  TensorView v_proj;
+  TensorView o_proj;
+  std::optional<TensorView> q_bias;
+  std::optional<TensorView> k_bias;
+  std::optional<TensorView> v_bias;
+  std::optional<TensorView> o_bias;
+  std::optional<TensorView> q_norm;  // Qwen3 per-head RMSNorm before RoPE
+  std::optional<TensorView> k_norm;
+};
+
+struct FfnBlockWeights {
+  TensorView gate_proj;
+  TensorView up_proj;
+  TensorView down_proj;
+};
+
+struct TransformerLayerWeights {
+  TensorView input_layernorm;
+  AttentionBlockWeights attn;
+  TensorView post_attention_layernorm;
+  FfnBlockWeights ffn;
+};
+
+class DenseTransformerModel {
+ public:
+  static Result<DenseTransformerModel> load(const ModelConfig& cfg, SafetensorsArchive& archive);
+
+  const ModelConfig& config() const { return cfg_; }
+
+  Status forward_token(Backend& backend, int32_t token_id, int32_t pos, SequenceState& state,
+                       std::span<float> logits_out,
+                       const std::atomic<bool>* cancel_flag = nullptr,
+                       const LayerStatsCallback& stats_cb = nullptr) const;
+
+  Status forward_sequence(Backend& backend, std::span<const int32_t> tokens, SequenceState& state,
+                          std::span<float> final_logits_out,
+                          const std::atomic<bool>* cancel_flag = nullptr,
+                          const LayerStatsCallback& stats_cb = nullptr) const;
+
+ private:
+  struct ScratchBuffers {
+    std::vector<float> x;
+    std::vector<float> xb;
+    std::vector<float> q;
+    std::vector<float> k;
+    std::vector<float> v;
+    std::vector<float> attn_out;
+    std::vector<float> proj_out;
+    std::vector<float> gate;
+    std::vector<float> up;
+    std::vector<float> swiglu_out;
+  };
+
+  void ensure_scratch() const;
+
+  ModelConfig cfg_;
+  TensorView embed_tokens_;
+  TensorView final_norm_;
+  TensorView lm_head_;
+  std::vector<TransformerLayerWeights> layers_;
+  mutable ScratchBuffers scratch_;
+};
+
+}  // namespace aether
