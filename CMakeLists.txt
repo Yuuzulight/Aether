@@ -31,6 +31,8 @@ add_library(aether_core STATIC
   src/backend/cuda_driver.cpp
   src/backend/cuda_backend.cpp
   src/memory/memory_manager.cpp
+  src/memory/direct_io.cpp
+  src/memory/paged_table.cpp
   src/model/config.cpp
   src/model/sequence_state.cpp
   src/model/transformer.cpp
@@ -86,6 +88,7 @@ if(AETHER_BUILD_TESTS)
     test_formats
     test_cpu_ops
     test_cuda_backend
+    test_memory_tiers
     test_moe_hybrid
     test_transformer
     test_tokenizer
