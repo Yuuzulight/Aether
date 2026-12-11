@@ -39,10 +39,11 @@ void print_usage() {
             << "  aether-cli inspect <model_dir_or_file> [--json]\n"
             << "  aether-cli verify <model_dir_or_file> [--json]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
-               "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--json]\n"
+               "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
                "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
-               "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] [--json]\n";
+               "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
+               "[--device auto|cpu|cuda] [--vram-budget-mb 0] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -208,6 +209,8 @@ int main(int argc, char** argv) {
   uint64_t seed = 42;
   int32_t ctx = 512;
   size_t threads = 0;
+  std::string device_str = "auto";
+  uint64_t vram_budget_mb = 0;
 
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -232,6 +235,8 @@ int main(int argc, char** argv) {
     else if (arg == "--seed") seed = std::stoull(next_val("--seed"));
     else if (arg == "--ctx") ctx = std::stoi(next_val("--ctx"));
     else if (arg == "--threads") threads = static_cast<size_t>(std::stoul(next_val("--threads")));
+    else if (arg == "--device") device_str = next_val("--device");
+    else if (arg == "--vram-budget-mb") vram_budget_mb = std::stoull(next_val("--vram-budget-mb"));
     else if (arg == "--json") as_json = true;
     else {
       std::cerr << "Unknown option: " << arg << "\n";
@@ -247,6 +252,14 @@ int main(int argc, char** argv) {
   aether::EngineOptions opts;
   opts.context_limit = ctx;
   opts.num_threads = threads;
+  opts.vram_budget_bytes = vram_budget_mb * 1024ull * 1024ull;
+  if (device_str == "cpu") opts.device = aether::DeviceSelection::Cpu;
+  else if (device_str == "cuda") opts.device = aether::DeviceSelection::Cuda;
+  else if (device_str == "auto") opts.device = aether::DeviceSelection::Auto;
+  else {
+    std::cerr << "Unknown --device value: " << device_str << "\n";
+    return 1;
+  }
   auto eng_res = aether::InferenceEngine::load(model_dir, opts);
   if (!eng_res) {
     std::cerr << eng_res.status().to_string() << "\n";
@@ -368,6 +381,7 @@ int main(int argc, char** argv) {
         std::cout << r.generated_tokens[i];
       }
       std::cout << "],\"generated_text\":" << aether::json_escape(r.generated_text)
+                << ",\"device\":" << aether::json_escape(r.device_name)
                 << ",\"prefill_ms\":" << r.prefill_ms
                 << ",\"decode_ms\":" << r.decode_ms
                 << ",\"ttft_ms\":" << r.ttft_ms
@@ -375,9 +389,11 @@ int main(int argc, char** argv) {
                 << ",\"decode_tok_per_sec\":" << r.decode_tok_per_sec
                 << ",\"mapped_model_bytes\":" << r.memory_stats.mapped_model_bytes
                 << ",\"ram_state_bytes\":" << r.memory_stats.ram_state_bytes
+                << ",\"vram_allocated_bytes\":" << r.memory_stats.vram_allocated_bytes
                 << "}\n";
     } else {
       std::cout << "\n---\n"
+                << "device: " << r.device_name << "\n"
                 << "prefill: " << r.prompt_tokens.size() << " tok in " << r.prefill_ms << " ms ("
                 << r.prefill_tok_per_sec << " tok/s)\n"
                 << "decode: " << r.generated_tokens.size() << " tok in " << r.decode_ms << " ms ("

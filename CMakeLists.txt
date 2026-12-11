@@ -28,6 +28,8 @@ add_library(aether_core STATIC
   src/format/safetensors.cpp
   src/format/gguf.cpp
   src/backend/cpu_backend.cpp
+  src/backend/cuda_driver.cpp
+  src/backend/cuda_backend.cpp
   src/memory/memory_manager.cpp
   src/model/config.cpp
   src/model/sequence_state.cpp
@@ -79,6 +81,7 @@ if(AETHER_BUILD_TESTS)
     test_core
     test_formats
     test_cpu_ops
+    test_cuda_backend
     test_transformer
     test_tokenizer
   )

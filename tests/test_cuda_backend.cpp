@@ -1,0 +1,103 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <vector>
+
+#include "aether/backend/cpu_backend.hpp"
+#include "aether/backend/cuda_backend.hpp"
+#include "aether/core/dtype.hpp"
+
+namespace {
+
+TEST(CudaBackendTest, AllKernelsMatchCpuReference) {
+  if (!aether::CudaDriver::instance().available()) {
+    GTEST_SKIP() << "CUDA driver not available on this host";
+  }
+
+  auto cuda_res = aether::CudaBackend::create(0);
+  ASSERT_TRUE(cuda_res.is_ok()) << cuda_res.status().to_string();
+  auto& cuda = *cuda_res.value();
+  aether::CpuBackend cpu(2);
+
+  const auto info = cuda.device_info();
+  EXPECT_EQ(info.type, aether::DeviceType::Cuda);
+  EXPECT_GT(info.total_memory_bytes, 0u);
+
+  // 1. RMSNorm (F32 & BF16)
+  {
+    std::vector<float> x = {1.0f, -2.0f, 3.0f, -4.0f, 0.5f, 1.5f, -0.25f, 2.0f};
+    auto wf32 = aether::Tensor::from_f32({8}, std::vector<float>{1, 0.5f, 2, 1, 1.5f, 0.25f, 1, 2});
+    ASSERT_TRUE(wf32.is_ok());
+    std::vector<float> out_cpu(8), out_gpu(8);
+    ASSERT_TRUE(cpu.rms_norm(out_cpu, x, wf32.value().as_view(), 1e-6).is_ok());
+    ASSERT_TRUE(cuda.rms_norm(out_gpu, x, wf32.value().as_view(), 1e-6).is_ok());
+    for (size_t i = 0; i < 8; ++i) {
+      EXPECT_NEAR(out_gpu[i], out_cpu[i], 1e-5f);
+    }
+  }
+
+  // 2. Split-half RoPE
+  {
+    std::vector<float> v_cpu = {1, 2, 3, 4, -1, 0.5f, 2.5f, -3.0f};
+    std::vector<float> v_gpu = v_cpu;
+    ASSERT_TRUE(cpu.rope_inplace(v_cpu, 2, 4, 7, 1000000.0).is_ok());
+    ASSERT_TRUE(cuda.rope_inplace(v_gpu, 2, 4, 7, 1000000.0).is_ok());
+    for (size_t i = 0; i < v_cpu.size(); ++i) {
+      EXPECT_NEAR(v_gpu[i], v_cpu[i], 1e-5f);
+    }
+  }
+
+  // 3. MatVec F32, BF16, F16
+  {
+    const std::vector<float> x = {1.0f, -0.5f, 2.0f, 0.25f, -1.5f, 0.75f};
+    const std::vector<float> w_vals = {
+        0.5f, -1.0f, 2.0f, 0.25f, 1.5f, -0.5f,
+        -0.25f, 0.5f, 1.0f, -2.0f, 0.75f, 1.25f,
+        1.5f, 0.25f, -0.5f, 0.5f, -1.0f, 2.0f,
+    };
+    auto wf32 = aether::Tensor::from_f32({3, 6}, w_vals);
+    auto wbf16 = aether::Tensor::zeros({3, 6}, aether::DType::BF16);
+    auto wf16 = aether::Tensor::zeros({3, 6}, aether::DType::F16);
+    auto* pbf = reinterpret_cast<uint16_t*>(wbf16.value().raw_bytes().data());
+    auto* p16 = reinterpret_cast<uint16_t*>(wf16.value().raw_bytes().data());
+    for (size_t i = 0; i < w_vals.size(); ++i) {
+      pbf[i] = aether::f32_to_bf16(w_vals[i]);
+      p16[i] = aether::f32_to_f16(w_vals[i]);
+    }
+    std::vector<float> oc(3), og(3);
+    ASSERT_TRUE(cpu.matvec(oc, wf32.value().as_view(), x).is_ok());
+    ASSERT_TRUE(cuda.matvec(og, wf32.value().as_view(), x).is_ok());
+    for (int i = 0; i < 3; ++i) EXPECT_NEAR(og[i], oc[i], 1e-5f);
+
+    ASSERT_TRUE(cpu.matvec(oc, wbf16.value().as_view(), x).is_ok());
+    ASSERT_TRUE(cuda.matvec(og, wbf16.value().as_view(), x).is_ok());
+    for (int i = 0; i < 3; ++i) EXPECT_NEAR(og[i], oc[i], 1e-4f);
+
+    ASSERT_TRUE(cpu.matvec(oc, wf16.value().as_view(), x).is_ok());
+    ASSERT_TRUE(cuda.matvec(og, wf16.value().as_view(), x).is_ok());
+    for (int i = 0; i < 3; ++i) EXPECT_NEAR(og[i], oc[i], 1e-4f);
+  }
+
+  // 4. SwiGLU
+  {
+    std::vector<float> g = {-2.0f, 0.0f, 1.5f, 3.0f};
+    std::vector<float> u = {0.5f, -1.0f, 2.0f, -0.5f};
+    std::vector<float> oc(4), og(4);
+    ASSERT_TRUE(cpu.swiglu(oc, g, u).is_ok());
+    ASSERT_TRUE(cuda.swiglu(og, g, u).is_ok());
+    for (int i = 0; i < 4; ++i) EXPECT_NEAR(og[i], oc[i], 1e-4f);
+  }
+
+  // 5. GQA Attention
+  {
+    std::vector<float> q = {1.0f, 0.5f, -0.25f, 1.0f, 0.0f, 1.0f, 0.5f, -0.5f};
+    std::vector<float> k = {1.0f, 0.0f, 0.5f, 0.5f, -0.5f, 1.0f, 0.25f, -0.25f};
+    std::vector<float> v = {10, 20, 30, 40, 50, 60, 70, 80};
+    std::vector<float> oc(8), og(8);
+    ASSERT_TRUE(cpu.gqa_attention(oc, q, k, v, 4, 2, 2, 2).is_ok());
+    ASSERT_TRUE(cuda.gqa_attention(og, q, k, v, 4, 2, 2, 2).is_ok());
+    for (int i = 0; i < 8; ++i) EXPECT_NEAR(og[i], oc[i], 1e-3f);
+  }
+}
+
+}  // namespace

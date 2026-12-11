@@ -37,7 +37,33 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
   }
 
   engine->memory_manager_.record_mapped_model(engine->archive_->total_mapped_bytes());
+
+  const bool want_cuda =
+      (options.device == DeviceSelection::Cuda) || (options.device == DeviceSelection::Auto);
+  if (want_cuda) {
+    auto cb = CudaBackend::create(0);
+    if (cb) {
+      auto runner = CudaModelRunner::create(*cb.value(), engine->config_, *engine->archive_,
+                                            std::max(1, options.context_limit),
+                                            options.vram_budget_bytes);
+      if (runner) {
+        engine->cuda_backend_ = std::move(cb.value());
+        engine->cuda_runner_ = std::move(runner.value());
+        engine->memory_manager_.record_vram_allocation(engine->cuda_runner_->allocated_vram_bytes());
+      } else if (options.device == DeviceSelection::Cuda) {
+        return runner.status();
+      }
+    } else if (options.device == DeviceSelection::Cuda) {
+      return cb.status();
+    }
+  }
+
   return engine;
+}
+
+std::string InferenceEngine::active_device_name() const {
+  if (cuda_backend_ && cuda_runner_) return cuda_backend_->device_info().name;
+  return backend_->device_info().name;
 }
 
 Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> prompt_tokens,
@@ -46,13 +72,24 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
   if (prompt_tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "forward requires non-empty prompt_tokens");
   }
+
+  std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
+  if (cuda_runner_ && !layer_stats_out) {
+    if (static_cast<int32_t>(prompt_tokens.size()) > cuda_runner_->max_seq_len()) {
+      return Status::err(ErrorCode::BoundsError, "Prompt exceeds CUDA runner context_limit");
+    }
+    cuda_runner_->reset_kv();
+    Status st = cuda_runner_->forward_sequence(prompt_tokens, logits, cancel_flag);
+    if (!st) return st;
+    return logits;
+  }
+
   const int32_t needed_ctx = std::max(options_.context_limit, static_cast<int32_t>(prompt_tokens.size()));
   auto state_res = SequenceState::create_dense_kv(config_, needed_ctx);
   if (!state_res) return state_res.status();
   SequenceState state = std::move(state_res.value());
   memory_manager_.record_ram_state(state.total_byte_size());
 
-  std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
   LayerStatsCallback cb = nullptr;
   if (layer_stats_out) {
     layer_stats_out->clear();
@@ -77,20 +114,30 @@ Result<GenerationResult> InferenceEngine::generate(
 
   const int32_t total_needed =
       static_cast<int32_t>(prompt_tokens.size()) + std::max(1, max_new_tokens);
-  const int32_t ctx_cap = std::max(options_.context_limit, total_needed);
-  auto state_res = SequenceState::create_dense_kv(config_, ctx_cap);
-  if (!state_res) return state_res.status();
-  SequenceState state = std::move(state_res.value());
-  memory_manager_.record_ram_state(state.total_byte_size());
+  const bool use_cuda = cuda_runner_ && total_needed <= cuda_runner_->max_seq_len();
+
+  std::unique_ptr<SequenceState> cpu_state;
+  if (use_cuda) {
+    cuda_runner_->reset_kv();
+  } else {
+    const int32_t ctx_cap = std::max(options_.context_limit, total_needed);
+    auto state_res = SequenceState::create_dense_kv(config_, ctx_cap);
+    if (!state_res) return state_res.status();
+    cpu_state = std::make_unique<SequenceState>(std::move(state_res.value()));
+    memory_manager_.record_ram_state(cpu_state->total_byte_size());
+  }
 
   GenerationResult res;
   res.prompt_tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
+  res.device_name = use_cuda ? cuda_backend_->device_info().name : backend_->device_info().name;
 
   std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
   Sampler sampler(sampling);
 
   const auto t_start = std::chrono::steady_clock::now();
-  Status st = model_.forward_sequence(*backend_, prompt_tokens, state, logits, cancel_flag);
+  Status st = use_cuda
+                  ? cuda_runner_->forward_sequence(prompt_tokens, logits, cancel_flag)
+                  : model_.forward_sequence(*backend_, prompt_tokens, *cpu_state, logits, cancel_flag);
   if (!st) return st;
   const auto t_prefill_done = std::chrono::steady_clock::now();
   res.prefill_ms =
@@ -127,8 +174,11 @@ Result<GenerationResult> InferenceEngine::generate(
 
     if (config_.is_eos(next_tok)) break;
     if (step + 1 < max_new_tokens) {
-      const int32_t pos = state.seq_len();
-      st = model_.forward_token(*backend_, next_tok, pos, state, logits, cancel_flag);
+      if (use_cuda) {
+        st = cuda_runner_->forward_token(next_tok, cuda_runner_->seq_len(), logits, cancel_flag);
+      } else {
+        st = model_.forward_token(*backend_, next_tok, cpu_state->seq_len(), *cpu_state, logits, cancel_flag);
+      }
       if (!st) return st;
     }
   }

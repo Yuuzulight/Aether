@@ -1,0 +1,158 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "aether/backend/cuda_driver.hpp"
+#include "aether/backend/device.hpp"
+#include "aether/core/status.hpp"
+#include "aether/format/safetensors.hpp"
+#include "aether/model/config.hpp"
+#include "aether/model/transformer.hpp"
+
+namespace aether {
+
+// Real CUDA Backend using the CUDA Driver API + PTX JIT (runs without nvcc/cudart).
+class CudaBackend final : public Backend {
+ public:
+  static Result<std::unique_ptr<CudaBackend>> create(int device_ordinal = 0);
+  ~CudaBackend() override;
+
+  CudaBackend(const CudaBackend&) = delete;
+  CudaBackend& operator=(const CudaBackend&) = delete;
+
+  DeviceType device_type() const override { return DeviceType::Cuda; }
+  DeviceInfo device_info() const override;
+
+  Status rms_norm(std::span<float> out, std::span<const float> x,
+                  const TensorView& weight, double eps) override;
+
+  Status rope_inplace(std::span<float> vec, int32_t num_heads, int32_t head_dim,
+                      int32_t pos, double rope_theta) override;
+
+  Status matvec(std::span<float> out, const TensorView& weight,
+                std::span<const float> x) override;
+
+  Status add_inplace(std::span<float> dst, std::span<const float> src) override;
+  Status add_bias_inplace(std::span<float> dst, const TensorView& bias) override;
+
+  Status swiglu(std::span<float> out, std::span<const float> gate,
+                std::span<const float> up) override;
+
+  Status gqa_attention(std::span<float> out, std::span<const float> q,
+                       std::span<const float> k_cache, std::span<const float> v_cache,
+                       int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
+                       int32_t seq_len) override;
+
+  Status embed_lookup(std::span<float> out, const TensorView& embed_weight,
+                      int32_t token_id) override;
+
+  Status synchronize() override;
+
+  // Low-level GPU helpers used by CudaModelRunner & Phase 4 PagedTensorTable.
+  CuContext context() const { return ctx_; }
+  CuStream stream() const { return stream_; }
+  Result<CuDevicePtr> upload_bytes(const void* data, size_t bytes);
+  Status free_device(CuDevicePtr ptr);
+
+  Status launch_rms_norm(CuDevicePtr d_out, CuDevicePtr d_x, CuDevicePtr d_w, DType w_dtype,
+                         uint32_t num_vecs, uint32_t n, double eps);
+  Status launch_rope_inplace(CuDevicePtr d_vec, CuDevicePtr d_cs_row,
+                             uint32_t num_heads, uint32_t head_dim);
+  Status launch_matvec(CuDevicePtr d_out, CuDevicePtr d_w, DType w_dtype,
+                       CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
+  Status launch_matvec_quant(CuDevicePtr d_out, CuDevicePtr d_w, bool is_aq4,
+                             CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
+  Status launch_add_inplace(CuDevicePtr d_dst, CuDevicePtr d_src, uint32_t n);
+  Status launch_add_bias_inplace(CuDevicePtr d_dst, CuDevicePtr d_bias, DType b_dtype, uint32_t n);
+  Status launch_swiglu(CuDevicePtr d_out, CuDevicePtr d_gate, CuDevicePtr d_up, uint32_t n);
+  Status launch_embed_lookup(CuDevicePtr d_out, CuDevicePtr d_tbl, DType t_dtype,
+                             uint32_t row, uint32_t n);
+  Status launch_gqa_attention(CuDevicePtr d_out, CuDevicePtr d_q, CuDevicePtr d_k, CuDevicePtr d_v,
+                              CuDevicePtr d_scores, uint32_t scores_stride,
+                              uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
+                              uint32_t seq_len, float scale);
+
+ private:
+  CudaBackend() = default;
+
+  int ordinal_ = 0;
+  CudaDeviceProps props_{};
+  CuContext ctx_ = nullptr;
+  CuStream stream_ = nullptr;
+  CuModule mod_ = nullptr;
+
+  CuFunction fn_rms_f32_ = nullptr, fn_rms_bf16_ = nullptr, fn_rms_f16_ = nullptr;
+  CuFunction fn_rope_f32_ = nullptr;
+  CuFunction fn_mv_f32_ = nullptr, fn_mv_bf16_ = nullptr, fn_mv_f16_ = nullptr;
+  CuFunction fn_mv_aq8_ = nullptr, fn_mv_aq4_ = nullptr;
+  CuFunction fn_add_f32_ = nullptr, fn_bias_bf16_ = nullptr, fn_bias_f16_ = nullptr;
+  CuFunction fn_swiglu_f32_ = nullptr;
+  CuFunction fn_emb_f32_ = nullptr, fn_emb_bf16_ = nullptr, fn_emb_f16_ = nullptr;
+  CuFunction fn_gqa_f32_ = nullptr;
+};
+
+// GPU-resident transformer execution runner keeping weights, KV cache, RoPE table, and scratch
+// buffers in VRAM across decode steps (zero intermediate host copies).
+class CudaModelRunner {
+ public:
+  static Result<std::unique_ptr<CudaModelRunner>> create(
+      CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
+      int32_t max_seq_len, uint64_t vram_budget_bytes = 0);
+  ~CudaModelRunner();
+
+  CudaModelRunner(const CudaModelRunner&) = delete;
+  CudaModelRunner& operator=(const CudaModelRunner&) = delete;
+
+  void reset_kv();
+  int32_t seq_len() const { return seq_len_; }
+  int32_t max_seq_len() const { return max_seq_len_; }
+  uint64_t allocated_vram_bytes() const { return total_vram_bytes_; }
+
+  Status forward_token(int32_t token_id, int32_t pos, std::span<float> logits_out,
+                       const std::atomic<bool>* cancel_flag = nullptr);
+  Status forward_sequence(std::span<const int32_t> tokens, std::span<float> final_logits_out,
+                          const std::atomic<bool>* cancel_flag = nullptr);
+
+ private:
+  CudaModelRunner() = default;
+  struct GpuTensor {
+    CuDevicePtr ptr = 0;
+    DType dtype = DType::F32;
+    size_t bytes = 0;
+  };
+  struct GpuLayer {
+    GpuTensor in_ln, q_proj, k_proj, v_proj, o_proj;
+    GpuTensor q_bias, k_bias, v_bias, o_bias;
+    GpuTensor q_norm, k_norm;
+    GpuTensor post_ln, gate_proj, up_proj, down_proj;
+    CuDevicePtr k_cache = 0;
+    CuDevicePtr v_cache = 0;
+  };
+
+  Result<GpuTensor> upload_tensor(SafetensorsArchive& archive, const std::string& name, bool required);
+  void release_all();
+
+  CudaBackend* backend_ = nullptr;
+  ModelConfig cfg_{};
+  int32_t max_seq_len_ = 0;
+  int32_t seq_len_ = 0;
+  uint64_t total_vram_bytes_ = 0;
+  uint64_t kv_bytes_ = 0;
+
+  GpuTensor embed_tokens_, final_norm_, lm_head_;
+  bool tied_lm_head_ = false;
+  std::vector<GpuLayer> layers_;
+
+  CuDevicePtr d_rope_cs_ = 0;
+  CuDevicePtr d_x_ = 0, d_xb_ = 0, d_q_ = 0, d_k_ = 0, d_v_ = 0;
+  CuDevicePtr d_attn_out_ = 0, d_proj_out_ = 0, d_gate_ = 0, d_up_ = 0, d_swi_ = 0;
+  CuDevicePtr d_logits_ = 0, d_scores_ = 0;
+  std::vector<CuDevicePtr> owned_allocs_;
+};
+
+}  // namespace aether

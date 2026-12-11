@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "aether/backend/cpu_backend.hpp"
+#include "aether/backend/cuda_backend.hpp"
 #include "aether/core/status.hpp"
 #include "aether/format/safetensors.hpp"
 #include "aether/memory/memory_manager.hpp"
@@ -22,15 +23,24 @@
 
 namespace aether {
 
+enum class DeviceSelection {
+  Auto = 0,
+  Cpu,
+  Cuda,
+};
+
 struct EngineOptions {
   int32_t context_limit = 2048;
   size_t num_threads = 0;  // 0 = hardware concurrency
+  DeviceSelection device = DeviceSelection::Auto;
+  uint64_t vram_budget_bytes = 0;  // 0 = no explicit cap
 };
 
 struct GenerationResult {
   std::vector<int32_t> prompt_tokens;
   std::vector<int32_t> generated_tokens;
   std::string generated_text;
+  std::string device_name;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
   double ttft_ms = 0.0;
@@ -49,6 +59,8 @@ class InferenceEngine {
   const BpeTokenizer& tokenizer() const { return *tokenizer_; }
   const MemoryManager& memory_manager() const { return memory_manager_; }
   const CpuBackend& backend() const { return *backend_; }
+  bool using_cuda() const { return cuda_runner_ != nullptr; }
+  std::string active_device_name() const;
 
   Result<std::vector<float>> forward(std::span<const int32_t> prompt_tokens,
                                      std::vector<LayerStats>* layer_stats_out = nullptr,
@@ -65,6 +77,8 @@ class InferenceEngine {
   ModelConfig config_;
   std::unique_ptr<SafetensorsArchive> archive_;
   std::unique_ptr<CpuBackend> backend_;
+  std::unique_ptr<CudaBackend> cuda_backend_;
+  std::unique_ptr<CudaModelRunner> cuda_runner_;
   DenseTransformerModel model_;
   std::optional<BpeTokenizer> tokenizer_;
   MemoryManager memory_manager_;
