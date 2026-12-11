@@ -1,0 +1,89 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(aether VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(AETHER_BUILD_TESTS "Build Aether GoogleTest unit tests" ON)
+option(AETHER_BUILD_CLI "Build aether-cli executable" ON)
+set(AETHER_GTEST_SOURCE_DIR "" CACHE PATH "Optional local path to GoogleTest source directory for offline builds")
+
+if(MSVC)
+  add_compile_options(/W4 /EHsc /bigobj /utf-8)
+  add_compile_options($<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/arch:AVX2>)
+else()
+  add_compile_options(-Wall -Wextra -Wpedantic)
+  add_compile_options($<$<CONFIG:Release>:-O3>)
+endif()
+
+add_library(aether_core STATIC
+  src/core/dtype.cpp
+  src/core/tensor.cpp
+  src/core/thread_pool.cpp
+  src/core/sha256.cpp
+  src/format/json.cpp
+  src/format/mmap_file.cpp
+  src/format/safetensors.cpp
+  src/format/gguf.cpp
+  src/backend/cpu_backend.cpp
+  src/memory/memory_manager.cpp
+  src/model/config.cpp
+  src/model/sequence_state.cpp
+  src/model/transformer.cpp
+  src/model/sampler.cpp
+  src/tokenizer/bpe_tokenizer.cpp
+  src/runtime/engine.cpp
+)
+
+target_include_directories(aether_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+if(UNIX AND NOT APPLE)
+  find_package(Threads REQUIRED)
+  target_link_libraries(aether_core PUBLIC Threads::Threads)
+elseif(APPLE)
+  find_package(Threads REQUIRED)
+  target_link_libraries(aether_core PUBLIC Threads::Threads)
+endif()
+
+if(AETHER_BUILD_CLI)
+  add_executable(aether-cli src/cli/main.cpp)
+  target_link_libraries(aether-cli PRIVATE aether_core)
+endif()
+
+if(AETHER_BUILD_TESTS)
+  enable_testing()
+  if(AETHER_GTEST_SOURCE_DIR AND EXISTS "${AETHER_GTEST_SOURCE_DIR}/CMakeLists.txt")
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    add_subdirectory("${AETHER_GTEST_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/googletest-local" EXCLUDE_FROM_ALL)
+  else()
+    find_package(GTest QUIET)
+    if(NOT GTest_FOUND)
+      include(FetchContent)
+      set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+      FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      )
+      FetchContent_MakeAvailable(googletest)
+    endif()
+  endif()
+
+  include(GoogleTest)
+
+  foreach(test_name IN ITEMS
+    test_core
+    test_formats
+    test_cpu_ops
+    test_transformer
+    test_tokenizer
+  )
+    add_executable(${test_name} tests/${test_name}.cpp)
+    target_link_libraries(${test_name} PRIVATE aether_core GTest::gtest_main)
+    gtest_discover_tests(${test_name})
+  endforeach()
+endif()
