@@ -58,6 +58,10 @@ class InferenceEngine {
   bool has_tokenizer() const { return tokenizer_.has_value(); }
   const BpeTokenizer& tokenizer() const { return *tokenizer_; }
   const MemoryManager& memory_manager() const { return memory_manager_; }
+  void set_tier_budget(TierBudget budget) {
+    memory_manager_.set_budget(budget);
+    options_.vram_budget_bytes = budget.vram_bytes;
+  }
   const CpuBackend& backend() const { return *backend_; }
   bool using_cuda() const { return cuda_runner_ != nullptr; }
   std::string active_device_name() const;

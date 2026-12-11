@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -7,6 +9,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "aether/core/dtype.hpp"
@@ -18,8 +21,12 @@
 #include "aether/quant/compiler.hpp"
 #include "aether/runtime/engine.hpp"
 #include "aether/scheduler/schedulers.hpp"
+#include "aether/server/http_server.hpp"
 
 namespace {
+
+std::atomic<bool> g_serve_stop{false};
+void on_serve_signal(int) { g_serve_stop.store(true, std::memory_order_release); }
 
 std::vector<int32_t> parse_csv_tokens(const std::string& csv) {
   std::vector<int32_t> out;
@@ -42,6 +49,7 @@ void print_usage() {
             << "  aether-cli verify <model_dir_or_file> [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
+            << "  aether-cli serve [--model <dir>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda] [--ctx 2048] [--threads 0] [--vram-budget-mb 0]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
                "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
@@ -277,6 +285,59 @@ int main(int argc, char** argv) {
                 << rep.original_bytes << " -> " << rep.quantized_bytes << " bytes, "
                 << rep.avg_bits_per_weight << " bpw)\n";
     }
+    return 0;
+  }
+
+  if (cmd == "serve") {
+    aether::ServerConfig scfg;
+#ifdef _WIN32
+    char* env_buf = nullptr;
+    size_t env_len = 0;
+    if (_dupenv_s(&env_buf, &env_len, "AETHER_API_KEY") == 0 && env_buf) {
+      scfg.api_key = env_buf;
+      std::free(env_buf);
+    }
+#else
+    if (const char* env_key = std::getenv("AETHER_API_KEY")) scfg.api_key = env_key;
+#endif
+    for (int i = 2; i < argc; ++i) {
+      const std::string arg = argv[i];
+      auto nv = [&](const char* f) -> std::string {
+        if (i + 1 >= argc) { std::cerr << "Missing value for " << f << "\n"; std::exit(1); }
+        return argv[++i];
+      };
+      if (arg == "--model") scfg.model_path = nv("--model");
+      else if (arg == "--models-dir") scfg.models_dir = nv("--models-dir");
+      else if (arg == "--host") scfg.host = nv("--host");
+      else if (arg == "--port") scfg.port = static_cast<uint16_t>(std::stoi(nv("--port")));
+      else if (arg == "--api-key") scfg.api_key = nv("--api-key");
+      else if (arg == "--model-id") scfg.model_id = nv("--model-id");
+      else if (arg == "--ctx") scfg.engine_options.context_limit = std::stoi(nv("--ctx"));
+      else if (arg == "--threads") scfg.engine_options.num_threads = std::stoull(nv("--threads"));
+      else if (arg == "--vram-budget-mb") {
+        scfg.engine_options.vram_budget_bytes = std::stoull(nv("--vram-budget-mb")) * 1024ull * 1024ull;
+      } else if (arg == "--device") {
+        const std::string d = nv("--device");
+        if (d == "cpu") scfg.engine_options.device = aether::DeviceSelection::Cpu;
+        else if (d == "cuda") scfg.engine_options.device = aether::DeviceSelection::Cuda;
+        else scfg.engine_options.device = aether::DeviceSelection::Auto;
+      }
+    }
+    aether::HttpServer srv(std::move(scfg));
+    auto st = srv.start();
+    if (!st) {
+      std::cerr << st.to_string() << "\n";
+      return 1;
+    }
+    g_serve_stop.store(false, std::memory_order_release);
+    std::signal(SIGINT, on_serve_signal);
+    std::signal(SIGTERM, on_serve_signal);
+    std::cout << "{\"status\":\"listening\",\"host\":" << aether::json_escape(srv.config().host)
+              << ",\"port\":" << srv.bound_port() << "}" << std::endl;
+    while (!g_serve_stop.load(std::memory_order_acquire) && srv.is_running()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    srv.stop();
     return 0;
   }
 

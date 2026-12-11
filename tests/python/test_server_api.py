@@ -1,0 +1,319 @@
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _find_cli() -> Path:
+    root = Path(__file__).resolve().parents[2]
+    candidates = [
+        root / "build" / "Release" / "aether-cli.exe",
+        root / "build" / "aether-cli",
+        root / "build" / "Release" / "aether-cli",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    pytest.skip("aether-cli binary not built")
+
+
+def _write_mini_model(model_dir: Path) -> None:
+    model_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(7)
+    vocab = 264
+    hidden = 16
+    inter = 32
+    heads = 2
+    kv_heads = 2
+    head_dim = 8
+
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("\xa1"), ord("\xac") + 1)) + list(range(ord("\xae"), ord("\xff") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    base_vocab = {chr(c): idx for idx, c in enumerate(cs)}
+    base_vocab["<|im_start|>"] = 256
+    base_vocab["<|im_end|>"] = 257
+    base_vocab["<|endoftext|>"] = 258
+    base_vocab["he"] = 259
+    base_vocab["llo"] = 260
+    base_vocab["hello"] = 261
+
+    config = {
+        "model_type": "qwen3",
+        "vocab_size": vocab,
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_hidden_layers": 1,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "max_position_embeddings": 128,
+        "tie_word_embeddings": True,
+        "eos_token_id": 258,
+    }
+    (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    tokenizer = {
+        "model": {"type": "BPE", "vocab": base_vocab, "merges": ["h e", "he llo"]},
+        "added_tokens": [
+            {"id": 256, "content": "<|im_start|>", "special": True},
+            {"id": 257, "content": "<|im_end|>", "special": True},
+            {"id": 258, "content": "<|endoftext|>", "special": True},
+        ],
+    }
+    (model_dir / "tokenizer.json").write_text(json.dumps(tokenizer), encoding="utf-8")
+
+    tensors = {
+        "model.embed_tokens.weight": (rng.normal(0, 0.1, (vocab, hidden))).astype(np.float32),
+        "model.layers.0.input_layernorm.weight": np.ones((hidden,), dtype=np.float32),
+        "model.layers.0.post_attention_layernorm.weight": np.ones((hidden,), dtype=np.float32),
+        "model.layers.0.self_attn.q_proj.weight": (rng.normal(0, 0.1, (heads * head_dim, hidden))).astype(np.float32),
+        "model.layers.0.self_attn.k_proj.weight": (rng.normal(0, 0.1, (kv_heads * head_dim, hidden))).astype(np.float32),
+        "model.layers.0.self_attn.v_proj.weight": (rng.normal(0, 0.1, (kv_heads * head_dim, hidden))).astype(np.float32),
+        "model.layers.0.self_attn.o_proj.weight": (rng.normal(0, 0.1, (hidden, heads * head_dim))).astype(np.float32),
+        "model.layers.0.self_attn.q_norm.weight": np.ones((head_dim,), dtype=np.float32),
+        "model.layers.0.self_attn.k_norm.weight": np.ones((head_dim,), dtype=np.float32),
+        "model.layers.0.mlp.gate_proj.weight": (rng.normal(0, 0.1, (inter, hidden))).astype(np.float32),
+        "model.layers.0.mlp.up_proj.weight": (rng.normal(0, 0.1, (inter, hidden))).astype(np.float32),
+        "model.layers.0.mlp.down_proj.weight": (rng.normal(0, 0.1, (hidden, inter))).astype(np.float32),
+        "model.norm.weight": np.ones((hidden,), dtype=np.float32),
+    }
+
+    header = {}
+    offset = 0
+    raw_chunks = []
+    for name, arr in tensors.items():
+        b = arr.tobytes()
+        header[name] = {
+            "dtype": "F32",
+            "shape": list(arr.shape),
+            "data_offsets": [offset, offset + len(b)],
+        }
+        offset += len(b)
+        raw_chunks.append(b)
+    header_bytes = json.dumps(header).encode("utf-8")
+    with open(model_dir / "model.safetensors", "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for c in raw_chunks:
+            f.write(c)
+
+
+def _http_json(url: str, method: str = "GET", body=None, headers=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def _wait_ready(base_url: str, proc: subprocess.Popen, timeout: float = 15.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Server exited prematurely with code {proc.returncode}")
+        try:
+            code, body = _http_json(f"{base_url}/health")
+            if code == 200 and body.get("status") == "ok":
+                return body
+        except Exception:
+            pass
+        time.sleep(0.1)
+    raise TimeoutError("Timed out waiting for Aether server")
+
+
+def test_refuses_non_loopback_without_api_key(tmp_path: Path):
+    cli = _find_cli()
+    port = _pick_free_port()
+    res = subprocess.run(
+        [str(cli), "serve", "--host", "0.0.0.0", "--port", str(port)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res.returncode != 0
+    assert "non-loopback" in (res.stderr + res.stdout).lower()
+
+
+def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
+    cli = _find_cli()
+    models_root = tmp_path / "models"
+    m1 = models_root / "mini-qwen"
+    m2 = models_root / "mini-qwen-2"
+    _write_mini_model(m1)
+    _write_mini_model(m2)
+
+    port = _pick_free_port()
+    api_key = "test-secret-key-123"
+    base = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            str(cli), "serve",
+            "--model", str(m1),
+            "--models-dir", str(models_root),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--api-key", api_key,
+            "--device", "cpu",
+            "--ctx", "128",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        health = _wait_ready(base, proc)
+        assert health["model_loaded"] is True
+        assert health["model"] == "mini-qwen"
+
+        # Protected endpoint without token must return 401
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _http_json(f"{base}/v1/models")
+        assert exc.value.code == 401
+
+        auth = {"Authorization": f"Bearer {api_key}"}
+
+        # /props, /lora-adapters, /v1/models, /tokenize
+        _, props = _http_json(f"{base}/props", headers=auth)
+        assert props["default_generation_settings"]["n_ctx"] == 128
+
+        _, loras = _http_json(f"{base}/lora-adapters", headers=auth)
+        assert loras == []
+
+        _, listed = _http_json(f"{base}/v1/models", headers=auth)
+        ids = {m["id"] for m in listed["data"]}
+        assert "mini-qwen" in ids and "mini-qwen-2" in ids
+
+        _, tok_res = _http_json(f"{base}/tokenize", method="POST", body={"content": "hello"}, headers=auth)
+        assert len(tok_res["tokens"]) >= 1
+
+        # Non-streaming chat completion with timings
+        _, chat_res = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={
+                "model": "mini-qwen",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+            },
+            headers=auth,
+        )
+        assert chat_res["object"] == "chat.completion"
+        assert chat_res["usage"]["completion_tokens"] >= 1
+        assert "predicted_per_second" in chat_res["timings"]
+
+        # response_format json_object handling
+        _, rf_res = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 3,
+                "temperature": 0.0,
+                "response_format": {"type": "json_object"},
+            },
+            headers=auth,
+        )
+        assert "json_valid" in rf_res
+
+        # Disconnect cancellation during streaming SSE keeps server healthy
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            body_bytes = json.dumps({
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 32,
+                "temperature": 0.0,
+                "stream": True,
+            }).encode("utf-8")
+            req_raw = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Authorization: Bearer {api_key}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body_bytes)}\r\n\r\n"
+            ).encode("utf-8") + body_bytes
+            s.sendall(req_raw)
+            _ = s.recv(128)
+        health_after = _http_json(f"{base}/health")[1]
+        assert health_after["status"] == "ok"
+
+        # Streaming SSE completion
+        req_body = json.dumps({
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "stream": True,
+        }).encode("utf-8")
+        sse_req = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=req_body,
+            headers={"Content-Type": "application/json", **auth},
+            method="POST",
+        )
+        events = []
+        with urllib.request.urlopen(sse_req, timeout=15) as resp:
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            raw_sse = resp.read().decode("utf-8", errors="replace")
+        for line in raw_sse.splitlines():
+            if line.startswith("data: "):
+                events.append(line[6:].strip())
+        assert events[-1] == "[DONE]"
+        assert len(events) >= 3
+
+        # Telemetry & live budget update & unload & reload
+        _, tel = _http_json(f"{base}/aether/telemetry", headers=auth)
+        assert tel["model_loaded"] is True
+        assert tel["residency"]["duplicate_weight_bytes"] == 0
+
+        _, bud = _http_json(
+            f"{base}/aether/budget",
+            method="POST",
+            body={"vram_budget_mb": 4096},
+            headers=auth,
+        )
+        assert bud["budget"]["vram_bytes"] == 4096 * 1024 * 1024
+
+        _, unl = _http_json(f"{base}/aether/unload", method="POST", body={}, headers=auth)
+        assert unl["status"] == "unloaded"
+
+        _, tel2 = _http_json(f"{base}/aether/telemetry", headers=auth)
+        assert tel2["model_loaded"] is False
+
+        _, rel = _http_json(
+            f"{base}/aether/load",
+            method="POST",
+            body={"model": "mini-qwen-2", "device": "cpu", "ctx": 64},
+            headers=auth,
+        )
+        assert rel["status"] == "loaded"
+        assert rel["model"] == "mini-qwen-2"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()

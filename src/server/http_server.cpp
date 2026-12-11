@@ -1,0 +1,1073 @@
+#include "aether/server/http_server.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cstring>
+#include <sstream>
+#include <thread>
+
+#include "aether/format/json.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define AETHER_CLOSESOCKET closesocket
+#define AETHER_SEND_FLAGS 0
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#define SOCKET int
+#define INVALID_SOCKET (-1)
+#define SOCKET_ERROR (-1)
+#define AETHER_CLOSESOCKET ::close
+#ifdef MSG_NOSIGNAL
+#define AETHER_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define AETHER_SEND_FLAGS 0
+#endif
+#endif
+
+namespace aether {
+
+namespace {
+
+std::string to_lower_ascii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+std::string trim_ascii(std::string_view s) {
+  size_t b = 0;
+  size_t e = s.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  return std::string(s.substr(b, e - b));
+}
+
+bool send_all(SOCKET sock, std::string_view data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    const int chunk = static_cast<int>(std::min<size_t>(data.size() - sent, 65536));
+    const int n = ::send(sock, data.data() + sent, chunk, AETHER_SEND_FLAGS);
+    if (n <= 0) return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+void send_http_response(SOCKET sock, int status_code, std::string_view reason,
+                        std::string_view content_type, std::string_view body) {
+  std::ostringstream oss;
+  oss << "HTTP/1.1 " << status_code << " " << reason << "\r\n"
+      << "Content-Type: " << content_type << "\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n"
+      << "Cache-Control: no-store\r\n\r\n";
+  (void)send_all(sock, oss.str());
+  if (!body.empty()) (void)send_all(sock, body);
+}
+
+void send_json_error(SOCKET sock, int status_code, std::string_view reason,
+                     std::string_view err_type, std::string_view message) {
+  std::ostringstream oss;
+  oss << "{\"error\":{\"message\":" << json_escape(message)
+      << ",\"type\":" << json_escape(err_type) << "}}";
+  send_http_response(sock, status_code, reason, "application/json; charset=utf-8", oss.str());
+}
+
+std::string extract_message_text(const JsonValue& msg) {
+  const JsonValue* content = msg.get("content");
+  if (!content) return {};
+  if (content->is_string()) return content->as_string();
+  if (content->is_array()) {
+    std::string combined;
+    for (const auto& part : content->as_array()) {
+      if (!part.is_object()) continue;
+      const JsonValue* type = part.get("type");
+      if (type && type->is_string() && type->as_string() == "text") {
+        if (const JsonValue* text = part.get("text"); text && text->is_string()) {
+          if (!combined.empty()) combined.push_back('\n');
+          combined += text->as_string();
+        }
+      }
+    }
+    return combined;
+  }
+  return {};
+}
+
+std::string format_tools_instruction(const JsonArray& tools) {
+  if (tools.empty()) return {};
+  std::ostringstream oss;
+  oss << "You have access to the following tools. To call a tool, emit "
+      << "<tool_call>{\"name\":\"<name>\",\"arguments\":{...}}</tool_call>.\nTools:\n";
+  for (const auto& t : tools) {
+    if (!t.is_object()) continue;
+    const JsonValue* fn = t.get("function");
+    if (!fn || !fn->is_object()) fn = &t;
+    const JsonValue* name = fn->get("name");
+    const JsonValue* desc = fn->get("description");
+    if (name && name->is_string()) {
+      oss << "- " << name->as_string();
+      if (desc && desc->is_string() && !desc->as_string().empty()) {
+        oss << ": " << desc->as_string();
+      }
+      oss << "\n";
+    }
+  }
+  return oss.str();
+}
+
+int64_t unix_timestamp_now() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string default_model_id_from_path(const std::filesystem::path& p) {
+  if (p.empty()) return "aether-unloaded";
+  auto fn = p.filename().string();
+  if (fn.empty() && p.has_parent_path()) fn = p.parent_path().filename().string();
+  return fn.empty() ? "aether-model" : fn;
+}
+
+}  // namespace
+
+bool is_loopback_host(std::string_view host) {
+  const std::string lower = to_lower_ascii(trim_ascii(host));
+  return lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "[::1]";
+}
+
+bool constant_time_equals(std::string_view a, std::string_view b) {
+  const size_t max_len = std::max(a.size(), b.size());
+  unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+  for (size_t i = 0; i < max_len; ++i) {
+    const unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0u;
+    const unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0u;
+    diff |= static_cast<unsigned char>(ca ^ cb);
+  }
+  return diff == 0;
+}
+
+ParsedAssistantOutput parse_assistant_output(std::string_view raw_text) {
+  ParsedAssistantOutput out;
+  std::string text(raw_text);
+
+  // 1. Extract <think>...</think> reasoning span(s).
+  size_t pos = 0;
+  std::string without_think;
+  while (pos < text.size()) {
+    const size_t open = text.find("<think>", pos);
+    if (open == std::string::npos) {
+      without_think.append(text, pos, text.size() - pos);
+      break;
+    }
+    without_think.append(text, pos, open - pos);
+    const size_t content_start = open + 7;
+    const size_t close = text.find("</think>", content_start);
+    if (close == std::string::npos) {
+      out.reasoning_content.append(text, content_start, text.size() - content_start);
+      pos = text.size();
+      break;
+    }
+    if (!out.reasoning_content.empty()) out.reasoning_content.push_back('\n');
+    out.reasoning_content.append(text, content_start, close - content_start);
+    pos = close + 8;
+  }
+
+  // 2. Extract <tool_call>{...}</tool_call> spans.
+  pos = 0;
+  std::string final_content;
+  int call_idx = 0;
+  while (pos < without_think.size()) {
+    const size_t open = without_think.find("<tool_call>", pos);
+    if (open == std::string::npos) {
+      final_content.append(without_think, pos, without_think.size() - pos);
+      break;
+    }
+    final_content.append(without_think, pos, open - pos);
+    const size_t body_start = open + 11;
+    const size_t close = without_think.find("</tool_call>", body_start);
+    if (close == std::string::npos) {
+      final_content.append(without_think, open, without_think.size() - open);
+      break;
+    }
+    const std::string payload = trim_ascii(std::string_view(without_think).substr(body_start, close - body_start));
+    auto parsed = parse_json(payload);
+    if (parsed && parsed.value().is_object()) {
+      const JsonValue* name_v = parsed.value().get("name");
+      const JsonValue* args_v = parsed.value().get("arguments");
+      if (name_v && name_v->is_string()) {
+        ParsedAssistantOutput::ToolCall tc;
+        tc.id = "call_aether_" + std::to_string(call_idx++);
+        tc.name = name_v->as_string();
+        if (args_v && args_v->is_string()) {
+          tc.arguments_json = args_v->as_string();
+        } else {
+          // Preserve raw JSON object substring for arguments if present cleanly
+          const size_t ak = payload.find("\"arguments\"");
+          const size_t ob = (ak != std::string::npos) ? payload.find('{', ak) : std::string::npos;
+          const size_t oe = (ob != std::string::npos) ? payload.rfind('}') : std::string::npos;
+          if (ob != std::string::npos && oe != std::string::npos && oe > ob) {
+            tc.arguments_json = payload.substr(ob, oe - ob + 1);
+          } else {
+            tc.arguments_json = "{}";
+          }
+        }
+        out.tool_calls.push_back(std::move(tc));
+      }
+    }
+    pos = close + 12;
+  }
+
+  out.reasoning_content = trim_ascii(out.reasoning_content);
+  out.content = trim_ascii(final_content);
+  return out;
+}
+
+HttpServer::HttpServer(ServerConfig config) : config_(std::move(config)) {}
+
+HttpServer::~HttpServer() { stop(); }
+
+Status HttpServer::load_model_locked(const std::filesystem::path& path, const EngineOptions& opts,
+                                     std::string model_id_override) {
+  auto eng_res = InferenceEngine::load(path, opts);
+  if (!eng_res) return eng_res.status();
+  engine_ = std::move(eng_res.value());
+  loaded_model_path_ = path;
+  loaded_model_id_ =
+      model_id_override.empty() ? default_model_id_from_path(path) : std::move(model_id_override);
+  config_.engine_options = opts;
+  return Status::ok();
+}
+
+Status HttpServer::start() {
+  if (running_.load(std::memory_order_acquire)) {
+    return Status::err(ErrorCode::InvalidArgument, "HTTP server is already running");
+  }
+  if (!is_loopback_host(config_.host) && config_.api_key.empty()) {
+    return Status::err(ErrorCode::InvalidArgument,
+                       "Refusing non-loopback HTTP bind without an explicit --api-key");
+  }
+
+  if (!config_.model_path.empty()) {
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    Status st = load_model_locked(config_.model_path, config_.engine_options, config_.model_id);
+    if (!st) return st;
+  }
+
+#ifdef _WIN32
+  WSADATA wsa{};
+  if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    return Status::err(ErrorCode::IoError, "WSAStartup failed");
+  }
+  wsa_initialized_ = true;
+#else
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
+
+  struct addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  const std::string port_str = std::to_string(config_.port);
+  struct addrinfo* res = nullptr;
+  const int gai = ::getaddrinfo(config_.host.c_str(), port_str.c_str(), &hints, &res);
+  if (gai != 0 || !res) {
+    if (wsa_initialized_) {
+#ifdef _WIN32
+      ::WSACleanup();
+#endif
+      wsa_initialized_ = false;
+    }
+    return Status::err(ErrorCode::IoError, "getaddrinfo failed for host: " + config_.host);
+  }
+
+  SOCKET sock = INVALID_SOCKET;
+  for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+    sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    if (sock == INVALID_SOCKET) continue;
+    int reuse = 1;
+    (void)::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    if (::bind(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+      break;
+    }
+    AETHER_CLOSESOCKET(sock);
+    sock = INVALID_SOCKET;
+  }
+  ::freeaddrinfo(res);
+
+  if (sock == INVALID_SOCKET) {
+    if (wsa_initialized_) {
+#ifdef _WIN32
+      ::WSACleanup();
+#endif
+      wsa_initialized_ = false;
+    }
+    return Status::err(ErrorCode::IoError, "Failed to bind HTTP socket on " + config_.host + ":" + port_str);
+  }
+
+  if (::listen(sock, 32) == SOCKET_ERROR) {
+    AETHER_CLOSESOCKET(sock);
+    if (wsa_initialized_) {
+#ifdef _WIN32
+      ::WSACleanup();
+#endif
+      wsa_initialized_ = false;
+    }
+    return Status::err(ErrorCode::IoError, "listen() failed on HTTP socket");
+  }
+
+  sockaddr_storage bound_addr{};
+  socklen_t bound_len = sizeof(bound_addr);
+  if (::getsockname(sock, reinterpret_cast<sockaddr*>(&bound_addr), &bound_len) == 0) {
+    if (bound_addr.ss_family == AF_INET) {
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(&bound_addr);
+      bound_port_.store(ntohs(sin->sin_port), std::memory_order_release);
+    } else if (bound_addr.ss_family == AF_INET6) {
+      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&bound_addr);
+      bound_port_.store(ntohs(sin6->sin6_port), std::memory_order_release);
+    }
+  } else {
+    bound_port_.store(config_.port, std::memory_order_release);
+  }
+
+  listen_sock_ = static_cast<intptr_t>(sock);
+  running_.store(true, std::memory_order_release);
+  accept_thread_ = std::thread(&HttpServer::accept_loop, this);
+  return Status::ok();
+}
+
+void HttpServer::stop() {
+  const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+  {
+    std::lock_guard<std::mutex> lk(cancel_mu_);
+    if (active_cancel_) active_cancel_->store(true, std::memory_order_release);
+  }
+  if (listen_sock_ != -1) {
+    AETHER_CLOSESOCKET(static_cast<SOCKET>(listen_sock_));
+    listen_sock_ = -1;
+  }
+  if (was_running && accept_thread_.joinable()) {
+    accept_thread_.join();
+  }
+  std::vector<std::thread> to_join;
+  {
+    std::lock_guard<std::mutex> lk(workers_mu_);
+    to_join = std::move(workers_);
+  }
+  for (auto& t : to_join) {
+    if (t.joinable()) t.join();
+  }
+  if (wsa_initialized_) {
+#ifdef _WIN32
+    ::WSACleanup();
+#endif
+    wsa_initialized_ = false;
+  }
+}
+
+void HttpServer::accept_loop() {
+  while (running_.load(std::memory_order_acquire)) {
+    const SOCKET client = ::accept(static_cast<SOCKET>(listen_sock_), nullptr, nullptr);
+    if (client == INVALID_SOCKET) {
+      if (!running_.load(std::memory_order_acquire)) break;
+      continue;
+    }
+    std::lock_guard<std::mutex> lk(workers_mu_);
+    workers_.emplace_back(&HttpServer::handle_client, this, static_cast<intptr_t>(client));
+  }
+}
+
+void HttpServer::handle_client(intptr_t client_sock_val) {
+  const SOCKET sock = static_cast<SOCKET>(client_sock_val);
+#ifdef _WIN32
+  DWORD timeout_ms = 60000;
+  (void)::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms),
+                     sizeof(timeout_ms));
+  (void)::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms),
+                     sizeof(timeout_ms));
+#else
+  struct timeval tv {
+    60, 0
+  };
+  (void)::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+  auto close_guard = [&]() { AETHER_CLOSESOCKET(sock); };
+
+  // 1. Read HTTP request headers up to \r\n\r\n.
+  std::string raw;
+  char buf[4096];
+  size_t header_end = std::string::npos;
+  while (header_end == std::string::npos) {
+    const int n = ::recv(sock, buf, sizeof(buf), 0);
+    if (n <= 0) {
+      close_guard();
+      return;
+    }
+    raw.append(buf, static_cast<size_t>(n));
+    header_end = raw.find("\r\n\r\n");
+    if (raw.size() > config_.max_header_bytes && header_end == std::string::npos) {
+      send_json_error(sock, 431, "Request Header Fields Too Large", "invalid_request_error",
+                      "HTTP headers exceed maximum size");
+      close_guard();
+      return;
+    }
+  }
+
+  const std::string header_block = raw.substr(0, header_end);
+  std::string body = raw.substr(header_end + 4);
+
+  std::istringstream hss(header_block);
+  std::string request_line;
+  if (!std::getline(hss, request_line)) {
+    send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Malformed HTTP request line");
+    close_guard();
+    return;
+  }
+  if (!request_line.empty() && request_line.back() == '\r') request_line.pop_back();
+  std::istringstream rls(request_line);
+  std::string method, target;
+  rls >> method >> target;
+  if (method.empty() || target.empty()) {
+    send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Missing HTTP method or path");
+    close_guard();
+    return;
+  }
+  const size_t qm = target.find('?');
+  const std::string path = (qm == std::string::npos) ? target : target.substr(0, qm);
+
+  std::map<std::string, std::string> headers;
+  std::string line;
+  while (std::getline(hss, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    headers[to_lower_ascii(line.substr(0, colon))] = trim_ascii(line.substr(colon + 1));
+  }
+
+  size_t content_length = 0;
+  if (const auto it = headers.find("content-length"); it != headers.end()) {
+    try {
+      const unsigned long long cl = std::stoull(it->second);
+      if (cl > config_.max_body_bytes) {
+        send_json_error(sock, 413, "Payload Too Large", "invalid_request_error",
+                        "Request body exceeds 32 MiB limit");
+        close_guard();
+        return;
+      }
+      content_length = static_cast<size_t>(cl);
+    } catch (...) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid Content-Length");
+      close_guard();
+      return;
+    }
+  }
+
+  while (body.size() < content_length) {
+    const size_t need = content_length - body.size();
+    const int n = ::recv(sock, buf, static_cast<int>(std::min<size_t>(need, sizeof(buf))), 0);
+    if (n <= 0) {
+      close_guard();
+      return;
+    }
+    body.append(buf, static_cast<size_t>(n));
+  }
+  if (body.size() > content_length) body.resize(content_length);
+
+  // 2. Authenticate if api_key is configured (except public /health check).
+  if (!config_.api_key.empty() && path != "/health") {
+    bool authorized = false;
+    if (const auto it = headers.find("authorization"); it != headers.end()) {
+      const std::string& auth = it->second;
+      if (auth.size() > 7 && to_lower_ascii(std::string_view(auth).substr(0, 7)) == "bearer ") {
+        authorized = constant_time_equals(std::string_view(auth).substr(7), config_.api_key);
+      }
+    }
+    if (!authorized) {
+      send_json_error(sock, 401, "Unauthorized", "authentication_error",
+                      "Valid Bearer token required");
+      close_guard();
+      return;
+    }
+  }
+
+  // 3. Route endpoints.
+  if (method == "GET" && path == "/health") {
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    std::ostringstream oss;
+    oss << "{\"status\":\"ok\",\"model_loaded\":" << (engine_ ? "true" : "false")
+        << ",\"model\":" << json_escape(loaded_model_id_)
+        << ",\"device\":" << json_escape(engine_ ? engine_->active_device_name() : "none") << "}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "GET" && path == "/lora-adapters") {
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", "[]");
+    close_guard();
+    return;
+  }
+
+  if (method == "GET" && path == "/props") {
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    std::ostringstream oss;
+    oss << "{\"default_generation_settings\":{\"n_ctx\":" << config_.engine_options.context_limit
+        << "},\"total_slots\":1,\"chat_template\":\"chatml\",\"model_alias\":"
+        << json_escape(loaded_model_id_) << "}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "GET" && path == "/v1/models") {
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    std::ostringstream oss;
+    oss << "{\"object\":\"list\",\"data\":[";
+    bool first = true;
+    const int64_t now = unix_timestamp_now();
+    if (engine_) {
+      oss << "{\"id\":" << json_escape(loaded_model_id_)
+          << ",\"object\":\"model\",\"created\":" << now
+          << ",\"owned_by\":\"aether\",\"loaded\":true}";
+      first = false;
+    }
+    std::error_code ec;
+    if (!config_.models_dir.empty() && std::filesystem::is_directory(config_.models_dir, ec)) {
+      for (const auto& entry : std::filesystem::directory_iterator(config_.models_dir, ec)) {
+        const auto p = entry.path();
+        const std::string id = p.filename().string();
+        if (engine_ && id == loaded_model_id_) continue;
+        const bool is_hf_dir = entry.is_directory(ec) && std::filesystem::exists(p / "config.json", ec);
+        const bool is_gguf = entry.is_regular_file(ec) && p.extension() == ".gguf";
+        if (!is_hf_dir && !is_gguf) continue;
+        if (!first) oss << ",";
+        first = false;
+        oss << "{\"id\":" << json_escape(id)
+            << ",\"object\":\"model\",\"created\":" << now
+            << ",\"owned_by\":\"aether\",\"loaded\":false}";
+      }
+    }
+    oss << "]}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "GET" && path == "/aether/telemetry") {
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    std::ostringstream oss;
+    const auto& budget = engine_ ? engine_->memory_manager().budget() : TierBudget{config_.engine_options.vram_budget_bytes, 0, 0};
+    const auto stats = engine_ ? engine_->memory_manager().stats() : ResidencyStats{};
+    oss << "{\"model_loaded\":" << (engine_ ? "true" : "false")
+        << ",\"model_id\":" << json_escape(loaded_model_id_)
+        << ",\"device\":" << json_escape(engine_ ? engine_->active_device_name() : "none")
+        << ",\"context_limit\":" << config_.engine_options.context_limit
+        << ",\"budget\":{\"vram_bytes\":" << budget.vram_bytes
+        << ",\"ram_bytes\":" << budget.ram_bytes
+        << ",\"nvme_bytes\":" << budget.nvme_bytes << "}"
+        << ",\"residency\":{\"mapped_model_bytes\":" << stats.mapped_model_bytes
+        << ",\"vram_allocated_bytes\":" << stats.vram_allocated_bytes
+        << ",\"ram_state_bytes\":" << stats.ram_state_bytes
+        << ",\"nvme_backed_bytes\":" << stats.nvme_backed_bytes
+        << ",\"duplicate_weight_bytes\":" << stats.duplicate_weight_bytes << "}}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "POST" && path == "/aether/budget") {
+    auto jres = parse_json(body);
+    if (!jres || !jres.value().is_object()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid JSON body");
+      close_guard();
+      return;
+    }
+    const JsonValue& j = jres.value();
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    TierBudget b = engine_ ? engine_->memory_manager().budget() : TierBudget{config_.engine_options.vram_budget_bytes, 0, 0};
+    if (const auto* v = j.get("vram_budget_mb"); v && v->is_number()) {
+      b.vram_bytes = static_cast<uint64_t>(std::max<int64_t>(0, v->as_int())) * 1024ull * 1024ull;
+    } else if (const auto* vb = j.get("vram_bytes"); vb && vb->is_number()) {
+      b.vram_bytes = static_cast<uint64_t>(std::max<int64_t>(0, vb->as_int()));
+    }
+    if (const auto* r = j.get("ram_budget_mb"); r && r->is_number()) {
+      b.ram_bytes = static_cast<uint64_t>(std::max<int64_t>(0, r->as_int())) * 1024ull * 1024ull;
+    }
+    if (const auto* n = j.get("nvme_budget_mb"); n && n->is_number()) {
+      b.nvme_bytes = static_cast<uint64_t>(std::max<int64_t>(0, n->as_int())) * 1024ull * 1024ull;
+    }
+    config_.engine_options.vram_budget_bytes = b.vram_bytes;
+    if (engine_) engine_->set_tier_budget(b);
+    std::ostringstream oss;
+    oss << "{\"status\":\"ok\",\"budget\":{\"vram_bytes\":" << b.vram_bytes
+        << ",\"ram_bytes\":" << b.ram_bytes
+        << ",\"nvme_bytes\":" << b.nvme_bytes << "}}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "POST" && path == "/aether/unload") {
+    {
+      std::lock_guard<std::mutex> clk(cancel_mu_);
+      if (active_cancel_) active_cancel_->store(true, std::memory_order_release);
+    }
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    engine_.reset();
+    loaded_model_id_.clear();
+    loaded_model_path_.clear();
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", "{\"status\":\"unloaded\"}");
+    close_guard();
+    return;
+  }
+
+  if (method == "POST" && path == "/aether/load") {
+    auto jres = parse_json(body);
+    if (!jres || !jres.value().is_object()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid JSON body");
+      close_guard();
+      return;
+    }
+    const JsonValue& j = jres.value();
+    const JsonValue* mv = j.get("model");
+    if (!mv || !mv->is_string() || mv->as_string().empty()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Missing 'model' field");
+      close_guard();
+      return;
+    }
+    std::filesystem::path target_model(mv->as_string());
+    if (target_model.is_relative() && !config_.models_dir.empty()) {
+      target_model = config_.models_dir / target_model;
+    }
+
+    EngineOptions opts = config_.engine_options;
+    if (const auto* dv = j.get("device"); dv && dv->is_string()) {
+      const std::string d = to_lower_ascii(dv->as_string());
+      if (d == "cpu") opts.device = DeviceSelection::Cpu;
+      else if (d == "cuda") opts.device = DeviceSelection::Cuda;
+      else opts.device = DeviceSelection::Auto;
+    }
+    if (const auto* cv = j.get("ctx"); cv && cv->is_number()) {
+      opts.context_limit = static_cast<int32_t>(std::max<int64_t>(16, cv->as_int()));
+    }
+    if (const auto* tv = j.get("threads"); tv && tv->is_number()) {
+      opts.num_threads = static_cast<size_t>(std::max<int64_t>(0, tv->as_int()));
+    }
+    if (const auto* bv = j.get("vram_budget_mb"); bv && bv->is_number()) {
+      opts.vram_budget_bytes = static_cast<uint64_t>(std::max<int64_t>(0, bv->as_int())) * 1024ull * 1024ull;
+    }
+
+    {
+      std::lock_guard<std::mutex> clk(cancel_mu_);
+      if (active_cancel_) active_cancel_->store(true, std::memory_order_release);
+    }
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    Status st = load_model_locked(target_model, opts, mv->as_string());
+    if (!st) {
+      send_json_error(sock, 400, "Bad Request", "model_load_error", st.message);
+      close_guard();
+      return;
+    }
+    std::ostringstream oss;
+    oss << "{\"status\":\"loaded\",\"model\":" << json_escape(loaded_model_id_)
+        << ",\"device\":" << json_escape(engine_->active_device_name()) << "}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "POST" && path == "/tokenize") {
+    auto jres = parse_json(body);
+    if (!jres || !jres.value().is_object()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid JSON body");
+      close_guard();
+      return;
+    }
+    const JsonValue& j = jres.value();
+    std::string text;
+    if (const auto* c = j.get("content"); c && c->is_string()) text = c->as_string();
+    else if (const auto* t = j.get("text"); t && t->is_string()) text = t->as_string();
+
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    if (!engine_ || !engine_->has_tokenizer()) {
+      send_json_error(sock, 503, "Service Unavailable", "server_error",
+                      "No model/tokenizer loaded");
+      close_guard();
+      return;
+    }
+    auto enc = engine_->tokenizer().encode(text);
+    if (!enc) {
+      send_json_error(sock, 400, "Bad Request", "tokenization_error", enc.status().message);
+      close_guard();
+      return;
+    }
+    std::ostringstream oss;
+    oss << "{\"tokens\":[";
+    for (size_t i = 0; i < enc.value().size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << enc.value()[i];
+    }
+    oss << "]}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "POST" && path == "/v1/chat/completions") {
+    auto jres = parse_json(body);
+    if (!jres || !jres.value().is_object()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid JSON body");
+      close_guard();
+      return;
+    }
+    const JsonValue& j = jres.value();
+    const JsonValue* msgs_v = j.get("messages");
+    if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error",
+                      "Field 'messages' must be a non-empty array");
+      close_guard();
+      return;
+    }
+
+    const bool stream = j.get("stream") && j.get("stream")->as_bool(false);
+    int32_t max_tokens = 256;
+    if (const auto* mt = j.get("max_tokens"); mt && mt->is_number()) {
+      max_tokens = static_cast<int32_t>(std::max<int64_t>(1, mt->as_int(256)));
+    } else if (const auto* mct = j.get("max_completion_tokens"); mct && mct->is_number()) {
+      max_tokens = static_cast<int32_t>(std::max<int64_t>(1, mct->as_int(256)));
+    }
+
+    SamplingParams sp;
+    if (const auto* tv = j.get("temperature"); tv && tv->is_number()) {
+      sp.temperature = static_cast<float>(tv->as_double(0.7));
+    } else {
+      sp.temperature = 0.7f;
+    }
+    if (const auto* tk = j.get("top_k"); tk && tk->is_number()) {
+      sp.top_k = static_cast<int32_t>(tk->as_int(40));
+    }
+    if (const auto* tp = j.get("top_p"); tp && tp->is_number()) {
+      sp.top_p = static_cast<float>(tp->as_double(0.9));
+    }
+    if (const auto* mp = j.get("min_p"); mp && mp->is_number()) {
+      sp.min_p = static_cast<float>(mp->as_double(0.0));
+    }
+    if (const auto* rp = j.get("repeat_penalty"); rp && rp->is_number()) {
+      sp.repeat_penalty = static_cast<float>(rp->as_double(1.0));
+    }
+    if (const auto* sv = j.get("seed"); sv && sv->is_number()) {
+      sp.seed = static_cast<uint64_t>(std::max<int64_t>(0, sv->as_int(42)));
+    }
+
+    std::vector<std::string> stop_seqs;
+    if (const auto* stv = j.get("stop")) {
+      if (stv->is_string() && !stv->as_string().empty()) {
+        stop_seqs.push_back(stv->as_string());
+      } else if (stv->is_array()) {
+        for (const auto& s : stv->as_array()) {
+          if (s.is_string() && !s.as_string().empty()) stop_seqs.push_back(s.as_string());
+        }
+      }
+    }
+
+    std::string extra_system;
+    if (const auto* tools_v = j.get("tools"); tools_v && tools_v->is_array()) {
+      extra_system += format_tools_instruction(tools_v->as_array());
+    }
+    bool json_mode = false;
+    if (const auto* rf = j.get("response_format"); rf && rf->is_object()) {
+      const auto* rft = rf->get("type");
+      if (rft && rft->is_string() &&
+          (rft->as_string() == "json_object" || rft->as_string() == "json_schema")) {
+        json_mode = true;
+        extra_system += "Respond strictly with a single valid JSON object and no surrounding markdown.";
+      }
+    }
+
+    // Build ChatML prompt.
+    std::ostringstream prompt_ss;
+    if (!extra_system.empty()) {
+      prompt_ss << "<|im_start|>system\n" << extra_system << "<|im_end|>\n";
+    }
+    for (const auto& m : msgs_v->as_array()) {
+      if (!m.is_object()) continue;
+      const auto* rv = m.get("role");
+      const std::string role = (rv && rv->is_string()) ? rv->as_string() : "user";
+      const std::string content = extract_message_text(m);
+      prompt_ss << "<|im_start|>" << role << "\n" << content << "<|im_end|>\n";
+    }
+    prompt_ss << "<|im_start|>assistant\n";
+    const std::string prompt_str = prompt_ss.str();
+
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    if (!engine_ || !engine_->has_tokenizer()) {
+      send_json_error(sock, 503, "Service Unavailable", "server_error",
+                      "No model/tokenizer loaded");
+      close_guard();
+      return;
+    }
+
+    auto enc_res = engine_->tokenizer().encode(prompt_str);
+    if (!enc_res) {
+      send_json_error(sock, 400, "Bad Request", "tokenization_error", enc_res.status().message);
+      close_guard();
+      return;
+    }
+    std::vector<int32_t> prompt_tokens = std::move(enc_res.value());
+    if (prompt_tokens.empty()) prompt_tokens.push_back(0);
+
+    std::atomic<bool> cancel_flag{false};
+    {
+      std::lock_guard<std::mutex> clk(cancel_mu_);
+      active_cancel_ = &cancel_flag;
+    }
+    auto clear_cancel = [&]() {
+      std::lock_guard<std::mutex> clk(cancel_mu_);
+      if (active_cancel_ == &cancel_flag) active_cancel_ = nullptr;
+    };
+
+    const int64_t created_ts = unix_timestamp_now();
+    const std::string req_id = "chatcmpl-aether-" + std::to_string(created_ts);
+    const std::string model_name = loaded_model_id_.empty() ? "aether-model" : loaded_model_id_;
+
+    if (stream) {
+      const std::string sse_head =
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Type: text/event-stream; charset=utf-8\r\n"
+          "Cache-Control: no-cache\r\n"
+          "Connection: close\r\n\r\n";
+      if (!send_all(sock, sse_head)) {
+        clear_cancel();
+        close_guard();
+        return;
+      }
+
+      // Role delta.
+      {
+        std::ostringstream chunk;
+        chunk << "data: {\"id\":" << json_escape(req_id)
+              << ",\"object\":\"chat.completion.chunk\",\"created\":" << created_ts
+              << ",\"model\":" << json_escape(model_name)
+              << ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+        if (!send_all(sock, chunk.str())) {
+          clear_cancel();
+          close_guard();
+          return;
+        }
+      }
+
+      bool disconnected = false;
+      bool stop_hit = false;
+      bool in_think = false;
+      std::string raw_accum;
+      int32_t emitted_tokens = 0;
+
+      auto on_tok = [&](int32_t tok, std::string_view piece) {
+        if (disconnected || stop_hit || engine_->config().is_eos(tok)) return;
+        ++emitted_tokens;
+        std::string piece_str(piece);
+        raw_accum += piece_str;
+
+        for (const auto& s : stop_seqs) {
+          if (raw_accum.find(s) != std::string::npos) {
+            stop_hit = true;
+            cancel_flag.store(true, std::memory_order_release);
+            return;
+          }
+        }
+
+        if (piece_str == "<think>") {
+          in_think = true;
+          return;
+        }
+        if (piece_str == "</think>") {
+          in_think = false;
+          return;
+        }
+        if (piece_str.empty()) return;
+
+        std::ostringstream chunk;
+        chunk << "data: {\"id\":" << json_escape(req_id)
+              << ",\"object\":\"chat.completion.chunk\",\"created\":" << created_ts
+              << ",\"model\":" << json_escape(model_name)
+              << ",\"choices\":[{\"index\":0,\"delta\":{\""
+              << (in_think ? "reasoning_content" : "content") << "\":" << json_escape(piece_str)
+              << "},\"finish_reason\":null}]}\n\n";
+        if (!send_all(sock, chunk.str())) {
+          disconnected = true;
+          cancel_flag.store(true, std::memory_order_release);
+        }
+      };
+
+      auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag);
+      clear_cancel();
+
+      if (disconnected) {
+        close_guard();
+        return;
+      }
+      if (!gen_res && !(stop_hit && gen_res.status().code == ErrorCode::Cancelled)) {
+        std::ostringstream err_evt;
+        err_evt << "data: {\"error\":{\"message\":" << json_escape(gen_res.status().message)
+                << "}}\n\ndata: [DONE]\n\n";
+        (void)send_all(sock, err_evt.str());
+        close_guard();
+        return;
+      }
+
+      const char* finish_reason = "stop";
+      if (gen_res && !gen_res.value().generated_tokens.empty() &&
+          static_cast<int32_t>(gen_res.value().generated_tokens.size()) >= max_tokens &&
+          !engine_->config().is_eos(gen_res.value().generated_tokens.back()) && !stop_hit) {
+        finish_reason = "length";
+      }
+
+      const size_t completion_tok_n =
+          gen_res ? gen_res.value().generated_tokens.size() : static_cast<size_t>(emitted_tokens);
+      const double prefill_ms = gen_res ? gen_res.value().prefill_ms : 0.0;
+      const double decode_ms = gen_res ? gen_res.value().decode_ms : 0.0;
+      const double prefill_tps = gen_res ? gen_res.value().prefill_tok_per_sec : 0.0;
+      const double decode_tps = gen_res ? gen_res.value().decode_tok_per_sec : 0.0;
+      const double ttft_ms = gen_res ? gen_res.value().ttft_ms : 0.0;
+
+      std::ostringstream tail;
+      tail << "data: {\"id\":" << json_escape(req_id)
+           << ",\"object\":\"chat.completion.chunk\",\"created\":" << created_ts
+           << ",\"model\":" << json_escape(model_name)
+           << ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+           << json_escape(finish_reason) << "}]"
+           << ",\"usage\":{\"prompt_tokens\":" << prompt_tokens.size()
+           << ",\"completion_tokens\":" << completion_tok_n
+           << ",\"total_tokens\":" << (prompt_tokens.size() + completion_tok_n) << "}"
+           << ",\"timings\":{\"prompt_n\":" << prompt_tokens.size()
+           << ",\"prompt_ms\":" << prefill_ms
+           << ",\"prompt_per_second\":" << prefill_tps
+           << ",\"predicted_n\":" << completion_tok_n
+           << ",\"predicted_ms\":" << decode_ms
+           << ",\"predicted_per_second\":" << decode_tps
+           << ",\"ttft_ms\":" << ttft_ms << "}}\n\n"
+           << "data: [DONE]\n\n";
+      (void)send_all(sock, tail.str());
+      close_guard();
+      return;
+    }
+
+    // Non-streaming chat completion.
+    bool stop_hit = false;
+    std::string raw_accum;
+    auto on_tok = [&](int32_t tok, std::string_view piece) {
+      if (stop_hit || engine_->config().is_eos(tok)) return;
+      raw_accum.append(piece);
+      for (const auto& s : stop_seqs) {
+        if (raw_accum.find(s) != std::string::npos) {
+          stop_hit = true;
+          cancel_flag.store(true, std::memory_order_release);
+          return;
+        }
+      }
+    };
+
+    auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag);
+    clear_cancel();
+
+    if (!gen_res && !(stop_hit && gen_res.status().code == ErrorCode::Cancelled)) {
+      send_json_error(sock, 500, "Internal Server Error", "inference_error",
+                      gen_res.status().message);
+      close_guard();
+      return;
+    }
+
+    std::string raw_output = gen_res ? gen_res.value().generated_text : raw_accum;
+    for (const auto& s : stop_seqs) {
+      const size_t cut = raw_output.find(s);
+      if (cut != std::string::npos) raw_output.resize(cut);
+    }
+
+    const ParsedAssistantOutput parsed = parse_assistant_output(raw_output);
+    const bool has_tools = !parsed.tool_calls.empty();
+    const char* finish_reason = has_tools ? "tool_calls" : "stop";
+    if (!has_tools && gen_res && !gen_res.value().generated_tokens.empty() &&
+        static_cast<int32_t>(gen_res.value().generated_tokens.size()) >= max_tokens &&
+        !engine_->config().is_eos(gen_res.value().generated_tokens.back()) && !stop_hit) {
+      finish_reason = "length";
+    }
+
+    bool json_valid = true;
+    if (json_mode) {
+      auto chk = parse_json(parsed.content);
+      json_valid = chk.is_ok();
+    }
+
+    const size_t comp_tokens = gen_res ? gen_res.value().generated_tokens.size() : 0;
+    const double prefill_ms = gen_res ? gen_res.value().prefill_ms : 0.0;
+    const double decode_ms = gen_res ? gen_res.value().decode_ms : 0.0;
+    const double prefill_tps = gen_res ? gen_res.value().prefill_tok_per_sec : 0.0;
+    const double decode_tps = gen_res ? gen_res.value().decode_tok_per_sec : 0.0;
+    const double ttft_ms = gen_res ? gen_res.value().ttft_ms : 0.0;
+
+    std::ostringstream resp;
+    resp << "{\"id\":" << json_escape(req_id)
+         << ",\"object\":\"chat.completion\",\"created\":" << created_ts
+         << ",\"model\":" << json_escape(model_name)
+         << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
+         << (parsed.content.empty() && has_tools ? "null" : json_escape(parsed.content));
+    if (!parsed.reasoning_content.empty()) {
+      resp << ",\"reasoning_content\":" << json_escape(parsed.reasoning_content);
+    }
+    if (has_tools) {
+      resp << ",\"tool_calls\":[";
+      for (size_t i = 0; i < parsed.tool_calls.size(); ++i) {
+        if (i > 0) resp << ",";
+        resp << "{\"id\":" << json_escape(parsed.tool_calls[i].id)
+             << ",\"type\":\"function\",\"function\":{\"name\":"
+             << json_escape(parsed.tool_calls[i].name) << ",\"arguments\":"
+             << json_escape(parsed.tool_calls[i].arguments_json) << "}}";
+      }
+      resp << "]";
+    }
+    resp << "},\"finish_reason\":" << json_escape(finish_reason) << "}]"
+         << ",\"usage\":{\"prompt_tokens\":" << prompt_tokens.size()
+         << ",\"completion_tokens\":" << comp_tokens
+         << ",\"total_tokens\":" << (prompt_tokens.size() + comp_tokens) << "}"
+         << ",\"timings\":{\"prompt_n\":" << prompt_tokens.size()
+         << ",\"prompt_ms\":" << prefill_ms
+         << ",\"prompt_per_second\":" << prefill_tps
+         << ",\"predicted_n\":" << comp_tokens
+         << ",\"predicted_ms\":" << decode_ms
+         << ",\"predicted_per_second\":" << decode_tps
+         << ",\"ttft_ms\":" << ttft_ms << "}";
+    if (json_mode) {
+      resp << ",\"json_valid\":" << (json_valid ? "true" : "false");
+    }
+    resp << "}";
+
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", resp.str());
+    close_guard();
+    return;
+  }
+
+  send_json_error(sock, 404, "Not Found", "invalid_request_error",
+                  "Unknown endpoint: " + method + " " + path);
+  close_guard();
+}
+
+}  // namespace aether

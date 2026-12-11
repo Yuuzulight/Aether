@@ -47,11 +47,16 @@ add_library(aether_core STATIC
   src/model/sampler.cpp
   src/tokenizer/bpe_tokenizer.cpp
   src/runtime/engine.cpp
+  src/server/http_server.cpp
 )
 
 target_include_directories(aether_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+if(WIN32)
+  target_link_libraries(aether_core PUBLIC ws2_32)
+endif()
 
 if(UNIX AND NOT APPLE)
   find_package(Threads REQUIRED)
