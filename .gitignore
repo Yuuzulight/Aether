@@ -1,0 +1,36 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+.vs/
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Compiled binaries and debug artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.a
+
+# Model weights and temporary dumps (never commit large weights)
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.f32
+*.tmp
+benchmarks_out/
