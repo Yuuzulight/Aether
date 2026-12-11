@@ -34,6 +34,10 @@ add_library(aether_core STATIC
   src/model/config.cpp
   src/model/sequence_state.cpp
   src/model/transformer.cpp
+  src/model/moe.cpp
+  src/model/hybrid_attention.cpp
+  src/model/hybrid_model.cpp
+  src/model/speculative.cpp
   src/model/sampler.cpp
   src/tokenizer/bpe_tokenizer.cpp
   src/runtime/engine.cpp
@@ -82,6 +86,7 @@ if(AETHER_BUILD_TESTS)
     test_formats
     test_cpu_ops
     test_cuda_backend
+    test_moe_hybrid
     test_transformer
     test_tokenizer
   )

@@ -13,8 +13,8 @@ namespace aether {
 
 enum class LayerStateKind {
   KvCache = 0,
-  RecurrentDelta,  // Phase 3: Gated DeltaNet fixed-size recurrent state
-  SparseIndex,     // Phase 3: Qwen Sparse Attention (QSA) indexer + KV slice
+  RecurrentDelta,  // Gated DeltaNet fixed-size recurrent state
+  SparseIndex,     // Qwen Sparse Attention (QSA) indexer + KV cache
 };
 
 struct LayerState {
@@ -47,10 +47,72 @@ class KvCacheLayerState final : public LayerState {
   std::vector<float> v_buf_;
 };
 
-// Polymorphic per-sequence state container supporting dense KV cache now and hybrid states in Phase 3.
+// Fixed-size recurrent memory state for Gated DeltaNet layers:
+// S[num_heads, key_dim, val_dim] plus optional short causal convolution history.
+class RecurrentDeltaLayerState final : public LayerState {
+ public:
+  RecurrentDeltaLayerState(int32_t num_heads, int32_t key_dim, int32_t val_dim,
+                           int32_t conv_dim = 0, int32_t conv_kernel = 4);
+
+  LayerStateKind kind() const override { return LayerStateKind::RecurrentDelta; }
+  void reset() override;
+  uint64_t byte_size() const override;
+
+  int32_t num_heads() const { return num_heads_; }
+  int32_t key_dim() const { return key_dim_; }
+  int32_t val_dim() const { return val_dim_; }
+  int32_t conv_dim() const { return conv_dim_; }
+  int32_t conv_kernel() const { return conv_kernel_; }
+
+  float* state_matrix(int32_t head_idx);
+  std::span<float> conv_state() { return conv_state_; }
+
+ private:
+  int32_t num_heads_ = 0;
+  int32_t key_dim_ = 0;
+  int32_t val_dim_ = 0;
+  int32_t conv_dim_ = 0;
+  int32_t conv_kernel_ = 4;
+  std::vector<float> s_buf_;
+  std::vector<float> conv_state_;
+};
+
+// Sparse attention state holding KV cache plus per-position indexer summary keys.
+class SparseIndexLayerState final : public LayerState {
+ public:
+  SparseIndexLayerState(int32_t max_seq_len, int32_t num_kv_heads, int32_t head_dim,
+                        int32_t index_dim);
+
+  LayerStateKind kind() const override { return LayerStateKind::SparseIndex; }
+  void reset() override;
+  uint64_t byte_size() const override;
+
+  int32_t max_seq_len() const { return max_seq_len_; }
+  int32_t kv_stride() const { return kv_stride_; }
+  int32_t index_dim() const { return index_dim_; }
+
+  float* k_at(int32_t pos);
+  float* v_at(int32_t pos);
+  float* index_key_at(int32_t pos);
+  std::span<const float> k_span(int32_t length) const;
+  std::span<const float> v_span(int32_t length) const;
+  std::span<const float> index_keys_span(int32_t length) const;
+
+ private:
+  int32_t max_seq_len_ = 0;
+  int32_t kv_stride_ = 0;
+  int32_t index_dim_ = 0;
+  std::vector<float> k_buf_;
+  std::vector<float> v_buf_;
+  std::vector<float> idx_buf_;
+};
+
+// Polymorphic per-sequence state container supporting dense KV cache and hybrid DeltaNet/QSA states.
 class SequenceState {
  public:
   static Result<SequenceState> create_dense_kv(const ModelConfig& cfg, int32_t max_seq_len);
+  static Result<SequenceState> create_hybrid(int32_t max_seq_len,
+                                             std::vector<std::unique_ptr<LayerState>> layers);
 
   void reset();
   int32_t seq_len() const { return seq_len_; }
@@ -59,8 +121,12 @@ class SequenceState {
   size_t num_layers() const { return layers_.size(); }
   uint64_t total_byte_size() const;
 
+  LayerState* layer(size_t layer_idx);
+  const LayerState* layer(size_t layer_idx) const;
   KvCacheLayerState* kv_layer(size_t layer_idx);
   const KvCacheLayerState* kv_layer(size_t layer_idx) const;
+  RecurrentDeltaLayerState* delta_layer(size_t layer_idx);
+  SparseIndexLayerState* sparse_layer(size_t layer_idx);
 
  private:
   int32_t max_seq_len_ = 0;

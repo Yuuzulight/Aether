@@ -39,6 +39,82 @@ std::span<const float> KvCacheLayerState::v_span(int32_t length) const {
   return std::span<const float>(v_buf_.data(), elems);
 }
 
+RecurrentDeltaLayerState::RecurrentDeltaLayerState(int32_t num_heads, int32_t key_dim,
+                                                   int32_t val_dim, int32_t conv_dim,
+                                                   int32_t conv_kernel)
+    : num_heads_(num_heads),
+      key_dim_(key_dim),
+      val_dim_(val_dim),
+      conv_dim_(conv_dim),
+      conv_kernel_(conv_kernel) {
+  const size_t s_elems =
+      static_cast<size_t>(num_heads_) * static_cast<size_t>(key_dim_) * static_cast<size_t>(val_dim_);
+  s_buf_.assign(s_elems, 0.0f);
+  if (conv_dim_ > 0 && conv_kernel_ > 1) {
+    conv_state_.assign(static_cast<size_t>(conv_dim_) * static_cast<size_t>(conv_kernel_ - 1), 0.0f);
+  }
+}
+
+void RecurrentDeltaLayerState::reset() {
+  std::fill(s_buf_.begin(), s_buf_.end(), 0.0f);
+  std::fill(conv_state_.begin(), conv_state_.end(), 0.0f);
+}
+
+uint64_t RecurrentDeltaLayerState::byte_size() const {
+  return static_cast<uint64_t>(s_buf_.size() + conv_state_.size()) * sizeof(float);
+}
+
+float* RecurrentDeltaLayerState::state_matrix(int32_t head_idx) {
+  return s_buf_.data() +
+         static_cast<size_t>(head_idx) * static_cast<size_t>(key_dim_) * static_cast<size_t>(val_dim_);
+}
+
+SparseIndexLayerState::SparseIndexLayerState(int32_t max_seq_len, int32_t num_kv_heads,
+                                             int32_t head_dim, int32_t index_dim)
+    : max_seq_len_(max_seq_len), kv_stride_(num_kv_heads * head_dim), index_dim_(index_dim) {
+  const size_t elems = static_cast<size_t>(max_seq_len_) * static_cast<size_t>(kv_stride_);
+  k_buf_.assign(elems, 0.0f);
+  v_buf_.assign(elems, 0.0f);
+  idx_buf_.assign(static_cast<size_t>(max_seq_len_) * static_cast<size_t>(index_dim_), 0.0f);
+}
+
+void SparseIndexLayerState::reset() {
+  std::fill(k_buf_.begin(), k_buf_.end(), 0.0f);
+  std::fill(v_buf_.begin(), v_buf_.end(), 0.0f);
+  std::fill(idx_buf_.begin(), idx_buf_.end(), 0.0f);
+}
+
+uint64_t SparseIndexLayerState::byte_size() const {
+  return static_cast<uint64_t>(k_buf_.size() + v_buf_.size() + idx_buf_.size()) * sizeof(float);
+}
+
+float* SparseIndexLayerState::k_at(int32_t pos) {
+  return k_buf_.data() + static_cast<size_t>(pos) * static_cast<size_t>(kv_stride_);
+}
+
+float* SparseIndexLayerState::v_at(int32_t pos) {
+  return v_buf_.data() + static_cast<size_t>(pos) * static_cast<size_t>(kv_stride_);
+}
+
+float* SparseIndexLayerState::index_key_at(int32_t pos) {
+  return idx_buf_.data() + static_cast<size_t>(pos) * static_cast<size_t>(index_dim_);
+}
+
+std::span<const float> SparseIndexLayerState::k_span(int32_t length) const {
+  return std::span<const float>(k_buf_.data(),
+                                static_cast<size_t>(length) * static_cast<size_t>(kv_stride_));
+}
+
+std::span<const float> SparseIndexLayerState::v_span(int32_t length) const {
+  return std::span<const float>(v_buf_.data(),
+                                static_cast<size_t>(length) * static_cast<size_t>(kv_stride_));
+}
+
+std::span<const float> SparseIndexLayerState::index_keys_span(int32_t length) const {
+  return std::span<const float>(idx_buf_.data(),
+                                static_cast<size_t>(length) * static_cast<size_t>(index_dim_));
+}
+
 Result<SequenceState> SequenceState::create_dense_kv(const ModelConfig& cfg, int32_t max_seq_len) {
   if (max_seq_len <= 0) {
     return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be positive");
@@ -62,6 +138,17 @@ Result<SequenceState> SequenceState::create_dense_kv(const ModelConfig& cfg, int
   return state;
 }
 
+Result<SequenceState> SequenceState::create_hybrid(int32_t max_seq_len,
+                                                   std::vector<std::unique_ptr<LayerState>> layers) {
+  if (max_seq_len <= 0) {
+    return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be positive");
+  }
+  SequenceState state;
+  state.max_seq_len_ = max_seq_len;
+  state.layers_ = std::move(layers);
+  return state;
+}
+
 void SequenceState::reset() {
   seq_len_ = 0;
   for (auto& layer : layers_) {
@@ -77,16 +164,40 @@ uint64_t SequenceState::total_byte_size() const {
   return total;
 }
 
+LayerState* SequenceState::layer(size_t layer_idx) {
+  return layer_idx < layers_.size() ? layers_[layer_idx].get() : nullptr;
+}
+
+const LayerState* SequenceState::layer(size_t layer_idx) const {
+  return layer_idx < layers_.size() ? layers_[layer_idx].get() : nullptr;
+}
+
 KvCacheLayerState* SequenceState::kv_layer(size_t layer_idx) {
-  if (layer_idx >= layers_.size()) return nullptr;
-  if (layers_[layer_idx]->kind() != LayerStateKind::KvCache) return nullptr;
+  if (layer_idx >= layers_.size() || layers_[layer_idx]->kind() != LayerStateKind::KvCache) {
+    return nullptr;
+  }
   return static_cast<KvCacheLayerState*>(layers_[layer_idx].get());
 }
 
 const KvCacheLayerState* SequenceState::kv_layer(size_t layer_idx) const {
-  if (layer_idx >= layers_.size()) return nullptr;
-  if (layers_[layer_idx]->kind() != LayerStateKind::KvCache) return nullptr;
+  if (layer_idx >= layers_.size() || layers_[layer_idx]->kind() != LayerStateKind::KvCache) {
+    return nullptr;
+  }
   return static_cast<const KvCacheLayerState*>(layers_[layer_idx].get());
+}
+
+RecurrentDeltaLayerState* SequenceState::delta_layer(size_t layer_idx) {
+  if (layer_idx >= layers_.size() || layers_[layer_idx]->kind() != LayerStateKind::RecurrentDelta) {
+    return nullptr;
+  }
+  return static_cast<RecurrentDeltaLayerState*>(layers_[layer_idx].get());
+}
+
+SparseIndexLayerState* SequenceState::sparse_layer(size_t layer_idx) {
+  if (layer_idx >= layers_.size() || layers_[layer_idx]->kind() != LayerStateKind::SparseIndex) {
+    return nullptr;
+  }
+  return static_cast<SparseIndexLayerState*>(layers_[layer_idx].get());
 }
 
 }  // namespace aether
