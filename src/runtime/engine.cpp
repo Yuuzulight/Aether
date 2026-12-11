@@ -19,13 +19,23 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
   auto archive_res = SafetensorsArchive::open(model_dir);
   if (!archive_res) return archive_res.status();
 
-  auto model_res = DenseTransformerModel::load(cfg_res.value(), *archive_res.value());
+  std::optional<QuantManifest> quant_manifest;
+  const auto q_path = model_dir / "aether_quant.json";
+  if (std::filesystem::exists(q_path, ec)) {
+    auto qm = QuantManifest::load(q_path);
+    if (!qm) return qm.status();
+    quant_manifest = std::move(qm.value());
+  }
+
+  auto model_res = DenseTransformerModel::load(
+      cfg_res.value(), *archive_res.value(), quant_manifest ? &(*quant_manifest) : nullptr);
   if (!model_res) return model_res.status();
 
   auto engine = std::make_unique<InferenceEngine>();
   engine->options_ = options;
   engine->config_ = std::move(cfg_res.value());
   engine->archive_ = std::move(archive_res.value());
+  engine->quant_manifest_ = std::move(quant_manifest);
   engine->backend_ = std::make_unique<CpuBackend>(options.num_threads);
   engine->model_ = std::move(model_res.value());
 
@@ -43,9 +53,10 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
   if (want_cuda) {
     auto cb = CudaBackend::create(0);
     if (cb) {
-      auto runner = CudaModelRunner::create(*cb.value(), engine->config_, *engine->archive_,
-                                            std::max(1, options.context_limit),
-                                            options.vram_budget_bytes);
+      auto runner = CudaModelRunner::create(
+          *cb.value(), engine->config_, *engine->archive_,
+          std::max(1, options.context_limit), options.vram_budget_bytes,
+          engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr);
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());

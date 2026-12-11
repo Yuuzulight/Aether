@@ -8,11 +8,13 @@
 
 #include "aether/core/status.hpp"
 #include "aether/model/config.hpp"
+#include "aether/quant/formats.hpp"
 
 namespace aether {
 
 enum class LayerStateKind {
   KvCache = 0,
+  QuantizedKvCache,
   RecurrentDelta,  // Gated DeltaNet fixed-size recurrent state
   SparseIndex,     // Qwen Sparse Attention (QSA) indexer + KV cache
 };
@@ -45,6 +47,28 @@ class KvCacheLayerState final : public LayerState {
   int32_t kv_stride_ = 0;
   std::vector<float> k_buf_;
   std::vector<float> v_buf_;
+};
+
+// Quantized KV cache storing K/V vectors in groupwise AQ8_0 or AQ4_0 blocks.
+class QuantizedKvCacheLayerState final : public LayerState {
+ public:
+  QuantizedKvCacheLayerState(int32_t max_seq_len, int32_t num_kv_heads, int32_t head_dim,
+                             QuantFormat kv_fmt);
+
+  LayerStateKind kind() const override { return LayerStateKind::QuantizedKvCache; }
+  void reset() override;
+  uint64_t byte_size() const override;
+
+  Status write_kv(int32_t pos, std::span<const float> k, std::span<const float> v);
+  Status read_kv_range(int32_t seq_len, std::vector<float>& k_out, std::vector<float>& v_out) const;
+
+ private:
+  int32_t max_seq_len_ = 0;
+  int32_t kv_stride_ = 0;
+  QuantFormat fmt_ = QuantFormat::AQ8_0;
+  size_t row_bytes_ = 0;
+  std::vector<std::byte> k_buf_;
+  std::vector<std::byte> v_buf_;
 };
 
 // Fixed-size recurrent memory state for Gated DeltaNet layers:

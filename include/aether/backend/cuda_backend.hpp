@@ -13,6 +13,7 @@
 #include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
 #include "aether/model/transformer.hpp"
+#include "aether/quant/compiler.hpp"
 
 namespace aether {
 
@@ -102,7 +103,8 @@ class CudaModelRunner {
  public:
   static Result<std::unique_ptr<CudaModelRunner>> create(
       CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
-      int32_t max_seq_len, uint64_t vram_budget_bytes = 0);
+      int32_t max_seq_len, uint64_t vram_budget_bytes = 0,
+      const QuantManifest* quant_manifest = nullptr);
   ~CudaModelRunner();
 
   CudaModelRunner(const CudaModelRunner&) = delete;
@@ -123,6 +125,9 @@ class CudaModelRunner {
   struct GpuTensor {
     CuDevicePtr ptr = 0;
     DType dtype = DType::F32;
+    QuantFormat qfmt = QuantFormat::None;
+    int64_t rows = 0;
+    int64_t cols = 0;
     size_t bytes = 0;
   };
   struct GpuLayer {
@@ -134,11 +139,15 @@ class CudaModelRunner {
     CuDevicePtr v_cache = 0;
   };
 
-  Result<GpuTensor> upload_tensor(SafetensorsArchive& archive, const std::string& name, bool required);
+  Result<GpuTensor> upload_tensor(SafetensorsArchive& archive, const std::string& name, bool required,
+                                  const QuantManifest* quant_manifest = nullptr);
   void release_all();
 
   CudaBackend* backend_ = nullptr;
   ModelConfig cfg_{};
+  const QuantManifest* quant_manifest_ = nullptr;
+  TensorView host_embed_view_{};
+  QuantFormat host_embed_qfmt_ = QuantFormat::None;
   int32_t max_seq_len_ = 0;
   int32_t seq_len_ = 0;
   uint64_t total_vram_bytes_ = 0;

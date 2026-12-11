@@ -39,6 +39,57 @@ std::span<const float> KvCacheLayerState::v_span(int32_t length) const {
   return std::span<const float>(v_buf_.data(), elems);
 }
 
+QuantizedKvCacheLayerState::QuantizedKvCacheLayerState(int32_t max_seq_len, int32_t num_kv_heads,
+                                                       int32_t head_dim, QuantFormat kv_fmt)
+    : max_seq_len_(max_seq_len), kv_stride_(num_kv_heads * head_dim), fmt_(kv_fmt) {
+  auto rb = quant_row_bytes(fmt_, kv_stride_);
+  row_bytes_ = rb ? rb.value() : 0;
+  const size_t total = static_cast<size_t>(max_seq_len_) * row_bytes_;
+  k_buf_.assign(total, std::byte{0});
+  v_buf_.assign(total, std::byte{0});
+}
+
+void QuantizedKvCacheLayerState::reset() {
+  std::fill(k_buf_.begin(), k_buf_.end(), std::byte{0});
+  std::fill(v_buf_.begin(), v_buf_.end(), std::byte{0});
+}
+
+uint64_t QuantizedKvCacheLayerState::byte_size() const {
+  return static_cast<uint64_t>(k_buf_.size() + v_buf_.size());
+}
+
+Status QuantizedKvCacheLayerState::write_kv(int32_t pos, std::span<const float> k,
+                                            std::span<const float> v) {
+  if (pos < 0 || pos >= max_seq_len_ || row_bytes_ == 0) {
+    return Status::err(ErrorCode::BoundsError, "QuantizedKvCacheLayerState pos out of bounds");
+  }
+  const size_t off = static_cast<size_t>(pos) * row_bytes_;
+  Status st = quantize_row(fmt_, k, std::span<std::byte>(k_buf_.data() + off, row_bytes_));
+  if (st) st = quantize_row(fmt_, v, std::span<std::byte>(v_buf_.data() + off, row_bytes_));
+  return st;
+}
+
+Status QuantizedKvCacheLayerState::read_kv_range(int32_t seq_len, std::vector<float>& k_out,
+                                                 std::vector<float>& v_out) const {
+  if (seq_len < 0 || seq_len > max_seq_len_ || row_bytes_ == 0) {
+    return Status::err(ErrorCode::BoundsError, "QuantizedKvCacheLayerState seq_len out of bounds");
+  }
+  const size_t stride = static_cast<size_t>(kv_stride_);
+  k_out.resize(static_cast<size_t>(seq_len) * stride);
+  v_out.resize(static_cast<size_t>(seq_len) * stride);
+  for (int32_t p = 0; p < seq_len; ++p) {
+    const size_t q_off = static_cast<size_t>(p) * row_bytes_;
+    const size_t f_off = static_cast<size_t>(p) * stride;
+    Status st = dequantize_row(fmt_, std::span<const std::byte>(k_buf_.data() + q_off, row_bytes_),
+                               std::span<float>(k_out.data() + f_off, stride));
+    if (!st) return st;
+    st = dequantize_row(fmt_, std::span<const std::byte>(v_buf_.data() + q_off, row_bytes_),
+                        std::span<float>(v_out.data() + f_off, stride));
+    if (!st) return st;
+  }
+  return Status::ok();
+}
+
 RecurrentDeltaLayerState::RecurrentDeltaLayerState(int32_t num_heads, int32_t key_dim,
                                                    int32_t val_dim, int32_t conv_dim,
                                                    int32_t conv_kernel)

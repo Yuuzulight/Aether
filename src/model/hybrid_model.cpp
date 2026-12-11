@@ -110,9 +110,9 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
       KvCacheLayerState* kv = state.kv_layer(l);
       if (!kv) return Status::err(ErrorCode::InternalError, "Missing KvCacheLayerState");
       std::vector<float> q(q_dim), k(kv_dim), v(kv_dim), a(q_dim);
-      if (st) st = backend.matvec(q, lw.gqa.q_proj, xb);
-      if (st) st = backend.matvec(k, lw.gqa.k_proj, xb);
-      if (st) st = backend.matvec(v, lw.gqa.v_proj, xb);
+      if (st) st = backend.matvec(q, lw.gqa.q_proj.view, xb);
+      if (st) st = backend.matvec(k, lw.gqa.k_proj.view, xb);
+      if (st) st = backend.matvec(v, lw.gqa.v_proj.view, xb);
       if (st) st = backend.rope_inplace(q, cfg_.base.num_attention_heads, cfg_.base.head_dim, pos, cfg_.base.rope_theta);
       if (st) st = backend.rope_inplace(k, cfg_.base.num_key_value_heads, cfg_.base.head_dim, pos, cfg_.base.rope_theta);
       if (!st) return st;
@@ -121,7 +121,7 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
       st = backend.gqa_attention(a, q, kv->k_span(pos + 1), kv->v_span(pos + 1),
                                  cfg_.base.num_attention_heads, cfg_.base.num_key_value_heads,
                                  cfg_.base.head_dim, pos + 1);
-      if (st) st = backend.matvec(attn_out, lw.gqa.o_proj, a);
+      if (st) st = backend.matvec(attn_out, lw.gqa.o_proj.view, a);
     } else if (lw.attn_kind == LayerAttentionKind::GatedDeltaNet) {
       RecurrentDeltaLayerState* ds = state.delta_layer(l);
       if (!ds) return Status::err(ErrorCode::InternalError, "Missing RecurrentDeltaLayerState");
@@ -144,10 +144,10 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
 
     if (lw.ffn_kind == LayerFfnKind::DenseSwiGlu) {
       std::vector<float> gate(inter), up(inter), swi(inter);
-      st = backend.matvec(gate, lw.dense_ffn.gate_proj, xb);
-      if (st) st = backend.matvec(up, lw.dense_ffn.up_proj, xb);
+      st = backend.matvec(gate, lw.dense_ffn.gate_proj.view, xb);
+      if (st) st = backend.matvec(up, lw.dense_ffn.up_proj.view, xb);
       if (st) st = backend.swiglu(swi, gate, up);
-      if (st) st = backend.matvec(ffn_out, lw.dense_ffn.down_proj, swi);
+      if (st) st = backend.matvec(ffn_out, lw.dense_ffn.down_proj.view, swi);
     } else {
       st = MoeLayer::forward(backend, static_cast<int32_t>(l), cfg_.moe, lw.moe_ffn,
                              xb, ffn_out, scheduler);

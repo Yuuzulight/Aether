@@ -15,6 +15,7 @@
 #include "aether/format/json.hpp"
 #include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
+#include "aether/quant/compiler.hpp"
 #include "aether/runtime/engine.hpp"
 #include "aether/scheduler/schedulers.hpp"
 
@@ -40,6 +41,7 @@ void print_usage() {
             << "  aether-cli inspect <model_dir_or_file> [--json]\n"
             << "  aether-cli verify <model_dir_or_file> [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
+            << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
                "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
@@ -224,6 +226,56 @@ int main(int argc, char** argv) {
                   << "% combined_hit=" << (r.combined_hit_rate * 100.0)
                   << "% nvme_misses=" << r.telemetry.nvme_misses << "\n";
       }
+    }
+    return 0;
+  }
+
+  if (cmd == "quantize") {
+    std::filesystem::path src_dir, dst_dir;
+    std::string fmt_str = "aq4_0";
+    uint64_t budget_mb = 0;
+    float outlier_sigma = 0.0f;
+    for (int i = 2; i < argc; ++i) {
+      const std::string arg = argv[i];
+      auto nv = [&](const char* f) -> std::string {
+        if (i + 1 >= argc) { std::cerr << "Missing value for " << f << "\n"; std::exit(1); }
+        return argv[++i];
+      };
+      if (arg == "--model") src_dir = nv("--model");
+      else if (arg == "--out") dst_dir = nv("--out");
+      else if (arg == "--format") fmt_str = nv("--format");
+      else if (arg == "--budget-mb") budget_mb = std::stoull(nv("--budget-mb"));
+      else if (arg == "--outliers") outlier_sigma = std::stof(nv("--outliers"));
+      else if (arg == "--json") as_json = true;
+    }
+    if (src_dir.empty() || dst_dir.empty()) {
+      std::cerr << "--model and --out are required for quantize\n";
+      return 1;
+    }
+    aether::QuantCompileOptions qopts;
+    if (fmt_str == "mixed") {
+      qopts.mixed_precision = true;
+      qopts.default_format = aether::QuantFormat::AQ4_0;
+    } else {
+      auto fr = aether::parse_quant_format(fmt_str);
+      if (!fr) { std::cerr << fr.status().to_string() << "\n"; return 1; }
+      qopts.default_format = fr.value();
+    }
+    qopts.target_budget_bytes = budget_mb * 1024ull * 1024ull;
+    qopts.outlier_sigma = outlier_sigma;
+    auto res = aether::QuantizationCompiler::compile(src_dir, dst_dir, qopts);
+    if (!res) { std::cerr << res.status().to_string() << "\n"; return 1; }
+    const auto& rep = res.value();
+    if (as_json) {
+      std::cout << "{\"original_bytes\":" << rep.original_bytes
+                << ",\"quantized_bytes\":" << rep.quantized_bytes
+                << ",\"avg_bits_per_weight\":" << rep.avg_bits_per_weight
+                << ",\"quantized_tensors\":" << rep.quantized_tensor_count
+                << ",\"unquantized_tensors\":" << rep.unquantized_tensor_count << "}\n";
+    } else {
+      std::cout << "Quantized " << rep.quantized_tensor_count << " tensors ("
+                << rep.original_bytes << " -> " << rep.quantized_bytes << " bytes, "
+                << rep.avg_bits_per_weight << " bpw)\n";
     }
     return 0;
   }

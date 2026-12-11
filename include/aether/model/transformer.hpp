@@ -13,6 +13,7 @@
 #include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
 #include "aether/model/sequence_state.hpp"
+#include "aether/quant/compiler.hpp"
 
 namespace aether {
 
@@ -26,11 +27,18 @@ struct LayerStats {
 
 using LayerStatsCallback = std::function<void(const LayerStats&)>;
 
+struct LinearWeight {
+  TensorView view;
+  QuantFormat qfmt = QuantFormat::None;
+  int64_t rows = 0;
+  int64_t cols = 0;
+};
+
 struct AttentionBlockWeights {
-  TensorView q_proj;
-  TensorView k_proj;
-  TensorView v_proj;
-  TensorView o_proj;
+  LinearWeight q_proj;
+  LinearWeight k_proj;
+  LinearWeight v_proj;
+  LinearWeight o_proj;
   std::optional<TensorView> q_bias;
   std::optional<TensorView> k_bias;
   std::optional<TensorView> v_bias;
@@ -40,9 +48,9 @@ struct AttentionBlockWeights {
 };
 
 struct FfnBlockWeights {
-  TensorView gate_proj;
-  TensorView up_proj;
-  TensorView down_proj;
+  LinearWeight gate_proj;
+  LinearWeight up_proj;
+  LinearWeight down_proj;
 };
 
 struct TransformerLayerWeights {
@@ -54,7 +62,8 @@ struct TransformerLayerWeights {
 
 class DenseTransformerModel {
  public:
-  static Result<DenseTransformerModel> load(const ModelConfig& cfg, SafetensorsArchive& archive);
+  static Result<DenseTransformerModel> load(const ModelConfig& cfg, SafetensorsArchive& archive,
+                                            const QuantManifest* quant_manifest = nullptr);
 
   const ModelConfig& config() const { return cfg_; }
 
@@ -85,9 +94,9 @@ class DenseTransformerModel {
   void ensure_scratch() const;
 
   ModelConfig cfg_;
-  TensorView embed_tokens_;
+  LinearWeight embed_tokens_;
   TensorView final_norm_;
-  TensorView lm_head_;
+  LinearWeight lm_head_;
   std::vector<TransformerLayerWeights> layers_;
   mutable ScratchBuffers scratch_;
 };

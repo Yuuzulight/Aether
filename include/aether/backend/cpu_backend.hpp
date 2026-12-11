@@ -14,6 +14,7 @@ class CpuBackend final : public Backend {
   DeviceType device_type() const override { return DeviceType::Cpu; }
   DeviceInfo device_info() const override;
   size_t num_threads() const { return pool_.num_threads(); }
+  ThreadPool& thread_pool() { return pool_; }
 
   Status rms_norm(std::span<float> out, std::span<const float> x,
                   const TensorView& weight, double eps) override;

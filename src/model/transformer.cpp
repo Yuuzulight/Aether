@@ -5,6 +5,8 @@
 #include <limits>
 #include <string>
 
+#include "aether/backend/cpu_backend.hpp"
+
 namespace aether {
 
 namespace {
@@ -23,13 +25,29 @@ Status require_shape(const TensorView& tv, std::initializer_list<int64_t> expect
   return tv.validate();
 }
 
-Result<TensorView> load_required_2d(SafetensorsArchive& archive, const std::string& name,
-                                    int64_t rows, int64_t cols) {
+Result<LinearWeight> load_linear_2d(SafetensorsArchive& archive, const std::string& name,
+                                    int64_t rows, int64_t cols, const QuantManifest* qm) {
   auto tv = archive.tensor(name);
   if (!tv) return tv.status();
+  if (qm) {
+    const auto it = qm->tensors.find(name);
+    if (it != qm->tensors.end()) {
+      const auto& spec = it->second;
+      if (spec.rows != rows || spec.cols != cols) {
+        return Status::err(ErrorCode::BoundsError, "QuantManifest shape mismatch for: " + name);
+      }
+      auto rb_res = quant_row_bytes(spec.format, cols);
+      if (!rb_res) return rb_res.status();
+      const size_t expected_bytes = static_cast<size_t>(rows) * rb_res.value();
+      if (tv.value().dtype != DType::U8 || tv.value().byte_size != expected_bytes) {
+        return Status::err(ErrorCode::BoundsError, "Quantized payload size mismatch for: " + name);
+      }
+      return LinearWeight{tv.value(), spec.format, rows, cols};
+    }
+  }
   Status st = require_shape(tv.value(), {rows, cols}, name);
   if (!st) return st;
-  return tv.value();
+  return LinearWeight{tv.value(), QuantFormat::None, rows, cols};
 }
 
 Result<TensorView> load_required_1d(SafetensorsArchive& archive, const std::string& name,
@@ -49,6 +67,33 @@ Result<std::optional<TensorView>> load_optional_1d(SafetensorsArchive& archive,
   Status st = require_shape(tv.value(), {len}, name);
   if (!st) return st;
   return std::optional<TensorView>{tv.value()};
+}
+
+Status eval_linear(Backend& backend, std::span<float> out, const LinearWeight& w,
+                   std::span<const float> x) {
+  if (w.qfmt == QuantFormat::None) {
+    return backend.matvec(out, w.view, x);
+  }
+  ThreadPool* pool = nullptr;
+  if (backend.device_type() == DeviceType::Cpu) {
+    pool = &static_cast<CpuBackend&>(backend).thread_pool();
+  }
+  return matvec_quantized_cpu(out, std::span<const std::byte>(w.view.data, w.view.byte_size),
+                              w.qfmt, w.rows, w.cols, x, nullptr, pool);
+}
+
+Status eval_embed(Backend& backend, std::span<float> out, const LinearWeight& emb,
+                  int32_t token_id) {
+  if (emb.qfmt == QuantFormat::None) {
+    return backend.embed_lookup(out, emb.view, token_id);
+  }
+  if (token_id < 0 || token_id >= emb.rows) {
+    return Status::err(ErrorCode::BoundsError, "Quantized embed token_id out of range");
+  }
+  auto rb = quant_row_bytes(emb.qfmt, emb.cols);
+  if (!rb) return rb.status();
+  const size_t off = static_cast<size_t>(token_id) * rb.value();
+  return dequantize_row(emb.qfmt, std::span<const std::byte>(emb.view.data + off, rb.value()), out);
 }
 
 LayerStats compute_stats(int32_t layer_idx, std::span<const float> vec) {
@@ -75,15 +120,16 @@ LayerStats compute_stats(int32_t layer_idx, std::span<const float> vec) {
 }  // namespace
 
 Result<DenseTransformerModel> DenseTransformerModel::load(const ModelConfig& cfg,
-                                                          SafetensorsArchive& archive) {
+                                                          SafetensorsArchive& archive,
+                                                          const QuantManifest* quant_manifest) {
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
 
   DenseTransformerModel model;
   model.cfg_ = cfg;
 
-  auto embed_res = load_required_2d(archive, "model.embed_tokens.weight",
-                                    cfg.vocab_size, cfg.hidden_size);
+  auto embed_res = load_linear_2d(archive, "model.embed_tokens.weight",
+                                  cfg.vocab_size, cfg.hidden_size, quant_manifest);
   if (!embed_res) return embed_res.status();
   model.embed_tokens_ = embed_res.value();
 
@@ -92,7 +138,8 @@ Result<DenseTransformerModel> DenseTransformerModel::load(const ModelConfig& cfg
   model.final_norm_ = norm_res.value();
 
   if (archive.contains("lm_head.weight")) {
-    auto head_res = load_required_2d(archive, "lm_head.weight", cfg.vocab_size, cfg.hidden_size);
+    auto head_res = load_linear_2d(archive, "lm_head.weight", cfg.vocab_size, cfg.hidden_size,
+                                   quant_manifest);
     if (!head_res) return head_res.status();
     model.lm_head_ = head_res.value();
   } else if (cfg.tie_word_embeddings) {
@@ -114,19 +161,19 @@ Result<DenseTransformerModel> DenseTransformerModel::load(const ModelConfig& cfg
     if (!in_ln) return in_ln.status();
     lw.input_layernorm = in_ln.value();
 
-    auto qp = load_required_2d(archive, p + "self_attn.q_proj.weight", q_dim, cfg.hidden_size);
+    auto qp = load_linear_2d(archive, p + "self_attn.q_proj.weight", q_dim, cfg.hidden_size, quant_manifest);
     if (!qp) return qp.status();
     lw.attn.q_proj = qp.value();
 
-    auto kp = load_required_2d(archive, p + "self_attn.k_proj.weight", kv_dim, cfg.hidden_size);
+    auto kp = load_linear_2d(archive, p + "self_attn.k_proj.weight", kv_dim, cfg.hidden_size, quant_manifest);
     if (!kp) return kp.status();
     lw.attn.k_proj = kp.value();
 
-    auto vp = load_required_2d(archive, p + "self_attn.v_proj.weight", kv_dim, cfg.hidden_size);
+    auto vp = load_linear_2d(archive, p + "self_attn.v_proj.weight", kv_dim, cfg.hidden_size, quant_manifest);
     if (!vp) return vp.status();
     lw.attn.v_proj = vp.value();
 
-    auto op = load_required_2d(archive, p + "self_attn.o_proj.weight", cfg.hidden_size, q_dim);
+    auto op = load_linear_2d(archive, p + "self_attn.o_proj.weight", cfg.hidden_size, q_dim, quant_manifest);
     if (!op) return op.status();
     lw.attn.o_proj = op.value();
 
@@ -158,18 +205,18 @@ Result<DenseTransformerModel> DenseTransformerModel::load(const ModelConfig& cfg
     if (!post_ln) return post_ln.status();
     lw.post_attention_layernorm = post_ln.value();
 
-    auto gp = load_required_2d(archive, p + "mlp.gate_proj.weight",
-                               cfg.intermediate_size, cfg.hidden_size);
+    auto gp = load_linear_2d(archive, p + "mlp.gate_proj.weight",
+                             cfg.intermediate_size, cfg.hidden_size, quant_manifest);
     if (!gp) return gp.status();
     lw.ffn.gate_proj = gp.value();
 
-    auto up = load_required_2d(archive, p + "mlp.up_proj.weight",
-                               cfg.intermediate_size, cfg.hidden_size);
+    auto up = load_linear_2d(archive, p + "mlp.up_proj.weight",
+                             cfg.intermediate_size, cfg.hidden_size, quant_manifest);
     if (!up) return up.status();
     lw.ffn.up_proj = up.value();
 
-    auto dp = load_required_2d(archive, p + "mlp.down_proj.weight",
-                               cfg.hidden_size, cfg.intermediate_size);
+    auto dp = load_linear_2d(archive, p + "mlp.down_proj.weight",
+                             cfg.hidden_size, cfg.intermediate_size, quant_manifest);
     if (!dp) return dp.status();
     lw.ffn.down_proj = dp.value();
 
@@ -213,7 +260,7 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
   }
 
   ensure_scratch();
-  Status st = backend.embed_lookup(scratch_.x, embed_tokens_, token_id);
+  Status st = eval_embed(backend, scratch_.x, embed_tokens_, token_id);
   if (!st) return st;
   if (stats_cb) stats_cb(compute_stats(-1, scratch_.x));
 
@@ -234,11 +281,11 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
     st = backend.rms_norm(scratch_.xb, scratch_.x, lw.input_layernorm, cfg_.rms_norm_eps);
     if (!st) return st;
 
-    st = backend.matvec(scratch_.q, lw.attn.q_proj, scratch_.xb);
+    st = eval_linear(backend, scratch_.q, lw.attn.q_proj, scratch_.xb);
     if (!st) return st;
-    st = backend.matvec(scratch_.k, lw.attn.k_proj, scratch_.xb);
+    st = eval_linear(backend, scratch_.k, lw.attn.k_proj, scratch_.xb);
     if (!st) return st;
-    st = backend.matvec(scratch_.v, lw.attn.v_proj, scratch_.xb);
+    st = eval_linear(backend, scratch_.v, lw.attn.v_proj, scratch_.xb);
     if (!st) return st;
 
     if (lw.attn.q_bias) {
@@ -254,7 +301,6 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
       if (!st) return st;
     }
 
-    // Qwen3 per-head QK-Norm is applied BEFORE RoPE.
     if (lw.attn.q_norm) {
       for (int32_t h = 0; h < cfg_.num_attention_heads; ++h) {
         std::span<float> q_head(scratch_.q.data() + static_cast<size_t>(h) * hd, hd);
@@ -277,7 +323,6 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
                               cfg_.rope_theta);
     if (!st) return st;
 
-    // Store K and V into sequence cache at position `pos`.
     std::copy(scratch_.k.begin(), scratch_.k.end(), kv->k_at(pos));
     std::copy(scratch_.v.begin(), scratch_.v.end(), kv->v_at(pos));
 
@@ -286,7 +331,7 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
                                cfg_.num_key_value_heads, cfg_.head_dim, seq_len);
     if (!st) return st;
 
-    st = backend.matvec(scratch_.proj_out, lw.attn.o_proj, scratch_.attn_out);
+    st = eval_linear(backend, scratch_.proj_out, lw.attn.o_proj, scratch_.attn_out);
     if (!st) return st;
     if (lw.attn.o_bias) {
       st = backend.add_bias_inplace(scratch_.proj_out, *lw.attn.o_bias);
@@ -296,17 +341,16 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
     st = backend.add_inplace(scratch_.x, scratch_.proj_out);
     if (!st) return st;
 
-    // MLP block
     st = backend.rms_norm(scratch_.xb, scratch_.x, lw.post_attention_layernorm, cfg_.rms_norm_eps);
     if (!st) return st;
 
-    st = backend.matvec(scratch_.gate, lw.ffn.gate_proj, scratch_.xb);
+    st = eval_linear(backend, scratch_.gate, lw.ffn.gate_proj, scratch_.xb);
     if (!st) return st;
-    st = backend.matvec(scratch_.up, lw.ffn.up_proj, scratch_.xb);
+    st = eval_linear(backend, scratch_.up, lw.ffn.up_proj, scratch_.xb);
     if (!st) return st;
     st = backend.swiglu(scratch_.swiglu_out, scratch_.gate, scratch_.up);
     if (!st) return st;
-    st = backend.matvec(scratch_.proj_out, lw.ffn.down_proj, scratch_.swiglu_out);
+    st = eval_linear(backend, scratch_.proj_out, lw.ffn.down_proj, scratch_.swiglu_out);
     if (!st) return st;
     st = backend.add_inplace(scratch_.x, scratch_.proj_out);
     if (!st) return st;
@@ -318,7 +362,7 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
   if (!st) return st;
   if (stats_cb) stats_cb(compute_stats(cfg_.num_hidden_layers, scratch_.xb));
 
-  st = backend.matvec(logits_out, lm_head_, scratch_.xb);
+  st = eval_linear(backend, logits_out, lm_head_, scratch_.xb);
   if (!st) return st;
 
   state.set_seq_len(seq_len);

@@ -76,6 +76,7 @@ class InferenceEngine {
   EngineOptions options_;
   ModelConfig config_;
   std::unique_ptr<SafetensorsArchive> archive_;
+  std::optional<QuantManifest> quant_manifest_;
   std::unique_ptr<CpuBackend> backend_;
   std::unique_ptr<CudaBackend> cuda_backend_;
   std::unique_ptr<CudaModelRunner> cuda_runner_;
