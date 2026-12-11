@@ -72,20 +72,24 @@ TEST(FormatsSafetensorsTest, ValidAndRejectsOutOfBounds) {
   const auto good_path = dir / "model.safetensors";
   write_bytes(good_path, st);
 
-  auto sf = aether::SafetensorsFile::open(good_path);
-  ASSERT_TRUE(sf.is_ok());
-  EXPECT_EQ(sf.value()->tensor_count(), 1u);
-  auto tv = sf.value()->tensor("w");
-  ASSERT_TRUE(tv.is_ok());
-  EXPECT_FLOAT_EQ(tv.value().at_f32(3).value(), 4.0f);
-  EXPECT_TRUE(sf.value()->verify_all().is_ok());
+  {
+    auto sf = aether::SafetensorsFile::open(good_path);
+    ASSERT_TRUE(sf.is_ok());
+    EXPECT_EQ(sf.value()->tensor_count(), 1u);
+    auto tv = sf.value()->tensor("w");
+    ASSERT_TRUE(tv.is_ok());
+    EXPECT_FLOAT_EQ(tv.value().at_f32(3).value(), 4.0f);
+    EXPECT_TRUE(sf.value()->verify_all().is_ok());
+  }
 
   // Truncate payload -> must reject bounds
   st.resize(st.size() - 4);
   const auto bad_path = dir / "bad.safetensors";
   write_bytes(bad_path, st);
-  auto bad_sf = aether::SafetensorsFile::open(bad_path);
-  EXPECT_FALSE(bad_sf.is_ok());
+  {
+    auto bad_sf = aether::SafetensorsFile::open(bad_path);
+    EXPECT_FALSE(bad_sf.is_ok());
+  }
 
   std::filesystem::remove_all(dir);
 }
@@ -117,19 +121,23 @@ TEST(FormatsGgufTest, ValidV3AndCorruptRejection) {
   const auto good_path = dir / "valid.gguf";
   write_bytes(good_path, g);
 
-  auto gf = aether::GgufFile::open(good_path);
-  ASSERT_TRUE(gf.is_ok());
-  EXPECT_EQ(gf.value()->version(), 3u);
-  EXPECT_EQ(gf.value()->tensor_count(), 1u);
-  auto tv = gf.value()->tensor_view("tok.weight");
-  ASSERT_TRUE(tv.is_ok());
-  EXPECT_FLOAT_EQ(tv.value().at_f32(2).value(), 30.0f);
+  {
+    auto gf = aether::GgufFile::open(good_path);
+    ASSERT_TRUE(gf.is_ok());
+    EXPECT_EQ(gf.value()->version(), 3u);
+    EXPECT_EQ(gf.value()->tensor_count(), 1u);
+    auto tv = gf.value()->tensor_view("tok.weight");
+    ASSERT_TRUE(tv.is_ok());
+    EXPECT_FLOAT_EQ(tv.value().at_f32(2).value(), 30.0f);
+  }
 
   // Corrupt magic -> must fail
   g[0] = 'X';
   const auto bad_magic = dir / "bad_magic.gguf";
   write_bytes(bad_magic, g);
-  EXPECT_FALSE(aether::GgufFile::open(bad_magic).is_ok());
+  {
+    EXPECT_FALSE(aether::GgufFile::open(bad_magic).is_ok());
+  }
 
   std::filesystem::remove_all(dir);
 }

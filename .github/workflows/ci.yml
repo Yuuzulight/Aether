@@ -39,4 +39,4 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Run Python PyTorch Parity Tests
-        run: pytest tests/python/test_pytorch_parity.py -v
+        run: python -m pytest tests/python/test_pytorch_parity.py -v

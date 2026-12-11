@@ -10,6 +10,14 @@ foreach ($t in $tools) {
     }
 }
 
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vswhere) {
+    $vsPath = & $vswhere -latest -products * -property installationPath
+    if ($vsPath) {
+        Write-Host "[OK]   Visual Studio / BuildTools -> $vsPath"
+    }
+}
+
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 $ramGb = [Math]::Round(((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB), 2)
 Write-Host "CPU: $cpu"

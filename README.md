@@ -83,13 +83,13 @@ aether-cli generate --model /path/to/model --prompt "Hello" --max-tokens 32 --te
 
 ```bash
 # Synthetic PyTorch parity (Qwen3ForCausalLM F32/BF16 + LlamaForCausalLM F32)
-pytest tests/python/test_pytorch_parity.py -v
+python -m pytest tests/python/test_pytorch_parity.py -v
 
 # Optional real local Qwen3 Safetensors parity check
-AETHER_TEST_QWEN3_DIR=/path/to/Qwen3-1.7B-hf pytest tests/python/test_qwen3_real_parity.py -v
+AETHER_TEST_QWEN3_DIR=/path/to/Qwen3-1.7B-hf python -m pytest tests/python/test_qwen3_real_parity.py -v
 
 # Optional real local GGUF header/bounds validation
-AETHER_TEST_GGUF_PATH=/path/to/model.gguf pytest tests/python/test_gguf_real_inspect.py -v
+AETHER_TEST_GGUF_PATH=/path/to/model.gguf python -m pytest tests/python/test_gguf_real_inspect.py -v
 ```
 
 Environment diagnostic scripts:

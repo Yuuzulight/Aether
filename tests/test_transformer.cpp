@@ -111,33 +111,35 @@ TEST(TransformerTest, ForwardLayerStatsDeterministicAndCancellation) {
   opts.context_limit = 32;
   opts.num_threads = 2;
 
-  auto eng_res = aether::InferenceEngine::load(dir, opts);
-  ASSERT_TRUE(eng_res.is_ok()) << eng_res.status().to_string();
-  auto& engine = *eng_res.value();
+  {
+    auto eng_res = aether::InferenceEngine::load(dir, opts);
+    ASSERT_TRUE(eng_res.is_ok()) << eng_res.status().to_string();
+    auto& engine = *eng_res.value();
 
-  std::vector<aether::LayerStats> stats;
-  const std::vector<int32_t> prompt = {1, 2, 3};
-  auto logits1 = engine.forward(prompt, &stats);
-  ASSERT_TRUE(logits1.is_ok());
-  EXPECT_EQ(logits1.value().size(), 16u);
-  // embed (-1), layer 0, layer 1, final norm (2) -> 4 stats entries
-  EXPECT_EQ(stats.size(), 4u);
+    std::vector<aether::LayerStats> stats;
+    const std::vector<int32_t> prompt = {1, 2, 3};
+    auto logits1 = engine.forward(prompt, &stats);
+    ASSERT_TRUE(logits1.is_ok());
+    EXPECT_EQ(logits1.value().size(), 16u);
+    // embed (-1), layer 0, layer 1, final norm (2) -> 4 stats entries
+    EXPECT_EQ(stats.size(), 4u);
 
-  // Seeded greedy generation must be deterministic across runs.
-  aether::SamplingParams greedy;
-  greedy.temperature = 0.0f;
-  auto g1 = engine.generate(prompt, 4, greedy);
-  auto g2 = engine.generate(prompt, 4, greedy);
-  ASSERT_TRUE(g1.is_ok());
-  ASSERT_TRUE(g2.is_ok());
-  EXPECT_EQ(g1.value().generated_tokens, g2.value().generated_tokens);
-  EXPECT_FALSE(g1.value().generated_tokens.empty());
+    // Seeded greedy generation must be deterministic across runs.
+    aether::SamplingParams greedy;
+    greedy.temperature = 0.0f;
+    auto g1 = engine.generate(prompt, 4, greedy);
+    auto g2 = engine.generate(prompt, 4, greedy);
+    ASSERT_TRUE(g1.is_ok());
+    ASSERT_TRUE(g2.is_ok());
+    EXPECT_EQ(g1.value().generated_tokens, g2.value().generated_tokens);
+    EXPECT_FALSE(g1.value().generated_tokens.empty());
 
-  // Cancellation flag stops immediately.
-  std::atomic<bool> cancel{true};
-  auto cancelled = engine.forward(prompt, nullptr, &cancel);
-  EXPECT_FALSE(cancelled.is_ok());
-  EXPECT_EQ(cancelled.status().code, aether::ErrorCode::Cancelled);
+    // Cancellation flag stops immediately.
+    std::atomic<bool> cancel{true};
+    auto cancelled = engine.forward(prompt, nullptr, &cancel);
+    EXPECT_FALSE(cancelled.is_ok());
+    EXPECT_EQ(cancelled.status().code, aether::ErrorCode::Cancelled);
+  }
 
   std::filesystem::remove_all(dir);
 }

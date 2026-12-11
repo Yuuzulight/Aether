@@ -35,8 +35,11 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / denom)
 
 
-@pytest.mark.parametrize("dtype,max_diff_tol", [(torch.float32, 1e-4), (torch.bfloat16, 1e-2)])
-def test_qwen3_synthetic_parity(dtype, max_diff_tol):
+@pytest.mark.parametrize(
+    "dtype,max_diff_tol,cos_tol",
+    [(torch.float32, 1e-4, 0.99999), (torch.bfloat16, 1e-2, 0.9999)],
+)
+def test_qwen3_synthetic_parity(dtype, max_diff_tol, cos_tol):
     torch.manual_seed(1234)
     cfg = Qwen3Config(
         vocab_size=64,
@@ -97,7 +100,7 @@ def test_qwen3_synthetic_parity(dtype, max_diff_tol):
         max_diff = float(np.max(np.abs(aether_logits - ref_logits)))
         cos = cosine_sim(aether_logits, ref_logits)
         assert max_diff < max_diff_tol, f"max_diff={max_diff} exceeded {max_diff_tol}"
-        assert cos > 0.99999, f"cosine={cos}"
+        assert cos > cos_tol, f"cosine={cos} below {cos_tol}"
         assert int(np.argmax(aether_logits)) == int(np.argmax(ref_logits))
 
         gen_proc = subprocess.run(

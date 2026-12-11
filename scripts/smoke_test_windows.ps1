@@ -16,18 +16,18 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "=== Running Python PyTorch Parity Suite ==="
-    pytest tests/python/test_pytorch_parity.py -v
+    python -m pytest tests/python/test_pytorch_parity.py -v
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if ($env:AETHER_TEST_QWEN3_DIR) {
         Write-Host "=== Running Real Qwen3 Parity Suite ==="
-        pytest tests/python/test_qwen3_real_parity.py -v
+        python -m pytest tests/python/test_qwen3_real_parity.py -v
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
     if ($env:AETHER_TEST_GGUF_PATH) {
         Write-Host "=== Running Real GGUF Inspect Suite ==="
-        pytest tests/python/test_gguf_real_inspect.py -v
+        python -m pytest tests/python/test_gguf_real_inspect.py -v
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 } finally {

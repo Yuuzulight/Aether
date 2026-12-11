@@ -23,7 +23,7 @@ def test_real_qwen3_logit_and_generation_parity():
     cli = find_aether_cli()
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     model = AutoModelForCausalLM.from_pretrained(
-        model_dir, dtype=torch.bfloat16, device_map="cpu"
+        model_dir, dtype=torch.bfloat16
     ).eval()
 
     prompt = "The capital of France is"

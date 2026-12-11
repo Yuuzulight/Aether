@@ -17,21 +17,19 @@ TEST(TokenizerTest, SupportsStringAndArrayMergesAndSpecialTokens) {
       "unk_token": null,
       "vocab": {
         "h": 0, "e": 1, "l": 2, "o": 3, "Ġ": 4, "w": 5, "r": 6, "d": 7,
-        "he": 8, "ll": 9, "hello": 10, "Ġworld": 11, "lo": 12, "hel": 13,
-        "Ġw": 14, "or": 15, "ld": 16, "Ġwor": 17, "Ġworl": 18
+        "he": 8, "ll": 9, "hello": 10, "Ġworld": 11, "llo": 12,
+        "Ġw": 14, "or": 15, "ld": 16, "Ġwor": 17
       },
       "merges": [
         "h e",
         ["l", "l"],
-        "he l",
-        "l o",
-        ["hel", "lo"],
+        "ll o",
+        ["he", "llo"],
         "Ġ w",
         "o r",
         "Ġw or",
         ["l", "d"],
-        "Ġwor l",
-        ["Ġworl", "d"]
+        ["Ġwor", "ld"]
       ]
     }
   })";
