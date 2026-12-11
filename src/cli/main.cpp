@@ -16,6 +16,7 @@
 #include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
 #include "aether/runtime/engine.hpp"
+#include "aether/scheduler/schedulers.hpp"
 
 namespace {
 
@@ -38,6 +39,7 @@ void print_usage() {
             << "Usage:\n"
             << "  aether-cli inspect <model_dir_or_file> [--json]\n"
             << "  aether-cli verify <model_dir_or_file> [--json]\n"
+            << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
                "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
@@ -193,6 +195,37 @@ int main(int argc, char** argv) {
       return 1;
     }
     return cmd_verify(std::filesystem::path(argv[2]), as_json);
+  }
+  if (cmd == "eval-schedulers") {
+    aether::SchedulerConfig scfg;
+    scfg.num_layers = 16;
+    scfg.experts_per_layer = 64;
+    scfg.vram_expert_capacity = 64;
+    scfg.ram_expert_capacity = 192;
+    const auto res = aether::run_scheduler_trace_suite(scfg);
+    if (as_json) {
+      std::cout << "[";
+      for (size_t i = 0; i < res.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << "{\"name\":" << aether::json_escape(res[i].name)
+                  << ",\"total_accesses\":" << res[i].total_accesses
+                  << ",\"vram_hit_rate\":" << res[i].vram_hit_rate
+                  << ",\"combined_hit_rate\":" << res[i].combined_hit_rate
+                  << ",\"vram_hits\":" << res[i].telemetry.vram_hits
+                  << ",\"ram_hits\":" << res[i].telemetry.ram_hits
+                  << ",\"nvme_misses\":" << res[i].telemetry.nvme_misses
+                  << ",\"bytes_h2d\":" << res[i].telemetry.bytes_transferred_h2d
+                  << ",\"bytes_nvme\":" << res[i].telemetry.bytes_read_nvme << "}";
+      }
+      std::cout << "]\n";
+    } else {
+      for (const auto& r : res) {
+        std::cout << r.name << ": vram_hit=" << (r.vram_hit_rate * 100.0)
+                  << "% combined_hit=" << (r.combined_hit_rate * 100.0)
+                  << "% nvme_misses=" << r.telemetry.nvme_misses << "\n";
+      }
+    }
+    return 0;
   }
 
   std::filesystem::path model_dir;

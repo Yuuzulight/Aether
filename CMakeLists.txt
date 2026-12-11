@@ -33,6 +33,7 @@ add_library(aether_core STATIC
   src/memory/memory_manager.cpp
   src/memory/direct_io.cpp
   src/memory/paged_table.cpp
+  src/scheduler/schedulers.cpp
   src/model/config.cpp
   src/model/sequence_state.cpp
   src/model/transformer.cpp
@@ -89,6 +90,7 @@ if(AETHER_BUILD_TESTS)
     test_cpu_ops
     test_cuda_backend
     test_memory_tiers
+    test_scheduler
     test_moe_hybrid
     test_transformer
     test_tokenizer
