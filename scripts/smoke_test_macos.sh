@@ -11,6 +11,9 @@ echo "=== Configuring & Building Aether (Release) ==="
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
+echo "=== Enumerating Backends (CPU & Apple Metal Unified Memory) ==="
+./build/aether-cli devices --json
+
 echo "=== Running C++ GoogleTest Suite ==="
 ctest --test-dir build --output-on-failure
 

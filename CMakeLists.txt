@@ -30,6 +30,9 @@ add_library(aether_core STATIC
   src/backend/cpu_backend.cpp
   src/backend/cuda_driver.cpp
   src/backend/cuda_backend.cpp
+  src/backend/hip/hip_backend.cpp
+  src/backend/vulkan/vulkan_backend.cpp
+  src/backend/factory.cpp
   src/memory/memory_manager.cpp
   src/memory/direct_io.cpp
   src/memory/paged_table.cpp
@@ -58,12 +61,19 @@ if(WIN32)
   target_link_libraries(aether_core PUBLIC ws2_32)
 endif()
 
+if(NOT APPLE)
+  target_sources(aether_core PRIVATE src/backend/metal/metal_stub.cpp)
+endif()
+
 if(UNIX AND NOT APPLE)
   find_package(Threads REQUIRED)
-  target_link_libraries(aether_core PUBLIC Threads::Threads)
+  target_link_libraries(aether_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 elseif(APPLE)
+  enable_language(OBJCXX)
+  target_sources(aether_core PRIVATE src/backend/metal/metal_backend.mm)
+  set_source_files_properties(src/backend/metal/metal_backend.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   find_package(Threads REQUIRED)
-  target_link_libraries(aether_core PUBLIC Threads::Threads)
+  target_link_libraries(aether_core PUBLIC Threads::Threads "-framework Metal" "-framework Foundation")
 endif()
 
 if(AETHER_BUILD_CLI)
@@ -97,6 +107,7 @@ if(AETHER_BUILD_TESTS)
     test_formats
     test_cpu_ops
     test_cuda_backend
+    test_backends
     test_memory_tiers
     test_scheduler
     test_quant

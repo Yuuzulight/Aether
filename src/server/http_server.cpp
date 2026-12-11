@@ -664,6 +664,9 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       const std::string d = to_lower_ascii(dv->as_string());
       if (d == "cpu") opts.device = DeviceSelection::Cpu;
       else if (d == "cuda") opts.device = DeviceSelection::Cuda;
+      else if (d == "metal") opts.device = DeviceSelection::Metal;
+      else if (d == "hip") opts.device = DeviceSelection::Hip;
+      else if (d == "vulkan") opts.device = DeviceSelection::Vulkan;
       else opts.device = DeviceSelection::Auto;
     }
     if (const auto* cv = j.get("ctx"); cv && cv->is_number()) {

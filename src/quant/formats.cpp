@@ -150,8 +150,9 @@ Status quantize_row(QuantFormat fmt, std::span<const float> src, std::span<std::
       }
     } else if (fmt == QuantFormat::AQ6_0 || fmt == QuantFormat::AQ3_0) {
       const int bits = (fmt == QuantFormat::AQ6_0) ? 6 : 3;
-      const int qmax = (1 << (bits - 1)) - 1;  // 31 or 3
-      const int bias = 1 << (bits - 1);        // 32 or 4
+      const int qmax = (fmt == QuantFormat::AQ6_0) ? 31 : 3;
+      const int bias = (fmt == QuantFormat::AQ6_0) ? 32 : 4;
+      const long max_q = (fmt == QuantFormat::AQ6_0) ? 63L : 7L;
       float amax = 0.0f;
       for (int i = 0; i < kQuantGroupSize; ++i) amax = std::max(amax, std::abs(g[i]));
       const float scale = amax > 0.0f ? (amax / static_cast<float>(qmax)) : 0.0f;
@@ -160,26 +161,27 @@ Status quantize_row(QuantFormat fmt, std::span<const float> src, std::span<std::
       uint8_t q[kQuantGroupSize];
       for (int i = 0; i < kQuantGroupSize; ++i) {
         q[i] = static_cast<uint8_t>(
-            std::clamp<long>(std::lround(g[i] * inv) + bias, 0, (1 << bits) - 1));
+            std::clamp<long>(std::lround(g[i] * inv) + bias, 0L, max_q));
       }
       pack_bits(q, bits, kQuantGroupSize, bd + 2);
     } else {
       // Asymmetric AQ5_0, AQ4_1, AQ2_0
       const int bits = (fmt == QuantFormat::AQ5_0) ? 5 : (fmt == QuantFormat::AQ4_1) ? 4 : 2;
-      const int levels = (1 << bits) - 1;
+      const long levels = (fmt == QuantFormat::AQ5_0) ? 31L : (fmt == QuantFormat::AQ4_1) ? 15L : 3L;
       float vmin = g[0], vmax = g[0];
       for (int i = 1; i < kQuantGroupSize; ++i) {
-        vmin = std::min(vmin, g[i]);
-        vmax = std::max(vmax, g[i]);
+        if (g[i] < vmin) vmin = g[i];
+        if (g[i] > vmax) vmax = g[i];
       }
-      const float scale = (vmax > vmin) ? ((vmax - vmin) / static_cast<float>(levels)) : 0.0f;
-      const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+      const float span = vmax - vmin;
+      const float scale = (span > 0.0f) ? (span / static_cast<float>(levels)) : 0.0f;
+      const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
       write_u16(bd, f32_to_f16(scale));
       write_u16(bd + 2, f32_to_f16(vmin));
       uint8_t q[kQuantGroupSize];
       for (int i = 0; i < kQuantGroupSize; ++i) {
         q[i] = static_cast<uint8_t>(
-            std::clamp<long>(std::lround((g[i] - vmin) * inv), 0, levels));
+            std::clamp<long>(std::lround((g[i] - vmin) * inv), 0L, levels));
       }
       pack_bits(q, bits, kQuantGroupSize, bd + 4);
     }

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 
+#include "aether/backend/factory.hpp"
+
 namespace aether {
 
 Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
@@ -67,6 +69,18 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     } else if (options.device == DeviceSelection::Cuda) {
       return cb.status();
     }
+  } else if (options.device == DeviceSelection::Metal ||
+             options.device == DeviceSelection::Hip ||
+             options.device == DeviceSelection::Vulkan) {
+    const DeviceType dt = (options.device == DeviceSelection::Metal)
+                              ? DeviceType::Metal
+                              : (options.device == DeviceSelection::Hip) ? DeviceType::Hip
+                                                                       : DeviceType::Vulkan;
+    auto b_res = create_backend(dt, 0, options.num_threads);
+    if (!b_res) return b_res.status();
+    return Status::err(ErrorCode::Unimplemented,
+                       "Selected backend initialized (" + b_res.value()->device_info().name +
+                           "), full transformer runner integration awaits SPIR-V/HSACO/Metal runner wiring");
   }
 
   return engine;

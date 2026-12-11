@@ -27,6 +27,9 @@ enum class DeviceSelection {
   Auto = 0,
   Cpu,
   Cuda,
+  Metal,
+  Hip,
+  Vulkan,
 };
 
 struct EngineOptions {

@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "aether/backend/factory.hpp"
 #include "aether/core/dtype.hpp"
 #include "aether/core/sha256.hpp"
 #include "aether/format/gguf.hpp"
@@ -47,6 +48,7 @@ void print_usage() {
             << "Usage:\n"
             << "  aether-cli inspect <model_dir_or_file> [--json]\n"
             << "  aether-cli verify <model_dir_or_file> [--json]\n"
+            << "  aether-cli devices [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
             << "  aether-cli serve [--model <dir>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda] [--ctx 2048] [--threads 0] [--vram-budget-mb 0]\n"
@@ -206,6 +208,34 @@ int main(int argc, char** argv) {
     }
     return cmd_verify(std::filesystem::path(argv[2]), as_json);
   }
+  if (cmd == "devices") {
+    const auto devs = aether::enumerate_devices();
+    if (as_json) {
+      std::cout << "[";
+      for (size_t i = 0; i < devs.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        const auto& d = devs[i];
+        std::cout << "{\"backend\":" << aether::json_escape(d.backend_name)
+                  << ",\"index\":" << d.device_index
+                  << ",\"name\":" << aether::json_escape(d.info.name)
+                  << ",\"vendor\":" << aether::json_escape(d.info.vendor)
+                  << ",\"total_memory_bytes\":" << d.info.total_memory_bytes
+                  << ",\"free_memory_bytes\":" << d.info.free_memory_bytes
+                  << ",\"unified_memory\":" << (d.info.unified_memory ? "true" : "false")
+                  << ",\"available\":" << (d.available ? "true" : "false")
+                  << ",\"note\":" << aether::json_escape(d.status_note) << "}";
+      }
+      std::cout << "]\n";
+    } else {
+      for (const auto& d : devs) {
+        std::cout << "[" << d.backend_name << ":" << d.device_index << "] " << d.info.name
+                  << " (" << d.info.vendor << ", "
+                  << (d.info.total_memory_bytes / (1024ull * 1024ull)) << " MiB"
+                  << (d.info.unified_memory ? ", unified" : "") << ") - " << d.status_note << "\n";
+      }
+    }
+    return 0;
+  }
   if (cmd == "eval-schedulers") {
     aether::SchedulerConfig scfg;
     scfg.num_layers = 16;
@@ -320,6 +350,9 @@ int main(int argc, char** argv) {
         const std::string d = nv("--device");
         if (d == "cpu") scfg.engine_options.device = aether::DeviceSelection::Cpu;
         else if (d == "cuda") scfg.engine_options.device = aether::DeviceSelection::Cuda;
+        else if (d == "metal") scfg.engine_options.device = aether::DeviceSelection::Metal;
+        else if (d == "hip") scfg.engine_options.device = aether::DeviceSelection::Hip;
+        else if (d == "vulkan") scfg.engine_options.device = aether::DeviceSelection::Vulkan;
         else scfg.engine_options.device = aether::DeviceSelection::Auto;
       }
     }
@@ -401,6 +434,9 @@ int main(int argc, char** argv) {
   opts.vram_budget_bytes = vram_budget_mb * 1024ull * 1024ull;
   if (device_str == "cpu") opts.device = aether::DeviceSelection::Cpu;
   else if (device_str == "cuda") opts.device = aether::DeviceSelection::Cuda;
+  else if (device_str == "metal") opts.device = aether::DeviceSelection::Metal;
+  else if (device_str == "hip") opts.device = aether::DeviceSelection::Hip;
+  else if (device_str == "vulkan") opts.device = aether::DeviceSelection::Vulkan;
   else if (device_str == "auto") opts.device = aether::DeviceSelection::Auto;
   else {
     std::cerr << "Unknown --device value: " << device_str << "\n";
