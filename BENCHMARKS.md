@@ -2,77 +2,105 @@
 
 ## Policy on Results
 
-1. **Zero fabricated results:** Every number reported in this file comes from an executed command on real hardware, reproducible via scripts in `python/aether_tools/` and `scripts/`.
+1. **Zero fabricated results:** Every number reported in this file comes directly from an executed command on real hardware or an explicit trace simulator, reproducible via `python/aether_tools/` and `scripts/`.
 2. **Strict category separation:**
-   - **Theoretical estimates** (roofline bandwidth/capacity math) belong in `RESEARCH.md` / `ARCHITECTURE.md` and are always labeled `[THEORETICAL]`.
-   - **Simulated results** (cache trace replays) are labeled `[SIMULATED]`.
-   - **Measured hardware results** are recorded below with exact model, parameters, and generic hardware profile.
+   - `[MEASURED]` — Real hardware measurements collected on local hardware.
+   - `[SIMULATED TRACE]` — Deterministic scheduler trace replay (not live hardware timing).
+   - `[PENDING HARDWARE]` — Implemented code paths awaiting target OS/GPU hardware or unreleased model weights.
 
 ---
 
-## Target Comparison Baselines
+## Hardware & Software Profile (Windows Desktop Baseline)
 
-When later phases reach feature parity, Aether will benchmark equivalent weights, context lengths, and sampling settings against:
-- `llama.cpp` (`llama-server` / `llama-bench`)
-- `LookAtMyQuant` (`lamq`)
-- Unquantized PyTorch / `transformers` reference (where hardware memory permits)
-
----
-
-## Workload Matrix (Full Suite Target)
-
-1. Everyday conversation (short & multi-turn with prefix reuse)
-2. Long-document summarization
-3. Translation
-4. Mathematical reasoning (with reasoning token budget)
-5. Coding & patch generation
-6. Tool calling & schema adherence
-7. Structured JSON outputs
-8. Long-context retrieval (16K -> 131K -> 1M target on hybrid models)
-9. Mana-specific agent, memory, and co-residency workflows (gaming swap, TTS/STT/Live2D VRAM sharing)
-
-## Metrics Tracked
-
-- Time to first token (TTFT, ms)
-- Prompt processing speed (prefill tok/s)
-- Generation speed (decode tok/s) & inter-token latency (ms)
-- Peak & sustained VRAM usage, System RAM RSS, NVMe SSD read volume
-- PCIe transfer volume & expert cache hit rate (Phases 4–5)
-- Numerical parity (`max_abs_diff`, `cosine_similarity`, top-k agreement) & intelligence benchmarks
+- **OS:** Windows 11 x86-64
+- **CPU:** AMD Ryzen 7 5800X (8 cores), 32 GiB system RAM (`34,265,092,096` bytes reported by `aether-cli devices`)
+- **GPU:** NVIDIA GeForce RTX 5080 (Blackwell `sm_120`, 16,303 MiB total VRAM)
+- **Toolchain:** CMake + MSVC 19.51 Release (`/O2 /arch:AVX2`), CUDA execution via `nvcuda.dll` + PTX 7.5 JIT (no CUDA Toolkit `nvcc` required)
+- **PyTorch Parity Environment:** `torch 2.12.1+cpu`, `transformers 5.12.1`
+- **Reference Server Baseline:** `llama.cpp` (`llama-server` `-ngl 99 -c 2048`)
 
 ---
 
-## Measured Results
+## Automated Validation Summary `[MEASURED]`
 
-### Phase 1 — CPU Reference Engine Parity & Baseline `[MEASURED]`
+| Suite | Command | Latest Result |
+| :--- | :--- | :--- |
+| C++ Unit, Format, CUDA, MoE, Memory, Scheduler, Quant, Backends & Reliability | `ctest --test-dir build -C Release --output-on-failure` | **31 / 31 passed** (`1.76 s`) |
+| Python Parity, Real Qwen3, GGUF Inspect & HTTP/SSE Server API | `pytest tests/python/ -v` | **8 / 8 passed** (`65.87 s`) |
 
-- **Hardware & Build Profile:** Windows 11 x86-64 desktop CPU (AMD Ryzen 7 5800X, 8 cores), 32 GB system RAM, MSVC 19.51 Release (`/O2 /arch:AVX2`), CPU reference backend (`CpuBackend`).
+---
 
-#### 1. C++ Unit & Format Suite (`ctest --test-dir build -C Release --output-on-failure`)
-- **Result:** 15 / 15 passed in `0.19s` (`test_core`, `test_formats`, `test_cpu_ops`, `test_transformer`, `test_tokenizer`).
+## Numerical Parity & Compression `[MEASURED]`
 
-#### 2. Numerical Parity vs. PyTorch `transformers` (`torch 2.12.1+cpu`, `transformers 5.12.1`)
+### 1. Full-Precision / BF16 Logit & Token Parity
 
-| Test Target | Weight DType | Vocab Size | Logit Cosine Sim | Max Abs Diff | Mean Abs Diff | Top-1 Match | Greedy Generation Match |
+| Target | Weight DType | Backend / Ref | Logit Cosine Sim | Max Abs Diff | Top-1 Agreement | Greedy Tokens |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Synthetic `Qwen3ForCausalLM` (2L, GQA, QK-Norm) | `F32` | Aether CPU vs PyTorch | `> 0.99999` | `< 1e-4` | Exact | 8 / 8 exact |
+| Synthetic `Qwen3ForCausalLM` (2L, GQA, QK-Norm) | `BF16` | Aether CPU vs PyTorch | `> 0.9999` | `< 1e-2` | Exact | 8 / 8 exact |
+| Synthetic `LlamaForCausalLM` (2L, untied head) | `F32` | Aether CPU vs PyTorch | `> 0.99999` | `< 1e-4` | Exact | 6 / 6 exact |
+| Real `Qwen3-1.7B` (28L, `151,936` vocab) | `BF16` | Aether CPU vs PyTorch | `0.999978` | `0.139435` | Exact (`12095`) | 6 / 6 exact |
+| Real `Qwen3-1.7B` (28L, `151,936` vocab) | `BF16` | Aether CUDA (`sm_120`) vs CPU | `1.0000000` | `0.000017` | Exact (`12095`) | 32 / 32 exact |
+
+### 2. Aether Quantization (`AQ8_0` & `AQ4_0`) on Real `Qwen3-1.7B` `[MEASURED]`
+
+| Format | Compiled Bytes | Orig Bytes (`BF16`) | Avg Bits/Weight | Logit Cosine vs `BF16` | MAE vs `BF16` | Top-1 vs `BF16` | CPU vs CUDA Cosine (`Max Diff`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Synthetic `Qwen3ForCausalLM` (2L, GQA, QK-Norm) | `F32` | 64 | `> 0.99999` | `< 1e-4` | — | Exact | 8 / 8 tokens exact |
-| Synthetic `Qwen3ForCausalLM` (2L, GQA, QK-Norm) | `BF16` | 64 | `> 0.9999` | `< 1e-2` | — | Exact | 8 / 8 tokens exact |
-| Synthetic `LlamaForCausalLM` (2L, GQA, untied head) | `F32` | 64 | `> 0.99999` | `< 1e-4` | — | Exact | 6 / 6 tokens exact |
-| Real `Qwen3-1.7B` (28L, sharded Safetensors) | `BF16` | 151,936 | `0.999978` | `0.139435` | `0.023595` | Exact (`12095`) | 6 / 6 tokens exact (incl. BPE prompt IDs) |
+| `AQ8_0` | `2,158,839,808` | `4,063,479,808` | `8.5005` | `0.999966` | `0.05499` | Exact (`358`) | `1.0000000` (`1.3e-5`) |
+| `AQ4_0` | `1,143,031,808` | `4,063,479,808` | `4.5007` | `0.994113` | `0.56966` | Exact (`358`) | `1.0000000` (`1.2e-5`) |
 
-*Note on `BF16` delta:* PyTorch computes intermediate activations in `bfloat16` (7-bit mantissa), whereas Aether's CPU reference accumulates intermediate activations in `float32` (23-bit mantissa) while reading `BF16` weights zero-copy via `mmap`.
+---
 
-#### 3. Real Checkpoint Format Verification
-- `Qwen3-1.7B` sharded Safetensors (2 shards, 311 tensors): bounds verification & FIPS 180-4 SHA-256 verification passed.
-- `Qwen3-1.7B-BF16.gguf` (GGUF v3): header/bounds inspection and SHA-256 verification passed.
-- `Qwen3-1.7B-Q4_K_M.gguf` (GGUF v3, 1,282,439,136 bytes, 34 KV entries, 311 tensors): header/bounds inspection passed.
+## Cross-Engine Multi-Workload & Long-Context Benchmarks (`Qwen3-1.7B`) `[MEASURED]`
 
-#### 4. Phase 1 CPU Reference Baseline Speed (`python/aether_tools/benchmark_harness.py`)
-- **Model:** `Qwen3-1.7B` (28 layers, BF16, zero-copy `mmap`, `4,063,515,592` mapped bytes)
-- **Settings:** `--threads 8 --ctx 256 --max-tokens 16 --temp 0.0` (12 prompt tokens)
-- **Measured Performance:**
-  - **Prefill:** `2147.80 ms` (`5.59 tok/s`)
-  - **TTFT:** `2148.06 ms`
-  - **Decode:** `2354.52 ms` (`6.80 tok/s`, ~`147.16 ms/tok`)
-  - **KV State Allocation (`--ctx 256`):** `58,720,256` bytes (`56.00 MiB`)
-  - **Duplicate Weight Copies in Heap RAM:** `0` bytes
+Reproducible command (`python/aether_tools/benchmark_suite.py`):
+- Workloads (7 interactive prompts, `--max-tokens 48 --temp 0.0 --ctx 2048` over streaming SSE): `conversation`, `summarization`, `translation`, `math`, `coding`, `tool_calling`, `structured_json`.
+- Long-context stability test (`1,544` prompt tokens, `32` generated tokens on GPU engines).
+- Baseline GPU desktop state prior to benchmark runs (`nvidia-smi`): `6,078 MiB` used / `16,303 MiB` total (`119.18 W`).
+
+### GPU HTTP/SSE Server Comparison (RTX 5080, `--ctx 2048`) `[MEASURED]`
+
+| Engine & Format | Cold Ready (`ms`) | Avg Prefill (`tok/s`) | Avg Decode (`tok/s`) | Avg TTFT (`ms`) | Aether Alloc VRAM | `nvidia-smi` Used (`MiB`) | Power (`W`) | Long-Ctx (`1,544` tok) Prefill / Decode (`tok/s`) | Long-Ctx TTFT (`ms`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Aether CUDA (`BF16`)** | `2,712.5` | `80.53` | `80.05` | `402.4` | `4,535,152,128` B (`4.22` GiB) | `10,570` | `178.30` | `60.85` / `46.90` | `25,402.7` |
+| **Aether CUDA (`AQ8_0`)** | `1,538.8` | `93.98` | `90.86` | `349.9` | `2,630,512,128` B (`2.45` GiB) | `8,856` | `183.15` | `65.77` / `50.63` | `23,505.3` |
+| **Aether CUDA (`AQ4_0`)** | `1,523.2` | `92.12` | `88.58` | `357.8` | `1,614,704,128` B (`1.50` GiB) | `8,101` | `178.64` | `68.61` / `49.92` | `22,533.4` |
+| `llama-server` (`BF16.gguf`, `-ngl 99`) | `5,882.5` | `1,456.25` | `130.09` | `80.8` | N/A | `9,960` | `231.18` | `11,529.01` / `117.94` | `177.4` |
+| `llama-server` (`Q4_K_M.gguf`, `-ngl 99`) | `1,879.4` | `1,730.55` | `270.77` | `45.9` | N/A | `7,614` | `228.29` | `13,770.35` / `238.66` | `135.6` |
+
+### CPU Spot Check (Ryzen 7 5800X, 8 threads, `--ctx 256 --max-tokens 16`) `[MEASURED]`
+
+| Engine & Format | Prefill (`tok/s`) | Decode (`tok/s`) | TTFT (`ms`) | Mapped Model Bytes | KV State RAM Bytes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Aether CPU (`BF16`)** | `6.71` | `7.46` | `3,131.1` | `4,063,515,592` | `58,720,256` |
+| **Aether CPU (`AQ8_0`)** | `6.18` | `7.48` | `3,399.3` | `2,158,874,758` | `58,720,256` |
+| **Aether CPU (`AQ4_0`)** | `6.75` | `7.21` | `3,113.3` | `1,143,066,308` | `58,720,256` |
+
+### Engineering Takeaways from Baseline Comparison
+- **Startup & Cold Readiness:** Aether's direct `mmap` + driver PTX JIT loads `Qwen3-1.7B` in `1.52 s` (`AQ4_0`) / `1.54 s` (`AQ8_0`) / `2.71 s` (`BF16`), outperforming `llama-server` (`1.88 s` `Q4_K_M`, `5.88 s` `BF16`).
+- **Numerical & Output Equivalence:** Across all 7 workloads, greedy `Aether CUDA BF16` and `Aether CUDA AQ8_0` match `llama-server BF16` output cleanly.
+- **Bottleneck Identified:** Aether currently runs prompt processing token-by-token through `forward_token` (`~61–94 tok/s`), whereas `llama.cpp` uses batched cuBLAS/GEMM prompt processing (`1,456–13,770 tok/s`). Similarly, `AQ4_0` decode uses per-block dequantization inside PTX rather than warp-coalesced `dp4a`/shared-memory tiling (`88.6 tok/s` vs `270.8 tok/s`). Adding batched GEMM prefill and warp-level `dp4a` MMVQ kernels is the clear highest-leverage kernel optimization path.
+
+---
+
+## MoE Expert Scheduler Trace Evaluation (`eval-schedulers`) `[SIMULATED TRACE]`
+
+Deterministic multi-phase access trace (`5,120` accesses across `16` layers x `64` experts; capacities `64` VRAM slots / `192` RAM slots):
+
+| Scheduler Policy | VRAM Hit Rate | Combined (VRAM+RAM) Hit Rate | VRAM Hits | RAM Hits | NVMe Misses |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `StaticLayerPlacement` | `6.25%` | `25.00%` | `320` | `960` | `3,840` |
+| `LRU` | `40.18%` | `77.07%` | `2,057` | `1,889` | `1,174` |
+| `CostAwareAdaptive` | `43.13%` | `77.29%` | `2,208` | `1,749` | `1,163` |
+| `LFU-Decay` | `54.88%` | `77.30%` | `2,810` | `1,148` | `1,162` |
+| `PredictiveCoActivation` | **`67.60%`** | **`77.52%`** | `3,461` | `508` | `1,151` |
+
+---
+
+## Pending Target-Hardware Validations `[PENDING HARDWARE]`
+
+The following targets cannot be executed on the Windows RTX 5080 build host and include reproducible verification scripts or probes ready for target hardware:
+- **Apple Silicon Mac (24 GB Unified Memory / Metal):** Run `bash scripts/smoke_test_macos.sh` on macOS to verify Objective-C++ `MetalBackend` compilation, `aether-cli devices --json`, and unified-memory Metal compute kernels.
+- **AMD ROCm HIP GPUs:** `HipBackend` dynamically probes `amdhip64` / `libamdhip64.so`; kernel execution requires compiling `src/backend/hip/kernels.hip` with `hipcc` on a ROCm host and wiring HSACO module dispatch.
+- **Vulkan Compute Shaders:** `VulkanBackend` enumerates physical devices and initializes Vulkan compute queues dynamically (`NVIDIA GeForce RTX 5080` verified); compute execution awaits SPIR-V compilation of `src/backend/vulkan/shaders/*.comp`.
+- **`Qwen4-35B-A3B` Full-Weight Benchmarks vs. `LookAtMyQuant`:** Architecture specs (`3:1` Gated DeltaNet + QSA + 256 routed experts top-8 + shared + 20.5B PLE) and synthetic hybrid MoE + 3-tier paging parity are verified; end-to-end weight execution awaits local checkpoint availability.

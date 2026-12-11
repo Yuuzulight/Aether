@@ -114,6 +114,7 @@ if(AETHER_BUILD_TESTS)
     test_moe_hybrid
     test_transformer
     test_tokenizer
+    test_reliability
   )
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE aether_core GTest::gtest_main)

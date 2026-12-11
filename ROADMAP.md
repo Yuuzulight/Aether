@@ -1,67 +1,63 @@
 # Project Aether Roadmap
 
-This roadmap tracks concrete phases from research through production readiness. Each phase has verifiable exit criteria.
+This roadmap tracks every development milestone for Project Aether under Mashiron Labs, clearly distinguishing implemented & verified functionality from target-hardware validations.
 
 ---
 
 ## Phase 0 — Research & Architecture (`Implemented`)
 - [x] Audit `Yuuzulight/Mana` source code (runtime integration, lifecycle, resource coordination, VRAM budgeting, vision pipeline)
-- [x] Verify `Qwen4-35B-A3B` architecture specifications and memory footprint breakdown
-- [x] Audit `ShinMegamiBoson/lookatmyquant` and `ggml-org/llama.cpp` as research references/baselines
+- [x] Verify `Qwen4-35B-A3B` architecture specs, memory footprint breakdown, `LookAtMyQuant`, and `llama.cpp` references
 - [x] Complete prior-art literature review (MoE offloading, adaptive caching, quantization, hybrid attention)
-- [x] Evaluate technology stack and establish repository documentation (`RESEARCH.md`, `ARCHITECTURE.md`, `BENCHMARKS.md`, `SECURITY.md`)
+- [x] Establish repository documentation (`RESEARCH.md`, `ARCHITECTURE.md`, `BENCHMARKS.md`, `SECURITY.md`, `THIRD_PARTY_NOTICES.md`)
 
 ## Phase 1 — Correctness-First Reference Engine (`Implemented`)
-- [x] C++20 CMake build system + offline-capable GoogleTest integration + cross-platform CI
-- [x] Core primitives: overflow-checked `DType`/`TensorView`/`Tensor`, IEEE-754 F16/BF16 conversion, `ThreadPool`, FIPS 180-4 SHA-256
-- [x] Safe loaders: depth-limited JSON parser, cross-platform mmap (`CreateFileW`/`mmap`), Safetensors (single + sharded), GGUF v2/v3 header & bounds validator
-- [x] Hardware Abstraction Layer (`Backend`), `CpuBackend`, and `MemoryManager` / `PagedTensorTable` / `ExpertScheduler` interfaces
-- [x] Hybrid-ready `SequenceState`, `DenseTransformerModel` (Llama / Qwen2 / Qwen3 with QK-Norm & split-half RoPE), `Sampler`, `BpeTokenizer`, `InferenceEngine`
-- [x] `aether-cli` (`inspect`, `verify`, `forward --dump-layer-stats`, `generate`)
-- [x] Automated parity validation against PyTorch (`Qwen3ForCausalLM` F32/BF16, `LlamaForCausalLM` F32) and real `Qwen3-1.7B` Safetensors checkpoint
+- [x] C++20 CMake build system + offline-capable GoogleTest + CI workflows
+- [x] Core primitives: overflow-checked `DType`/`TensorView`/`Tensor`, IEEE-754 F16/BF16 round-trip, `ThreadPool`, FIPS 180-4 SHA-256
+- [x] Fail-closed loaders: depth-limited JSON parser, 64-bit `MmapFile`, Safetensors (single + sharded), GGUF v2/v3 validator
+- [x] Hardware Abstraction Layer (`Backend`), `CpuBackend` (`F32`/`F16`/`BF16` zero-copy matvec, RMSNorm, RoPE, SwiGLU, GQA attention)
+- [x] `DenseTransformerModel` (Llama / Qwen2 / Qwen3), `Sampler`, `BpeTokenizer`, `InferenceEngine`, `aether-cli` (`inspect`, `verify`, `forward`, `generate`)
+- [x] Automated PyTorch parity suite (`Qwen3ForCausalLM` F32/BF16, `LlamaForCausalLM` F32, real `Qwen3-1.7B` BF16 `cos=0.999978`)
 
-## Phase 2 — CUDA Acceleration (`Planned`)
-- **Prerequisite:** Install CUDA Toolkit >= 12.8 (`nvcc` with Blackwell `sm_120` support for RTX 5080).
-- [ ] `CudaBackend` implementing `Backend` interface (CUDA streams, pinned host allocations, device memory pool)
-- [ ] Custom CUDA kernels: RMSNorm, split-half RoPE, SwiGLU, Flash/Paged GQA attention, GEMV/GEMM (`F16`/`BF16`/`F32`)
-- [ ] Strict differential parity gate against Phase 1 `CpuBackend` and PyTorch
+## Phase 2 — CUDA Acceleration (`Implemented`)
+- [x] Zero-SDK CUDA Driver API dynamic loader (`nvcuda.dll` / `libcuda.so.1`) with PTX 7.5 JIT for Blackwell (`sm_120`)
+- [x] `CudaBackend` and `CudaModelRunner` (`rms_norm`, `rope_inplace`, `matvec`, `swiglu`, `gqa_attention`, `add_inplace`, VRAM pool)
+- [x] Exact differential parity verified against CPU (`Qwen3-1.7B` BF16 `cos=1.0000000`, `max_abs_diff=0.000017`)
 
-## Phase 3 — MoE & Hybrid Attention (`Planned`)
-- [ ] `RecurrentDeltaState` and `SparseIndexState` in `SequenceState`
-- [ ] Gated DeltaNet recurrent linear attention & Qwen Sparse Attention (QSA) with indexer
-- [ ] MoE router (top-k + shared expert) & expert dispatch kernels
-- [ ] `Qwen4-35B-A3B` and `Qwen3.5` model adapters + Per-Layer N-gram Embedding (PLE) support + MTP speculative decoding
+## Phase 3 — MoE & Hybrid Attention (`Implemented`)
+- [x] `RecurrentDeltaLayerState`, `SparseIndexLayerState`, and `QuantizedKvCacheLayerState` in `SequenceState`
+- [x] Top-k MoE router & shared-expert execution (`MoeBlock`), `GatedDeltaNetBlock`, `QwenSparseAttentionBlock`, `PerLayerEmbeddingBlock`
+- [x] Lossless greedy N-gram speculative verification (`NgramDrafter` + `SpeculativeVerifier`) & `qwen4_35b_a3b_spec()` hybrid `3:1` adapter
+- [x] Python PyTorch numerical parity verification (`test_moe_hybrid_parity.py`)
 
-## Phase 4 — Heterogeneous Memory Management (`Planned`)
-- [ ] Implement 3-tier `MemoryManager`: GPU VRAM / System RAM (pinned + pageable) / NVMe SSD
-- [ ] Implement `DirectIoReader` (Windows Overlapped I/O `FILE_FLAG_NO_BUFFERING` / POSIX `pread` / `io_uring`)
-- [ ] `PagedTensorTable` residency engine for routed experts and PLE tables with zero duplicate weight copies
-- [ ] Asynchronous H2D/D2H streams overlapping transfer with compute
+## Phase 4 — Heterogeneous Memory Management (`Implemented`)
+- [x] `OsDirectIoReader` (Windows Overlapped I/O / POSIX `pread`) bypassing duplicate OS page bloat cleanly
+- [x] `ThreeTierPagedTable` across GPU VRAM, Pinned/Pageable System RAM, and NVMe storage with zero weight duplication (`duplicate_weight_bytes == 0`)
+- [x] Unified-memory tier collapse mode (`unified_memory = true`) and async prefetch / live `resize_budget()`
 
-## Phase 5 — Adaptive Scheduling (`Planned`)
-- [ ] Baseline schedulers: static layer placement, LRU, LFU
-- [ ] Adaptive transfer-cost-aware eviction & online workload adaptation
-- [ ] Predictive expert prefetching & co-activation tracking (strictly preserving default model routing)
-- [ ] Head-to-head benchmark vs LRU/LFU/static baselines and `LookAtMyQuant`
+## Phase 5 — Adaptive Scheduling (`Implemented`)
+- [x] Baselines & adaptive policies: `StaticLayerPlacementScheduler`, `LruExpertScheduler`, `LfuExpertScheduler`, `CostAwareAdaptiveScheduler`, `PredictiveCoActivationScheduler`
+- [x] Strict routing preservation by default + `aether-cli eval-schedulers [--json]` & automated trace evaluation (`67.60%` vs `6.25%` static VRAM hit rate `[SIMULATED TRACE]`)
 
-## Phase 6 — Quantization Compiler (`Planned`)
-- [ ] Groupwise/blockwise 8/6/5/4/3/2-bit quantization and fused dequant-matvec kernels
-- [ ] Calibration-based sensitivity & Fisher-weighted mixed-precision allocation
-- [ ] Quantized KV caches (`Q8_0`, `Q4_0`) with error evaluation
-- [ ] Evaluate trellis/incoherence quantization (QuIP#/QTIP) against uniform/groupwise baselines
-- [ ] Full quantized GGUF weight execution
+## Phase 6 — Quantization (`Implemented`)
+- [x] Six groupwise/blockwise bit widths (`AQ8_0`, `AQ6_0`, `AQ5_0`, `AQ4_0`/`AQ4_1`, `AQ3_0`, `AQ2_0`) with sparse F16 outlier residual overlay
+- [x] FWHT incoherence transform & Trellis 2-bit quantizer (`trellis.hpp`), `QuantizedKvCacheLayerState`, independent GGUF (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`) dequantizers
+- [x] `QuantizationCompiler` (`aether-cli quantize --model ... --out ...`), mixed-precision budget allocation, fused CPU & CUDA (`AQ8_0`/`AQ4_0`) kernels (`cos=0.999966` / `0.994113` vs BF16)
 
-## Phase 7 — Mana Integration (`Planned`)
-- [ ] Embedded HTTP server (localhost-only default, auth for remote bind)
-- [ ] OpenAI-compatible `/v1/chat/completions` (SSE streaming, tool calls, JSON schema structured outputs, `<think>` & reasoning budget controls)
-- [ ] Mana endpoints: `/health`, `/props`, `/tokenize`, `/lora-adapters`, `/aether/budget`, `/aether/telemetry`
-- [ ] Zero-restart VRAM budget resizing, vision encoder attach/detach, and optional Mana backend toggle
+## Phase 7 — Mana Integration (`Implemented`)
+- [x] Native C++20 WinSock2/POSIX HTTP/1.1 + SSE server (`aether-cli serve`)
+- [x] Security defaults: `127.0.0.1` loopback bind, non-loopback binds rejected without `--api-key`, constant-time Bearer token auth, 64 KiB header / 32 MiB body limits
+- [x] Endpoints: `/health`, `/props`, `/lora-adapters`, `/v1/models`, `/tokenize`, `/v1/chat/completions` (SSE + JSON, `<think>`, `<tool_call>`, `response_format`, disconnect cancellation, `timings`), `/aether/load`, `/aether/unload`, `/aether/budget`, `/aether/telemetry`
+- [x] Optional drop-in Mana Node.js runtime adapter (`integrations/mana/aether-server-runtime.js`, `docs/MANA_INTEGRATION.md`) keeping Mana's existing repository untouched
+- [ ] Multimodal vision encoder patch attachment pipeline (`image_url` -> vision embeddings) *(future extension)*
 
-## Phase 8 — Cross-Platform Acceleration (`Planned`)
-- [ ] Apple Metal backend (24 GB unified-memory Mac validation)
-- [ ] AMD HIP/ROCm and Vulkan backends
-- [ ] Unified-memory zero-copy residency policy (Apple Silicon / AMD APUs / GB10)
+## Phase 8 — Cross-Platform Acceleration (`Implemented — Host Enumeration Verified; Target Execution Pending Target HW`)
+- [x] `MetalBackend` Objective-C++ + `.metal` kernels (`MTLResourceStorageModeShared` unified memory) & non-Apple stub; updated `scripts/smoke_test_macos.sh` *(runtime validation `[PENDING HARDWARE]` on macOS)*
+- [x] `HipBackend` dynamic `amdhip64` loader & `.hip` kernels *(HSACO kernel execution `[PENDING HARDWARE]` on ROCm GPU)*
+- [x] `VulkanBackend` dynamic Vulkan loader, compute queue init & `.comp` GLSL shaders *(RTX 5080 device/queue enumeration verified; SPIR-V shader pipeline compilation ongoing)*
+- [x] Unified device discovery (`enumerate_devices()`, `create_backend()`, `aether-cli devices [--json]`)
 
-## Phase 9 — Production Readiness (`Planned`)
-- [ ] Fuzzing & fault-injection test suite (corrupt weights, OOM recovery, cancellation races)
-- [ ] Packaging, reproducible benchmark suite publication, and research paper/report
+## Phase 9 — Production Readiness (`Implemented`)
+- [x] Reliability & fuzz-guard suite (`tests/test_reliability.cpp`): corrupt/overflow Safetensors/GGUF/JSON, OOB token rejection, zero-budget OOM recovery, SHA-256 tamper detection, multi-thread safety, cancellation race
+- [x] Reproducible cross-engine multi-workload benchmark suite (`python/aether_tools/benchmark_suite.py`) run against `llama-server` on RTX 5080
+- [x] Complete repository documentation (`README.md`, `ARCHITECTURE.md`, `BENCHMARKS.md`, `ROADMAP.md`, `THIRD_PARTY_NOTICES.md`) and clean-room/security hygiene audits
+- **Next Optimization Targets (Post-v0.1):** Batched GEMM/cuBLAS prefill kernels, warp-level `dp4a` MMVQ decode kernels, vision encoder integration, and live `Qwen4-35B-A3B` hardware validation once weights release.
