@@ -10,6 +10,7 @@
 #include "aether/backend/cuda_driver.hpp"
 #include "aether/backend/device.hpp"
 #include "aether/core/status.hpp"
+#include "aether/format/gguf.hpp"
 #include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
 #include "aether/model/transformer.hpp"
@@ -68,6 +69,21 @@ class CudaBackend final : public Backend {
                        CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
   Status launch_matvec_quant(CuDevicePtr d_out, CuDevicePtr d_w, bool is_aq4,
                              CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
+  Status launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
+                            CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
+  Status launch_gemm_b8(CuDevicePtr d_out, CuDevicePtr d_w, DType w_dtype, QuantFormat qfmt,
+                        uint32_t ggml_type, bool is_gguf_quant, CuDevicePtr d_x,
+                        uint32_t batch, uint32_t out_dim, uint32_t in_dim);
+  Status launch_rope_batch(CuDevicePtr d_vec, CuDevicePtr d_cs_table, uint32_t base_pos,
+                           uint32_t batch, uint32_t num_heads, uint32_t head_dim);
+  Status launch_add_bias_batch(CuDevicePtr d_dst, CuDevicePtr d_bias, DType b_dtype,
+                               uint32_t batch, uint32_t dim);
+  Status launch_kv_store_batch(CuDevicePtr d_cache, CuDevicePtr d_src, uint32_t base_pos,
+                               uint32_t batch, uint32_t kv_dim, bool q8_kv);
+  Status launch_gqa_prefill(CuDevicePtr d_out, CuDevicePtr d_q, CuDevicePtr d_k, CuDevicePtr d_v,
+                            CuDevicePtr d_scores, uint32_t scores_stride, uint32_t base_pos,
+                            uint32_t batch, uint32_t num_q_heads, uint32_t num_kv_heads,
+                            uint32_t head_dim, float scale, bool q8_kv);
   Status launch_add_inplace(CuDevicePtr d_dst, CuDevicePtr d_src, uint32_t n);
   Status launch_add_bias_inplace(CuDevicePtr d_dst, CuDevicePtr d_bias, DType b_dtype, uint32_t n);
   Status launch_swiglu(CuDevicePtr d_out, CuDevicePtr d_gate, CuDevicePtr d_up, uint32_t n);
@@ -86,15 +102,24 @@ class CudaBackend final : public Backend {
   CuContext ctx_ = nullptr;
   CuStream stream_ = nullptr;
   CuModule mod_ = nullptr;
+  CuModule batch_mod_ = nullptr;
 
   CuFunction fn_rms_f32_ = nullptr, fn_rms_bf16_ = nullptr, fn_rms_f16_ = nullptr;
   CuFunction fn_rope_f32_ = nullptr;
   CuFunction fn_mv_f32_ = nullptr, fn_mv_bf16_ = nullptr, fn_mv_f16_ = nullptr;
   CuFunction fn_mv_aq8_ = nullptr, fn_mv_aq4_ = nullptr;
+  CuFunction fn_mv_q4k_ = nullptr, fn_mv_q6k_ = nullptr;
   CuFunction fn_add_f32_ = nullptr, fn_bias_bf16_ = nullptr, fn_bias_f16_ = nullptr;
   CuFunction fn_swiglu_f32_ = nullptr;
   CuFunction fn_emb_f32_ = nullptr, fn_emb_bf16_ = nullptr, fn_emb_f16_ = nullptr;
   CuFunction fn_gqa_f32_ = nullptr;
+  CuFunction fn_rope_batch_ = nullptr;
+  CuFunction fn_bias_batch_f32_ = nullptr, fn_bias_batch_bf16_ = nullptr, fn_bias_batch_f16_ = nullptr;
+  CuFunction fn_kv_store_batch_f32_ = nullptr, fn_kv_store_q8_batch_ = nullptr;
+  CuFunction fn_gqa_q8_ = nullptr, fn_gqa_prefill_f32_ = nullptr;
+  CuFunction fn_gemm_f32_ = nullptr, fn_gemm_bf16_ = nullptr, fn_gemm_f16_ = nullptr;
+  CuFunction fn_gemm_aq8_ = nullptr, fn_gemm_aq4_ = nullptr;
+  CuFunction fn_gemm_q4k_ = nullptr, fn_gemm_q6k_ = nullptr;
 };
 
 // GPU-resident transformer execution runner keeping weights, KV cache, RoPE table, and scratch
@@ -104,7 +129,10 @@ class CudaModelRunner {
   static Result<std::unique_ptr<CudaModelRunner>> create(
       CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0,
-      const QuantManifest* quant_manifest = nullptr);
+      const QuantManifest* quant_manifest = nullptr, bool kv_quant_q8 = false);
+  static Result<std::unique_ptr<CudaModelRunner>> create_from_gguf(
+      CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
+      int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false);
   ~CudaModelRunner();
 
   CudaModelRunner(const CudaModelRunner&) = delete;
@@ -114,6 +142,7 @@ class CudaModelRunner {
   int32_t seq_len() const { return seq_len_; }
   int32_t max_seq_len() const { return max_seq_len_; }
   uint64_t allocated_vram_bytes() const { return total_vram_bytes_; }
+  bool kv_quant_q8() const { return kv_quant_q8_; }
 
   Status forward_token(int32_t token_id, int32_t pos, std::span<float> logits_out,
                        const std::atomic<bool>* cancel_flag = nullptr);
@@ -121,6 +150,7 @@ class CudaModelRunner {
                           const std::atomic<bool>* cancel_flag = nullptr);
 
  private:
+  static constexpr int32_t kPrefillBatch = 8;
   CudaModelRunner() = default;
   struct GpuTensor {
     CuDevicePtr ptr = 0;
@@ -129,6 +159,8 @@ class CudaModelRunner {
     int64_t rows = 0;
     int64_t cols = 0;
     size_t bytes = 0;
+    uint32_t ggml_type = 0;
+    bool is_gguf_quant = false;
   };
   struct GpuLayer {
     GpuTensor in_ln, q_proj, k_proj, v_proj, o_proj;
@@ -141,6 +173,12 @@ class CudaModelRunner {
 
   Result<GpuTensor> upload_tensor(SafetensorsArchive& archive, const std::string& name, bool required,
                                   const QuantManifest* quant_manifest = nullptr);
+  Result<GpuTensor> upload_gguf_tensor(const GgufFile& gguf, const std::string& name, bool required);
+  Status allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg, int32_t max_seq_len,
+                                  uint64_t vram_budget_bytes);
+  Status forward_prefill_batch(std::span<const int32_t> tokens, int32_t base_pos,
+                               std::span<float> logits_out, bool compute_logits,
+                               const std::atomic<bool>* cancel_flag);
   void release_all();
 
   CudaBackend* backend_ = nullptr;
@@ -148,8 +186,11 @@ class CudaModelRunner {
   const QuantManifest* quant_manifest_ = nullptr;
   TensorView host_embed_view_{};
   QuantFormat host_embed_qfmt_ = QuantFormat::None;
+  uint32_t host_embed_ggml_type_ = 0;
+  bool host_embed_is_gguf_quant_ = false;
   int32_t max_seq_len_ = 0;
   int32_t seq_len_ = 0;
+  bool kv_quant_q8_ = false;
   uint64_t total_vram_bytes_ = 0;
   uint64_t kv_bytes_ = 0;
 

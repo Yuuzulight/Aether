@@ -1,14 +1,46 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <string>
 #include <vector>
 
 #include "aether/backend/cpu_backend.hpp"
 #include "aether/backend/cuda_backend.hpp"
+#include "aether/backend/cuda_ptx.hpp"
+#include "aether/backend/cuda_ptx_batch.hpp"
 #include "aether/core/dtype.hpp"
 #include "test_utils.hpp"
 
 namespace {
+
+TEST(CudaBackendTest, PtxModulesContainAllExpectedEntryPoints) {
+  const std::string ptx_base(aether::kAetherCudaPtx);
+  const std::string ptx_batch(aether::kAetherCudaBatchPtx);
+
+  const char* base_entries[] = {
+      "rms_norm_f32", "rms_norm_bf16", "rms_norm_f16", "rope_inplace_f32",
+      "matvec_f32", "matvec_bf16", "matvec_f16", "matvec_aq8_0", "matvec_aq4_0",
+      "add_inplace_f32", "add_bias_bf16", "add_bias_f16", "swiglu_f32",
+      "embed_lookup_f32", "embed_lookup_bf16", "embed_lookup_f16", "gqa_attention_f32",
+  };
+  for (const char* name : base_entries) {
+    EXPECT_NE(ptx_base.find(std::string(".visible .entry ") + name), std::string::npos)
+        << "Missing base PTX entry: " << name;
+  }
+
+  const char* batch_entries[] = {
+      "matvec_gguf_q4_k", "matvec_gguf_q6_k", "rope_batch_f32",
+      "add_bias_batch_f32", "add_bias_batch_bf16", "add_bias_batch_f16",
+      "kv_store_q8_0_batch", "kv_store_batch_f32",
+      "gqa_attention_kv_q8_0", "gqa_attention_prefill_f32",
+      "gemm_bf16_b8", "gemm_aq8_0_b8", "gemm_aq4_0_b8",
+      "gemm_f32_b8", "gemm_f16_b8", "gemm_gguf_q4_k_b8", "gemm_gguf_q6_k_b8",
+  };
+  for (const char* name : batch_entries) {
+    EXPECT_NE(ptx_batch.find(std::string(".visible .entry ") + name), std::string::npos)
+        << "Missing batch PTX entry: " << name;
+  }
+}
 
 TEST(CudaBackendTest, AllKernelsMatchCpuReference) {
   if (aether::testing::aether_skip_gpu_tests()) {

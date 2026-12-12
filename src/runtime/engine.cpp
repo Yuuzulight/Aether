@@ -72,13 +72,17 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
 
   const bool want_cuda =
       (options.device == DeviceSelection::Cuda) || (options.device == DeviceSelection::Auto);
-  if (want_cuda && engine->archive_) {
+  if (want_cuda && (engine->archive_ || engine->gguf_)) {
     auto cb = CudaBackend::create(0);
     if (cb) {
-      auto runner = CudaModelRunner::create(
-          *cb.value(), engine->config_, *engine->archive_,
-          std::max(1, options.context_limit), options.vram_budget_bytes,
-          engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr);
+      auto runner = engine->archive_
+                        ? CudaModelRunner::create(
+                              *cb.value(), engine->config_, *engine->archive_,
+                              std::max(1, options.context_limit), options.vram_budget_bytes,
+                              engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr)
+                        : CudaModelRunner::create_from_gguf(
+                              *cb.value(), engine->config_, *engine->gguf_,
+                              std::max(1, options.context_limit), options.vram_budget_bytes);
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());
