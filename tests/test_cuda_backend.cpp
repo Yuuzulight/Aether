@@ -6,10 +6,14 @@
 #include "aether/backend/cpu_backend.hpp"
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/core/dtype.hpp"
+#include "test_utils.hpp"
 
 namespace {
 
 TEST(CudaBackendTest, AllKernelsMatchCpuReference) {
+  if (aether::testing::aether_skip_gpu_tests()) {
+    GTEST_SKIP() << "AETHER_SKIP_GPU_TESTS=1: skipping GPU kernel test";
+  }
   if (!aether::CudaDriver::instance().available()) {
     GTEST_SKIP() << "CUDA driver not available on this host";
   }

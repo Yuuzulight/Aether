@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "aether/core/status.hpp"
+#include "aether/format/gguf.hpp"
 
 namespace aether {
 
@@ -23,6 +24,7 @@ class BpeTokenizer {
  public:
   static Result<BpeTokenizer> load_from_json_str(std::string_view json_text);
   static Result<BpeTokenizer> load_from_file(const std::filesystem::path& path);
+  static Result<BpeTokenizer> load_from_gguf(const GgufFile& gguf);
 
   Result<std::vector<int32_t>> encode(std::string_view text) const;
   Result<std::string> decode(std::span<const int32_t> token_ids,

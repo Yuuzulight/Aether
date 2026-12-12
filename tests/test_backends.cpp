@@ -4,8 +4,15 @@
 #include "aether/backend/hip_backend.hpp"
 #include "aether/backend/metal_backend.hpp"
 #include "aether/backend/vulkan_backend.hpp"
+#include "test_utils.hpp"
 
 TEST(BackendFactoryTest, EnumeratesCpuAndHostAcceleratorsCleanly) {
+  auto cpu_res = aether::create_backend(aether::DeviceType::Cpu, 0, 2);
+  ASSERT_TRUE(cpu_res.is_ok());
+  EXPECT_EQ(cpu_res.value()->device_type(), aether::DeviceType::Cpu);
+  if (aether::testing::aether_skip_gpu_tests()) {
+    GTEST_SKIP() << "AETHER_SKIP_GPU_TESTS=1: skipping CUDA/Vulkan hardware device enumeration";
+  }
   const auto devs = aether::enumerate_devices();
   ASSERT_FALSE(devs.empty());
 

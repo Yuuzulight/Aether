@@ -8,51 +8,71 @@
 namespace aether {
 
 Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
-    const std::filesystem::path& model_dir, EngineOptions options) {
+    const std::filesystem::path& model_path, EngineOptions options) {
   std::error_code ec;
-  if (!std::filesystem::is_directory(model_dir, ec)) {
+  const bool is_gguf = std::filesystem::is_regular_file(model_path, ec) &&
+                       (model_path.extension() == ".gguf" || model_path.extension() == ".GGUF");
+  const bool is_dir = std::filesystem::is_directory(model_path, ec);
+  if (!is_gguf && !is_dir) {
     return Status::err(ErrorCode::InvalidArgument,
-                       "Model path must be a Hugging Face model directory: " + model_dir.string());
+                       "Model path must be a Hugging Face directory or a .gguf file: " +
+                           model_path.string());
   }
-
-  auto cfg_res = ModelConfig::load_from_file(model_dir / "config.json");
-  if (!cfg_res) return cfg_res.status();
-
-  auto archive_res = SafetensorsArchive::open(model_dir);
-  if (!archive_res) return archive_res.status();
-
-  std::optional<QuantManifest> quant_manifest;
-  const auto q_path = model_dir / "aether_quant.json";
-  if (std::filesystem::exists(q_path, ec)) {
-    auto qm = QuantManifest::load(q_path);
-    if (!qm) return qm.status();
-    quant_manifest = std::move(qm.value());
-  }
-
-  auto model_res = DenseTransformerModel::load(
-      cfg_res.value(), *archive_res.value(), quant_manifest ? &(*quant_manifest) : nullptr);
-  if (!model_res) return model_res.status();
 
   auto engine = std::make_unique<InferenceEngine>();
   engine->options_ = options;
-  engine->config_ = std::move(cfg_res.value());
-  engine->archive_ = std::move(archive_res.value());
-  engine->quant_manifest_ = std::move(quant_manifest);
   engine->backend_ = std::make_unique<CpuBackend>(options.num_threads);
-  engine->model_ = std::move(model_res.value());
 
-  const auto tok_path = model_dir / "tokenizer.json";
-  if (std::filesystem::exists(tok_path, ec)) {
-    auto tok_res = BpeTokenizer::load_from_file(tok_path);
-    if (!tok_res) return tok_res.status();
-    engine->tokenizer_ = std::move(tok_res.value());
+  if (is_gguf) {
+    auto gf_res = GgufFile::open(model_path);
+    if (!gf_res) return gf_res.status();
+    auto cfg_res = ModelConfig::load_from_gguf(*gf_res.value());
+    if (!cfg_res) return cfg_res.status();
+    auto model_res = DenseTransformerModel::load_from_gguf(cfg_res.value(), *gf_res.value());
+    if (!model_res) return model_res.status();
+
+    engine->gguf_ = std::move(gf_res.value());
+    engine->config_ = std::move(cfg_res.value());
+    engine->model_ = std::move(model_res.value());
+    if (auto tok_res = BpeTokenizer::load_from_gguf(*engine->gguf_); tok_res) {
+      engine->tokenizer_ = std::move(tok_res.value());
+    }
+    engine->memory_manager_.record_mapped_model(engine->gguf_->file_size());
+  } else {
+    auto cfg_res = ModelConfig::load_from_file(model_path / "config.json");
+    if (!cfg_res) return cfg_res.status();
+    auto archive_res = SafetensorsArchive::open(model_path);
+    if (!archive_res) return archive_res.status();
+
+    std::optional<QuantManifest> quant_manifest;
+    const auto q_path = model_path / "aether_quant.json";
+    if (std::filesystem::exists(q_path, ec)) {
+      auto qm = QuantManifest::load(q_path);
+      if (!qm) return qm.status();
+      quant_manifest = std::move(qm.value());
+    }
+
+    auto model_res = DenseTransformerModel::load(
+        cfg_res.value(), *archive_res.value(), quant_manifest ? &(*quant_manifest) : nullptr);
+    if (!model_res) return model_res.status();
+
+    engine->config_ = std::move(cfg_res.value());
+    engine->archive_ = std::move(archive_res.value());
+    engine->quant_manifest_ = std::move(quant_manifest);
+    engine->model_ = std::move(model_res.value());
+
+    const auto tok_path = model_path / "tokenizer.json";
+    if (std::filesystem::exists(tok_path, ec)) {
+      auto tok_res = BpeTokenizer::load_from_file(tok_path);
+      if (!tok_res) return tok_res.status();
+      engine->tokenizer_ = std::move(tok_res.value());
+    }
+    engine->memory_manager_.record_mapped_model(engine->archive_->total_mapped_bytes());
   }
-
-  engine->memory_manager_.record_mapped_model(engine->archive_->total_mapped_bytes());
 
   const bool want_cuda =
       (options.device == DeviceSelection::Cuda) || (options.device == DeviceSelection::Auto);
-  if (want_cuda) {
+  if (want_cuda && engine->archive_) {
     auto cb = CudaBackend::create(0);
     if (cb) {
       auto runner = CudaModelRunner::create(

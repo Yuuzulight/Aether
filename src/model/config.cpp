@@ -119,4 +119,69 @@ Result<ModelConfig> ModelConfig::load_from_file(const std::filesystem::path& pat
   return load_from_json_str(ss.str());
 }
 
+Result<ModelConfig> ModelConfig::load_from_gguf(const GgufFile& gguf) {
+  auto arch_res = gguf.get_string("general.architecture");
+  if (!arch_res) return arch_res.status();
+  const std::string& arch = arch_res.value();
+
+  ModelConfig cfg;
+  cfg.model_type = arch;
+  cfg.architectures.push_back(arch);
+
+  auto req_i = [&](const std::string& suffix, int32_t& dst) -> Status {
+    auto r = gguf.get_int(arch + "." + suffix);
+    if (!r) return r.status();
+    dst = static_cast<int32_t>(r.value());
+    return Status::ok();
+  };
+  Status st = req_i("block_count", cfg.num_hidden_layers);
+  if (st) st = req_i("embedding_length", cfg.hidden_size);
+  if (st) st = req_i("feed_forward_length", cfg.intermediate_size);
+  if (st) st = req_i("attention.head_count", cfg.num_attention_heads);
+  if (!st) return st;
+
+  if (auto kvh = gguf.get_int(arch + ".attention.head_count_kv"); kvh) {
+    cfg.num_key_value_heads = static_cast<int32_t>(kvh.value());
+  } else {
+    cfg.num_key_value_heads = cfg.num_attention_heads;
+  }
+  if (auto hd = gguf.get_int(arch + ".attention.key_length"); hd) {
+    cfg.head_dim = static_cast<int32_t>(hd.value());
+  } else if (cfg.num_attention_heads > 0) {
+    cfg.head_dim = cfg.hidden_size / cfg.num_attention_heads;
+  }
+  if (auto eps = gguf.get_double(arch + ".attention.layer_norm_rms_epsilon"); eps) {
+    cfg.rms_norm_eps = eps.value();
+  }
+  if (auto rt = gguf.get_double(arch + ".rope.freq_base"); rt) {
+    cfg.rope_theta = rt.value();
+  }
+  if (auto ctx = gguf.get_int(arch + ".context_length"); ctx) {
+    cfg.max_position_embeddings = static_cast<int32_t>(ctx.value());
+  }
+  if (auto vc = gguf.get_int(arch + ".vocab_size"); vc) {
+    cfg.vocab_size = static_cast<int32_t>(vc.value());
+  } else if (auto toks = gguf.get_string_array("tokenizer.ggml.tokens");
+             toks && !toks.value().empty()) {
+    cfg.vocab_size = static_cast<int32_t>(toks.value().size());
+  } else if (const auto* emb = gguf.find_tensor("token_embd.weight"); emb && emb->dims.size() == 2) {
+    cfg.vocab_size = static_cast<int32_t>(emb->dims[1]);
+  }
+  if (auto bos = gguf.get_int("tokenizer.ggml.bos_token_id"); bos) {
+    cfg.bos_token_id = static_cast<int32_t>(bos.value());
+  }
+  if (auto eos = gguf.get_int("tokenizer.ggml.eos_token_id"); eos) {
+    cfg.eos_token_ids.push_back(static_cast<int32_t>(eos.value()));
+  }
+  if (auto eot = gguf.get_int("tokenizer.ggml.eot_token_id"); eot) {
+    cfg.eos_token_ids.push_back(static_cast<int32_t>(eot.value()));
+  }
+  cfg.tie_word_embeddings = (gguf.find_tensor("output.weight") == nullptr);
+  cfg.attention_bias = (gguf.find_tensor("blk.0.attn_q.bias") != nullptr);
+
+  st = cfg.validate();
+  if (!st) return st;
+  return cfg;
+}
+
 }  // namespace aether

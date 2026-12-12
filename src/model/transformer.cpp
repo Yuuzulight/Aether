@@ -42,12 +42,50 @@ Result<LinearWeight> load_linear_2d(SafetensorsArchive& archive, const std::stri
       if (tv.value().dtype != DType::U8 || tv.value().byte_size != expected_bytes) {
         return Status::err(ErrorCode::BoundsError, "Quantized payload size mismatch for: " + name);
       }
-      return LinearWeight{tv.value(), spec.format, rows, cols};
+      return LinearWeight{tv.value(), spec.format, rows, cols, 0, false};
     }
   }
   Status st = require_shape(tv.value(), {rows, cols}, name);
   if (!st) return st;
-  return LinearWeight{tv.value(), QuantFormat::None, rows, cols};
+  return LinearWeight{tv.value(), QuantFormat::None, rows, cols, 0, false};
+}
+
+Result<LinearWeight> load_gguf_linear_2d(const GgufFile& gguf, const std::string& name,
+                                         int64_t rows, int64_t cols) {
+  const GgufTensorInfo* info = gguf.find_tensor(name);
+  if (!info) {
+    return Status::err(ErrorCode::BoundsError, "Missing GGUF tensor: " + name);
+  }
+  if (info->dims.size() != 2 || info->dims[0] != cols || info->dims[1] != rows) {
+    return Status::err(ErrorCode::BoundsError, "GGUF tensor shape mismatch for: " + name);
+  }
+  if (info->type == 0 || info->type == 1 || info->type == 30) {
+    auto tv = gguf.tensor_view(name);
+    if (!tv) return tv.status();
+    return LinearWeight{tv.value(), QuantFormat::None, rows, cols, 0, false};
+  }
+  auto raw = gguf.tensor_bytes(name);
+  if (!raw) return raw.status();
+  TensorView raw_view{raw.value().data(), raw.value().size(), {rows, cols}, DType::U8};
+  return LinearWeight{raw_view, QuantFormat::None, rows, cols, info->type, true};
+}
+
+Result<TensorView> load_gguf_required_1d(const GgufFile& gguf, const std::string& name, int64_t len) {
+  auto tv = gguf.tensor_view(name);
+  if (!tv) return tv.status();
+  Status st = require_shape(tv.value(), {len}, name);
+  if (!st) return st;
+  return tv.value();
+}
+
+Result<std::optional<TensorView>> load_gguf_optional_1d(const GgufFile& gguf,
+                                                        const std::string& name, int64_t len) {
+  if (!gguf.find_tensor(name)) return std::optional<TensorView>{std::nullopt};
+  auto tv = gguf.tensor_view(name);
+  if (!tv) return tv.status();
+  Status st = require_shape(tv.value(), {len}, name);
+  if (!st) return st;
+  return std::optional<TensorView>{tv.value()};
 }
 
 Result<TensorView> load_required_1d(SafetensorsArchive& archive, const std::string& name,
@@ -71,12 +109,16 @@ Result<std::optional<TensorView>> load_optional_1d(SafetensorsArchive& archive,
 
 Status eval_linear(Backend& backend, std::span<float> out, const LinearWeight& w,
                    std::span<const float> x) {
-  if (w.qfmt == QuantFormat::None) {
+  if (w.qfmt == QuantFormat::None && !w.is_gguf_quant) {
     return backend.matvec(out, w.view, x);
   }
   ThreadPool* pool = nullptr;
   if (backend.device_type() == DeviceType::Cpu) {
     pool = &static_cast<CpuBackend&>(backend).thread_pool();
+  }
+  if (w.is_gguf_quant) {
+    return matvec_gguf_cpu(out, std::span<const std::byte>(w.view.data, w.view.byte_size),
+                           w.ggml_type, w.rows, w.cols, x, pool);
   }
   return matvec_quantized_cpu(out, std::span<const std::byte>(w.view.data, w.view.byte_size),
                               w.qfmt, w.rows, w.cols, x, nullptr, pool);
@@ -84,11 +126,17 @@ Status eval_linear(Backend& backend, std::span<float> out, const LinearWeight& w
 
 Status eval_embed(Backend& backend, std::span<float> out, const LinearWeight& emb,
                   int32_t token_id) {
-  if (emb.qfmt == QuantFormat::None) {
+  if (emb.qfmt == QuantFormat::None && !emb.is_gguf_quant) {
     return backend.embed_lookup(out, emb.view, token_id);
   }
   if (token_id < 0 || token_id >= emb.rows) {
     return Status::err(ErrorCode::BoundsError, "Quantized embed token_id out of range");
+  }
+  if (emb.is_gguf_quant) {
+    const size_t row_bytes = emb.view.byte_size / static_cast<size_t>(emb.rows);
+    const size_t off = static_cast<size_t>(token_id) * row_bytes;
+    return gguf_dequantize_row(emb.ggml_type,
+                               std::span<const std::byte>(emb.view.data + off, row_bytes), out);
   }
   auto rb = quant_row_bytes(emb.qfmt, emb.cols);
   if (!rb) return rb.status();
@@ -227,6 +275,107 @@ Result<DenseTransformerModel> DenseTransformerModel::load(const ModelConfig& cfg
   return model;
 }
 
+Result<DenseTransformerModel> DenseTransformerModel::load_from_gguf(const ModelConfig& cfg,
+                                                                    const GgufFile& gguf) {
+  Status cfg_ok = cfg.validate();
+  if (!cfg_ok) return cfg_ok;
+
+  DenseTransformerModel model;
+  model.cfg_ = cfg;
+
+  auto embed_res = load_gguf_linear_2d(gguf, "token_embd.weight", cfg.vocab_size, cfg.hidden_size);
+  if (!embed_res) return embed_res.status();
+  model.embed_tokens_ = embed_res.value();
+
+  auto norm_res = load_gguf_required_1d(gguf, "output_norm.weight", cfg.hidden_size);
+  if (!norm_res) return norm_res.status();
+  model.final_norm_ = norm_res.value();
+
+  if (gguf.find_tensor("output.weight")) {
+    auto head_res = load_gguf_linear_2d(gguf, "output.weight", cfg.vocab_size, cfg.hidden_size);
+    if (!head_res) return head_res.status();
+    model.lm_head_ = head_res.value();
+  } else if (cfg.tie_word_embeddings) {
+    model.lm_head_ = model.embed_tokens_;
+  } else {
+    return Status::err(ErrorCode::BoundsError, "GGUF missing output.weight for untied model");
+  }
+
+  const int64_t q_dim = static_cast<int64_t>(cfg.num_attention_heads) * cfg.head_dim;
+  const int64_t kv_dim = static_cast<int64_t>(cfg.num_key_value_heads) * cfg.head_dim;
+  model.layers_.reserve(static_cast<size_t>(cfg.num_hidden_layers));
+
+  for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    TransformerLayerWeights lw;
+
+    auto in_ln = load_gguf_required_1d(gguf, p + "attn_norm.weight", cfg.hidden_size);
+    if (!in_ln) return in_ln.status();
+    lw.input_layernorm = in_ln.value();
+
+    auto qp = load_gguf_linear_2d(gguf, p + "attn_q.weight", q_dim, cfg.hidden_size);
+    if (!qp) return qp.status();
+    lw.attn.q_proj = qp.value();
+
+    auto kp = load_gguf_linear_2d(gguf, p + "attn_k.weight", kv_dim, cfg.hidden_size);
+    if (!kp) return kp.status();
+    lw.attn.k_proj = kp.value();
+
+    auto vp = load_gguf_linear_2d(gguf, p + "attn_v.weight", kv_dim, cfg.hidden_size);
+    if (!vp) return vp.status();
+    lw.attn.v_proj = vp.value();
+
+    auto op = load_gguf_linear_2d(gguf, p + "attn_output.weight", cfg.hidden_size, q_dim);
+    if (!op) return op.status();
+    lw.attn.o_proj = op.value();
+
+    auto qb = load_gguf_optional_1d(gguf, p + "attn_q.bias", q_dim);
+    if (!qb) return qb.status();
+    lw.attn.q_bias = qb.value();
+
+    auto kb = load_gguf_optional_1d(gguf, p + "attn_k.bias", kv_dim);
+    if (!kb) return kb.status();
+    lw.attn.k_bias = kb.value();
+
+    auto vb = load_gguf_optional_1d(gguf, p + "attn_v.bias", kv_dim);
+    if (!vb) return vb.status();
+    lw.attn.v_bias = vb.value();
+
+    auto ob = load_gguf_optional_1d(gguf, p + "attn_output.bias", cfg.hidden_size);
+    if (!ob) return ob.status();
+    lw.attn.o_bias = ob.value();
+
+    auto qn = load_gguf_optional_1d(gguf, p + "attn_q_norm.weight", cfg.head_dim);
+    if (!qn) return qn.status();
+    lw.attn.q_norm = qn.value();
+
+    auto kn = load_gguf_optional_1d(gguf, p + "attn_k_norm.weight", cfg.head_dim);
+    if (!kn) return kn.status();
+    lw.attn.k_norm = kn.value();
+
+    auto post_ln = load_gguf_required_1d(gguf, p + "ffn_norm.weight", cfg.hidden_size);
+    if (!post_ln) return post_ln.status();
+    lw.post_attention_layernorm = post_ln.value();
+
+    auto gp = load_gguf_linear_2d(gguf, p + "ffn_gate.weight", cfg.intermediate_size, cfg.hidden_size);
+    if (!gp) return gp.status();
+    lw.ffn.gate_proj = gp.value();
+
+    auto up = load_gguf_linear_2d(gguf, p + "ffn_up.weight", cfg.intermediate_size, cfg.hidden_size);
+    if (!up) return up.status();
+    lw.ffn.up_proj = up.value();
+
+    auto dp = load_gguf_linear_2d(gguf, p + "ffn_down.weight", cfg.hidden_size, cfg.intermediate_size);
+    if (!dp) return dp.status();
+    lw.ffn.down_proj = dp.value();
+
+    model.layers_.push_back(std::move(lw));
+  }
+
+  model.ensure_scratch();
+  return model;
+}
+
 void DenseTransformerModel::ensure_scratch() const {
   const size_t h = static_cast<size_t>(cfg_.hidden_size);
   const size_t q_dim = static_cast<size_t>(cfg_.num_attention_heads) * static_cast<size_t>(cfg_.head_dim);
@@ -249,6 +398,14 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
                                             SequenceState& state, std::span<float> logits_out,
                                             const std::atomic<bool>* cancel_flag,
                                             const LayerStatsCallback& stats_cb) const {
+  return forward_token_impl(backend, token_id, pos, state, logits_out, true, cancel_flag, stats_cb);
+}
+
+Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token_id, int32_t pos,
+                                                 SequenceState& state, std::span<float> logits_out,
+                                                 bool compute_logits,
+                                                 const std::atomic<bool>* cancel_flag,
+                                                 const LayerStatsCallback& stats_cb) const {
   if (pos < 0 || pos >= state.max_seq_len()) {
     return Status::err(ErrorCode::BoundsError, "Sequence position exceeds allocated KV context limit");
   }
@@ -358,12 +515,14 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
     if (stats_cb) stats_cb(compute_stats(l, scratch_.x));
   }
 
-  st = backend.rms_norm(scratch_.xb, scratch_.x, final_norm_, cfg_.rms_norm_eps);
-  if (!st) return st;
-  if (stats_cb) stats_cb(compute_stats(cfg_.num_hidden_layers, scratch_.xb));
+  if (compute_logits) {
+    st = backend.rms_norm(scratch_.xb, scratch_.x, final_norm_, cfg_.rms_norm_eps);
+    if (!st) return st;
+    if (stats_cb) stats_cb(compute_stats(cfg_.num_hidden_layers, scratch_.xb));
 
-  st = eval_linear(backend, logits_out, lm_head_, scratch_.xb);
-  if (!st) return st;
+    st = eval_linear(backend, logits_out, lm_head_, scratch_.xb);
+    if (!st) return st;
+  }
 
   state.set_seq_len(seq_len);
   return backend.synchronize();
@@ -380,8 +539,9 @@ Status DenseTransformerModel::forward_sequence(Backend& backend, std::span<const
   const int32_t base_pos = state.seq_len();
   for (size_t i = 0; i < tokens.size(); ++i) {
     const bool is_last = (i + 1 == tokens.size());
-    Status st = forward_token(backend, tokens[i], base_pos + static_cast<int32_t>(i), state,
-                              final_logits_out, cancel_flag, is_last ? stats_cb : nullptr);
+    Status st = forward_token_impl(backend, tokens[i], base_pos + static_cast<int32_t>(i), state,
+                                   final_logits_out, is_last, cancel_flag,
+                                   is_last ? stats_cb : nullptr);
     if (!st) return st;
   }
   return Status::ok();

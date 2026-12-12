@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "aether/memory/paged_table.hpp"
+#include "test_utils.hpp"
 
 namespace {
 
@@ -29,7 +30,7 @@ TEST(MemoryTiersTest, ThreeTierPlacementEvictionLiveResizeAndNoDuplication) {
   const auto file = create_backing_file(pages, page_bytes);
 
   std::unique_ptr<aether::CudaBackend> cuda;
-  if (aether::CudaDriver::instance().available()) {
+  if (!aether::testing::aether_skip_gpu_tests() && aether::CudaDriver::instance().available()) {
     auto c = aether::CudaBackend::create(0);
     if (c) cuda = std::move(c.value());
   }

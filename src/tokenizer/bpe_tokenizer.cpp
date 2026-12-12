@@ -290,6 +290,54 @@ Result<BpeTokenizer> BpeTokenizer::load_from_file(const std::filesystem::path& p
   return load_from_json_str(ss.str());
 }
 
+Result<BpeTokenizer> BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
+  auto tokens_res = gguf.get_string_array("tokenizer.ggml.tokens");
+  if (!tokens_res || tokens_res.value().empty()) {
+    return Status::err(ErrorCode::ParseError, "GGUF missing tokenizer.ggml.tokens array");
+  }
+  const auto& tokens = tokens_res.value();
+  auto types_res = gguf.get_int_array("tokenizer.ggml.token_type");
+
+  BpeTokenizer tok;
+  tok.init_byte_tables();
+  tok.vocab_.reserve(tokens.size());
+  tok.id_to_token_.reserve(tokens.size());
+
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    const int32_t id = static_cast<int32_t>(i);
+    const std::string& piece = tokens[i];
+    tok.vocab_.emplace(piece, id);
+    tok.id_to_token_.emplace(id, piece);
+    int64_t ttype = 1;
+    if (types_res && i < types_res.value().size()) ttype = types_res.value()[i];
+    if (ttype == 3 || ttype == 4) {
+      AddedToken at;
+      at.content = piece;
+      at.id = id;
+      at.special = (ttype == 3);
+      if (at.special) tok.special_ids_.emplace(id, true);
+      if (!at.content.empty()) tok.added_tokens_.push_back(std::move(at));
+    }
+  }
+  std::sort(tok.added_tokens_.begin(), tok.added_tokens_.end(),
+            [](const AddedToken& a, const AddedToken& b) {
+              return a.content.size() > b.content.size();
+            });
+
+  if (auto unk_r = gguf.get_int("tokenizer.ggml.unknown_token_id"); unk_r) {
+    tok.unk_id_ = static_cast<int32_t>(unk_r.value());
+  }
+  if (auto merges_res = gguf.get_string_array("tokenizer.ggml.merges"); merges_res) {
+    int32_t rank = 0;
+    for (const auto& s : merges_res.value()) {
+      const size_t sp = s.find(' ');
+      if (sp == std::string::npos) continue;
+      tok.merge_ranks_.emplace(s.substr(0, sp) + '\x01' + s.substr(sp + 1), rank++);
+    }
+  }
+  return tok;
+}
+
 std::vector<std::string> BpeTokenizer::bpe_merge(std::string_view raw_bytes) const {
   std::vector<std::string> word;
   word.reserve(raw_bytes.size());

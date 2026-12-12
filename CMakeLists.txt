@@ -105,6 +105,7 @@ if(AETHER_BUILD_TESTS)
   foreach(test_name IN ITEMS
     test_core
     test_formats
+    test_gguf_execution
     test_cpu_ops
     test_cuda_backend
     test_backends

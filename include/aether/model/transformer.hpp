@@ -10,6 +10,7 @@
 #include "aether/backend/device.hpp"
 #include "aether/core/status.hpp"
 #include "aether/core/tensor.hpp"
+#include "aether/format/gguf.hpp"
 #include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
 #include "aether/model/sequence_state.hpp"
@@ -32,6 +33,8 @@ struct LinearWeight {
   QuantFormat qfmt = QuantFormat::None;
   int64_t rows = 0;
   int64_t cols = 0;
+  uint32_t ggml_type = 0;
+  bool is_gguf_quant = false;
 };
 
 struct AttentionBlockWeights {
@@ -64,6 +67,7 @@ class DenseTransformerModel {
  public:
   static Result<DenseTransformerModel> load(const ModelConfig& cfg, SafetensorsArchive& archive,
                                             const QuantManifest* quant_manifest = nullptr);
+  static Result<DenseTransformerModel> load_from_gguf(const ModelConfig& cfg, const GgufFile& gguf);
 
   const ModelConfig& config() const { return cfg_; }
 
@@ -92,6 +96,10 @@ class DenseTransformerModel {
   };
 
   void ensure_scratch() const;
+  Status forward_token_impl(Backend& backend, int32_t token_id, int32_t pos, SequenceState& state,
+                            std::span<float> logits_out, bool compute_logits,
+                            const std::atomic<bool>* cancel_flag,
+                            const LayerStatsCallback& stats_cb) const;
 
   ModelConfig cfg_;
   LinearWeight embed_tokens_;

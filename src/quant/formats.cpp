@@ -474,4 +474,56 @@ Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
                      "GGUF block dequant unsupported for ggml_type=" + std::to_string(ggml_type));
 }
 
+Status matvec_gguf_cpu(std::span<float> out, std::span<const std::byte> raw_weights,
+                       uint32_t ggml_type, int64_t rows, int64_t cols,
+                       std::span<const float> x, ThreadPool* pool) {
+  if (rows <= 0 || cols <= 0 || static_cast<int64_t>(out.size()) != rows ||
+      static_cast<int64_t>(x.size()) != cols) {
+    return Status::err(ErrorCode::BoundsError, "matvec_gguf_cpu dimension mismatch");
+  }
+  size_t blk_elems = 0;
+  size_t blk_bytes = 0;
+  if (ggml_type == 2) { blk_elems = 32; blk_bytes = 18; }
+  else if (ggml_type == 8) { blk_elems = 32; blk_bytes = 34; }
+  else if (ggml_type == 12) { blk_elems = 256; blk_bytes = 144; }
+  else if (ggml_type == 14) { blk_elems = 256; blk_bytes = 210; }
+  else {
+    return Status::err(ErrorCode::Unimplemented,
+                       "matvec_gguf_cpu unsupported ggml_type=" + std::to_string(ggml_type));
+  }
+  if ((static_cast<size_t>(cols) % blk_elems) != 0) {
+    return Status::err(ErrorCode::BoundsError, "matvec_gguf_cpu cols not aligned to GGUF block");
+  }
+  const size_t row_blocks = static_cast<size_t>(cols) / blk_elems;
+  const size_t row_bytes = row_blocks * blk_bytes;
+  if (raw_weights.size() != static_cast<size_t>(rows) * row_bytes) {
+    return Status::err(ErrorCode::BoundsError, "matvec_gguf_cpu buffer size mismatch");
+  }
+
+  auto run_rows = [&](size_t b_row, size_t e_row) {
+    float tmp[256];
+    for (size_t r = b_row; r < e_row; ++r) {
+      const std::byte* rp = raw_weights.data() + r * row_bytes;
+      float acc = 0.0f;
+      for (size_t b = 0; b < row_blocks; ++b) {
+        (void)gguf_dequantize_row(
+            ggml_type, std::span<const std::byte>(rp + b * blk_bytes, blk_bytes),
+            std::span<float>(tmp, blk_elems));
+        const float* xp = x.data() + b * blk_elems;
+        float bs = 0.0f;
+        for (size_t i = 0; i < blk_elems; ++i) bs += tmp[i] * xp[i];
+        acc += bs;
+      }
+      out[r] = acc;
+    }
+  };
+
+  if (pool && pool->num_threads() > 1 && rows >= 32) {
+    pool->parallel_for(static_cast<size_t>(rows), run_rows, 16);
+  } else {
+    run_rows(0, static_cast<size_t>(rows));
+  }
+  return Status::ok();
+}
+
 }  // namespace aether

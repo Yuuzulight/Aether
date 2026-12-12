@@ -61,4 +61,9 @@ Status matvec_quantized_cpu(std::span<float> out, std::span<const std::byte> q_w
 Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
                            std::span<float> dst);
 
+// Fused CPU matvec directly over quantized GGUF blocks (Q4_0, Q8_0, Q4_K, Q6_K) without heap expansion.
+Status matvec_gguf_cpu(std::span<float> out, std::span<const std::byte> raw_weights,
+                       uint32_t ggml_type, int64_t rows, int64_t cols,
+                       std::span<const float> x, ThreadPool* pool = nullptr);
+
 }  // namespace aether

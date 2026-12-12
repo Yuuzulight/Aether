@@ -53,6 +53,8 @@ struct GgufMetadataValue {
   uint32_t type = 0;
   std::variant<uint64_t, int64_t, double, bool, std::string> scalar;
   size_t array_len = 0;
+  std::vector<std::string> str_array;
+  std::vector<int64_t> int_array;
 };
 
 struct GgufTensorInfo {
@@ -85,12 +87,21 @@ class GgufFile {
   const std::vector<GgufTensorInfo>& tensors() const { return tensors_; }
   const GgufTensorInfo* find_tensor(std::string_view name) const;
 
+  const GgufMetadataValue* find_meta(std::string_view key) const;
+  Result<std::string> get_string(std::string_view key) const;
+  Result<int64_t> get_int(std::string_view key) const;
+  Result<double> get_double(std::string_view key) const;
+  Result<std::vector<std::string>> get_string_array(std::string_view key) const;
+  Result<std::vector<int64_t>> get_int_array(std::string_view key) const;
+
   Result<TensorView> tensor_view(std::string_view name) const;
+  Result<std::span<const std::byte>> tensor_bytes(std::string_view name) const;
   Status verify_bounds() const;
   Result<std::string> sha256_hex() const;
 
  private:
   MmapFile mmap_;
+  std::filesystem::path path_;
   uint32_t version_ = 0;
   uint32_t alignment_ = 32;
   uint64_t data_offset_ = 0;

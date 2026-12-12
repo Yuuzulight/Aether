@@ -15,6 +15,7 @@
 #include "aether/format/safetensors.hpp"
 #include "aether/memory/paged_table.hpp"
 #include "aether/runtime/engine.hpp"
+#include "test_utils.hpp"
 
 namespace {
 
@@ -201,8 +202,8 @@ TEST(ReliabilityTest, RejectsOobTokensAndRecoversFromZeroBudget) {
 
     EXPECT_TRUE(tbl.value()->ensure_resident(0, aether::MemoryTier::SystemRam).is_ok());
     ASSERT_TRUE(tbl.value()->resize_budget(4096, 4096).is_ok());
-    // With CUDA present, promoting to GpuVram after expanding budget succeeds cleanly.
-    if (aether::CudaDriver::instance().available()) {
+    // With CUDA present (and GPU tests enabled), promoting to GpuVram after expanding budget succeeds cleanly.
+    if (!aether::testing::aether_skip_gpu_tests() && aether::CudaDriver::instance().available()) {
       auto cuda = aether::CudaBackend::create(0);
       if (cuda) {
         auto tbl_gpu = aether::ThreeTierPagedTable::create(page_path, cfg, cuda.value().get());

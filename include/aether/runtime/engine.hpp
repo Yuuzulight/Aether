@@ -13,6 +13,7 @@
 #include "aether/backend/cpu_backend.hpp"
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/core/status.hpp"
+#include "aether/format/gguf.hpp"
 #include "aether/format/safetensors.hpp"
 #include "aether/memory/memory_manager.hpp"
 #include "aether/model/config.hpp"
@@ -83,6 +84,7 @@ class InferenceEngine {
   EngineOptions options_;
   ModelConfig config_;
   std::unique_ptr<SafetensorsArchive> archive_;
+  std::unique_ptr<GgufFile> gguf_;
   std::optional<QuantManifest> quant_manifest_;
   std::unique_ptr<CpuBackend> backend_;
   std::unique_ptr<CudaBackend> cuda_backend_;

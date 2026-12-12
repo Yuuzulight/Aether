@@ -10,6 +10,7 @@
 #include "aether/quant/compiler.hpp"
 #include "aether/quant/formats.hpp"
 #include "aether/quant/trellis.hpp"
+#include "test_utils.hpp"
 
 namespace {
 
@@ -71,8 +72,9 @@ TEST(QuantTest, AllSixBitWidthsMseMonotonicAndFusedMatvecMatchesDequant) {
       EXPECT_NEAR(fused_out[r], deq_out[r], 1e-4f);
     }
 
-    // Also test fused CUDA AQ8_0 and AQ4_0 kernels when RTX 5080 / CUDA is present
+    // Also test fused CUDA AQ8_0 and AQ4_0 kernels when RTX 5080 / CUDA is present and GPU tests are enabled
     if ((fmt == aether::QuantFormat::AQ8_0 || fmt == aether::QuantFormat::AQ4_0) &&
+        !aether::testing::aether_skip_gpu_tests() &&
         aether::CudaDriver::instance().available()) {
       auto cuda = aether::CudaBackend::create(0);
       ASSERT_TRUE(cuda.is_ok());

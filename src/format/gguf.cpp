@@ -144,8 +144,19 @@ Status skip_or_read_gguf_value(ByteCursor& cur, uint32_t type_id, GgufMetadataVa
         return Status::err(ErrorCode::BoundsError, "GGUF array length exceeds file bounds");
       }
       for (uint64_t i = 0; i < len; ++i) {
-        Status st = skip_or_read_gguf_value(cur, elem_type.value(), nullptr, depth + 1);
+        GgufMetadataValue elem;
+        Status st = skip_or_read_gguf_value(cur, elem_type.value(), out ? &elem : nullptr, depth + 1);
         if (!st) return st;
+        if (out && len <= 512000ull) {
+          if (static_cast<GgufValType>(elem_type.value()) == GgufValType::String &&
+              std::holds_alternative<std::string>(elem.scalar)) {
+            out->str_array.push_back(std::move(std::get<std::string>(elem.scalar)));
+          } else if (std::holds_alternative<int64_t>(elem.scalar)) {
+            out->int_array.push_back(std::get<int64_t>(elem.scalar));
+          } else if (std::holds_alternative<uint64_t>(elem.scalar)) {
+            out->int_array.push_back(static_cast<int64_t>(std::get<uint64_t>(elem.scalar)));
+          }
+        }
       }
       if (out) {
         out->type = type_id;
@@ -242,6 +253,7 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::filesystem::path& pa
 
   auto gf = std::make_unique<GgufFile>();
   gf->mmap_ = std::move(mmap_res.value());
+  gf->path_ = path;
 
   ByteCursor cur{gf->mmap_.data(), gf->mmap_.size(), 0};
   auto magic = cur.read_le<uint32_t>();
@@ -365,6 +377,60 @@ Status GgufFile::verify_bounds() const {
     }
   }
   return Status::ok();
+}
+
+const GgufMetadataValue* GgufFile::find_meta(std::string_view key) const {
+  const auto it = metadata_.find(key);
+  return it == metadata_.end() ? nullptr : &it->second;
+}
+
+Result<std::string> GgufFile::get_string(std::string_view key) const {
+  const auto* m = find_meta(key);
+  if (!m || !std::holds_alternative<std::string>(m->scalar)) {
+    return Status::err(ErrorCode::ParseError, "Missing string GGUF key: " + std::string(key));
+  }
+  return std::get<std::string>(m->scalar);
+}
+
+Result<int64_t> GgufFile::get_int(std::string_view key) const {
+  const auto* m = find_meta(key);
+  if (!m) return Status::err(ErrorCode::ParseError, "Missing int GGUF key: " + std::string(key));
+  if (std::holds_alternative<int64_t>(m->scalar)) return std::get<int64_t>(m->scalar);
+  if (std::holds_alternative<uint64_t>(m->scalar)) return static_cast<int64_t>(std::get<uint64_t>(m->scalar));
+  return Status::err(ErrorCode::ParseError, "Non-integer GGUF key: " + std::string(key));
+}
+
+Result<double> GgufFile::get_double(std::string_view key) const {
+  const auto* m = find_meta(key);
+  if (!m) return Status::err(ErrorCode::ParseError, "Missing number GGUF key: " + std::string(key));
+  if (std::holds_alternative<double>(m->scalar)) return std::get<double>(m->scalar);
+  if (std::holds_alternative<int64_t>(m->scalar)) return static_cast<double>(std::get<int64_t>(m->scalar));
+  if (std::holds_alternative<uint64_t>(m->scalar)) return static_cast<double>(std::get<uint64_t>(m->scalar));
+  return Status::err(ErrorCode::ParseError, "Non-numeric GGUF key: " + std::string(key));
+}
+
+Result<std::vector<std::string>> GgufFile::get_string_array(std::string_view key) const {
+  const auto* m = find_meta(key);
+  if (!m) return Status::err(ErrorCode::ParseError, "Missing array GGUF key: " + std::string(key));
+  return m->str_array;
+}
+
+Result<std::vector<int64_t>> GgufFile::get_int_array(std::string_view key) const {
+  const auto* m = find_meta(key);
+  if (!m) return Status::err(ErrorCode::ParseError, "Missing int array GGUF key: " + std::string(key));
+  return m->int_array;
+}
+
+Result<std::span<const std::byte>> GgufFile::tensor_bytes(std::string_view name) const {
+  const GgufTensorInfo* info = find_tensor(name);
+  if (!info) {
+    return Status::err(ErrorCode::BoundsError, "Tensor not found in GGUF: " + std::string(name));
+  }
+  const uint64_t abs_off = data_offset_ + info->offset;
+  if (abs_off > mmap_.size() || info->byte_size > mmap_.size() - abs_off) {
+    return Status::err(ErrorCode::BoundsError, "GGUF tensor byte span out of bounds: " + info->name);
+  }
+  return std::span<const std::byte>(mmap_.data() + abs_off, static_cast<size_t>(info->byte_size));
 }
 
 Result<TensorView> GgufFile::tensor_view(std::string_view name) const {

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "aether/core/status.hpp"
+#include "aether/format/gguf.hpp"
 
 namespace aether {
 
@@ -32,6 +33,7 @@ struct ModelConfig {
 
   static Result<ModelConfig> load_from_json_str(std::string_view json_text);
   static Result<ModelConfig> load_from_file(const std::filesystem::path& path);
+  static Result<ModelConfig> load_from_gguf(const GgufFile& gguf);
 };
 
 }  // namespace aether
