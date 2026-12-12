@@ -42,6 +42,7 @@ def test_real_qwen3_logit_and_generation_parity():
     with tempfile.TemporaryDirectory() as tmp:
         logits_file = pathlib.Path(tmp) / "qwen3_real_logits.f32"
         tokens_arg = ",".join(str(x) for x in prompt_ids)
+        extra_dev = ["--device", "cpu"] if os.environ.get("AETHER_SKIP_GPU_TESTS") == "1" else []
         subprocess.run(
             [
                 str(cli),
@@ -54,6 +55,7 @@ def test_real_qwen3_logit_and_generation_parity():
                 str(logits_file),
                 "--ctx",
                 "128",
+                *extra_dev,
                 "--json",
             ],
             check=True,
@@ -83,6 +85,7 @@ def test_real_qwen3_logit_and_generation_parity():
                 "0.0",
                 "--ctx",
                 "128",
+                *extra_dev,
                 "--json",
             ],
             check=True,

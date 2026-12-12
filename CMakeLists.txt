@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(aether VERSION 0.1.0 LANGUAGES CXX)
+project(aether VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,7 +81,27 @@ endif()
 if(AETHER_BUILD_CLI)
   add_executable(aether-cli src/cli/main.cpp)
   target_link_libraries(aether-cli PRIVATE aether_core)
+  install(TARGETS aether-cli RUNTIME DESTINATION bin)
 endif()
+
+install(TARGETS aether_core
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+install(DIRECTORY include/aether DESTINATION include)
+install(FILES LICENSE THIRD_PARTY_NOTICES.md README.md DESTINATION .)
+
+set(CPACK_PACKAGE_NAME "aether")
+set(CPACK_PACKAGE_VENDOR "Mashiron Labs")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Aether Independent Adaptive LLM Inference Engine")
+if(WIN32)
+  set(CPACK_GENERATOR "ZIP")
+else()
+  set(CPACK_GENERATOR "TGZ")
+endif()
+include(CPack)
 
 if(AETHER_BUILD_TESTS)
   enable_testing()

@@ -48,16 +48,17 @@ This roadmap tracks every development milestone for Project Aether under Mashiro
 - [x] Security defaults: `127.0.0.1` loopback bind, non-loopback binds rejected without `--api-key`, constant-time Bearer token auth, 64 KiB header / 32 MiB body limits
 - [x] Endpoints: `/health`, `/props`, `/lora-adapters`, `/v1/models`, `/tokenize`, `/v1/chat/completions` (SSE + JSON, `<think>`, `<tool_call>`, `response_format`, disconnect cancellation, `timings`), `/aether/load`, `/aether/unload`, `/aether/budget`, `/aether/telemetry`
 - [x] Optional drop-in Mana Node.js runtime adapter (`integrations/mana/aether-server-runtime.js`, `docs/MANA_INTEGRATION.md`) keeping Mana's existing repository untouched
-- [ ] Multimodal vision encoder patch attachment pipeline (`image_url` -> vision embeddings) *(future extension)*
+- [x] `POST /aether/vision` & clean-room Base64/BMP/PPM vision patch encoder + OpenAI `image_url` support
+- [x] `GET /props` `model_path` field & opt-in Mana worktree integration (`MANA_INFERENCE_ENGINE=aether`)
 
 ## Phase 8 — Cross-Platform Acceleration (`Implemented — Host Enumeration Verified; Target Execution Pending Target HW`)
-- [x] `MetalBackend` Objective-C++ + `.metal` kernels (`MTLResourceStorageModeShared` unified memory) & non-Apple stub; updated `scripts/smoke_test_macos.sh` *(runtime validation `[PENDING HARDWARE]` on macOS)*
-- [x] `HipBackend` dynamic `amdhip64` loader & `.hip` kernels *(HSACO kernel execution `[PENDING HARDWARE]` on ROCm GPU)*
-- [x] `VulkanBackend` dynamic Vulkan loader, compute queue init & `.comp` GLSL shaders *(RTX 5080 device/queue enumeration verified; SPIR-V shader pipeline compilation ongoing)*
-- [x] Unified device discovery (`enumerate_devices()`, `create_backend()`, `aether-cli devices [--json]`)
+- [x] `MetalBackend` Objective-C++ + `.metal` kernels (`F32`, `BF16`, `F16`, `AQ8_0`, `AQ4_0`, shared unified memory) & non-Apple stub *(runtime validation `[PENDING HARDWARE]` on macOS)*
+- [x] `HipBackend` dynamic `amdhip64` loader (`hipMalloc`/`hipModule*` + `AETHER_ENABLE_HIP`) *(HSACO kernel execution `[PENDING HARDWARE]` on ROCm GPU)*
+- [x] `VulkanBackend` dynamic Vulkan loader, compute queue init & verified clean-room SPIR-V 1.0 compute shaders (`add_inplace`, `swiglu`)
+- [x] Generic polymorphic `Backend` dispatch in `InferenceEngine` across CPU, CUDA, Metal, HIP, and Vulkan
 
-## Phase 9 — Production Readiness (`Implemented`)
-- [x] Reliability & fuzz-guard suite (`tests/test_reliability.cpp`): corrupt/overflow Safetensors/GGUF/JSON, OOB token rejection, zero-budget OOM recovery, SHA-256 tamper detection, multi-thread safety, cancellation race
-- [x] Reproducible cross-engine multi-workload benchmark suite (`python/aether_tools/benchmark_suite.py`) run against `llama-server` on RTX 5080
-- [x] Complete repository documentation (`README.md`, `ARCHITECTURE.md`, `BENCHMARKS.md`, `ROADMAP.md`, `THIRD_PARTY_NOTICES.md`) and clean-room/security hygiene audits
-- **Next Optimization Targets (Post-v0.1):** Batched GEMM/cuBLAS prefill kernels, warp-level `dp4a` MMVQ decode kernels, vision encoder integration, and live `Qwen4-35B-A3B` hardware validation once weights release.
+## v1.0.0 Release Packaging (`Implemented — CPU Verified; GPU Validation Script Ready`)
+- [x] Direct single-file `.gguf` execution on CPU (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`BF16`/`F16`/`F32`) & CUDA PTX 7.5 kernels (`[PENDING GPU RUN]`)
+- [x] Batched 8-token CUDA prefill GEMM kernels (`gemm_*_b8`) & Q8_0 quantized KV cache (`kv_store_q8_0_batch` / `gqa_attention_kv_q8_0`) (`[PENDING GPU RUN]`)
+- [x] Auto-detected Safetensors MoE execution + `--scheduler`, `--kv-quant`, `--speculative` CLI & telemetry wiring (`CPU Verified`)
+- [x] CMake 1.0.0 `install()` + `CPack` ZIP/TGZ packaging & deferred RTX 5080 validator (`scripts/run_gpu_validation_1_0.ps1`)

@@ -97,10 +97,11 @@ Deterministic multi-phase access trace (`5,120` accesses across `16` layers x `6
 
 ---
 
-## Pending Target-Hardware Validations `[PENDING HARDWARE]`
+## Pending Target-Hardware Validations `[PENDING GPU RUN]`
 
-The following targets cannot be executed on the Windows RTX 5080 build host and include reproducible verification scripts or probes ready for target hardware:
-- **Apple Silicon Mac (24 GB Unified Memory / Metal):** Run `bash scripts/smoke_test_macos.sh` on macOS to verify Objective-C++ `MetalBackend` compilation, `aether-cli devices --json`, and unified-memory Metal compute kernels.
-- **AMD ROCm HIP GPUs:** `HipBackend` dynamically probes `amdhip64` / `libamdhip64.so`; kernel execution requires compiling `src/backend/hip/kernels.hip` with `hipcc` on a ROCm host and wiring HSACO module dispatch.
-- **Vulkan Compute Shaders:** `VulkanBackend` enumerates physical devices and initializes Vulkan compute queues dynamically (`NVIDIA GeForce RTX 5080` verified); compute execution awaits SPIR-V compilation of `src/backend/vulkan/shaders/*.comp`.
-- **`Qwen4-35B-A3B` Full-Weight Benchmarks vs. `LookAtMyQuant`:** Architecture specs (`3:1` Gated DeltaNet + QSA + 256 routed experts top-8 + shared + 20.5B PLE) and synthetic hybrid MoE + 3-tier paging parity are verified; end-to-end weight execution awaits local checkpoint availability.
+The following v1.0.0 additions and platform backends await hardware execution (run `powershell -ExecutionPolicy Bypass -File scripts/run_gpu_validation_1_0.ps1 -ModelPath <model>` once your GPU is free):
+- **Aether v1.0.0 CUDA Batching, Direct `.gguf` (`Q4_K`/`Q6_K`), & `Q8_0` KV Cache:** Batched 8-token prefill GEMMs (`cuda_ptx_batch.hpp`), direct GGUF CUDA inference, and quantized KV attention (`gqa_attention_kv_q8_0`) are compiled and verified at the PTX entrypoint/CPU level (`AETHER_SKIP_GPU_TESTS=1`); hardware RTX 5080 throughput & parity numbers are `[PENDING GPU RUN]`.
+- **Vulkan SPIR-V Compute Shaders:** Structural SPIR-V 1.0 validation passes on CPU (`SpirvModulesPassStructuralValidation`); live Vulkan compute queue execution for `add_inplace` and `swiglu` is `[PENDING GPU RUN]`.
+- **Apple Silicon Mac (24 GB Unified Memory / Metal):** Run `bash scripts/smoke_test_macos.sh` on macOS to verify Objective-C++ `MetalBackend` (`F32`/`BF16`/`F16`) compilation and unified-memory execution.
+- **AMD ROCm HIP GPUs:** `HipBackend` dynamically probes `amdhip64` / `libamdhip64.so` and memory/module APIs (`-DAETHER_ENABLE_HIP=ON`); kernel execution awaits a ROCm GPU host.
+- **`Qwen4-35B-A3B` Full-Weight Benchmarks vs. `LookAtMyQuant`:** Architecture specs, auto-detected Safetensors MoE execution, adaptive schedulers, and 3-tier paging parity are verified on CPU; end-to-end 35B weight benchmarks await local checkpoint availability.

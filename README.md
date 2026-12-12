@@ -8,20 +8,20 @@ Its primary goal is high-quality local inference of large models—including spa
 
 ---
 
-## Implementation Status (Phases 0–9 Complete Core)
+## v1.0.0 Release Status (Phases 0–9 + Production Packaging Complete)
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
 | **Phase 0** | Mana audit, `Qwen4-35B-A3B` & prior-art research, architecture design | **Implemented** |
-| **Phase 1** | CPU reference engine (`CpuBackend`, Safetensors/GGUF loaders, `BpeTokenizer`, `Sampler`, PyTorch parity) | **Implemented & Measured** |
-| **Phase 2** | CUDA Driver API + PTX 7.5 JIT acceleration (Blackwell `sm_120`, zero `nvcc` required) | **Implemented & Measured** |
-| **Phase 3** | MoE top-k + shared routing, Gated DeltaNet, Qwen Sparse Attention (QSA), PLE, lossless speculative decoding | **Implemented & Parity-Tested** |
-| **Phase 4** | 3-tier VRAM / Pinned RAM / NVMe `ThreeTierPagedTable`, `OsDirectIoReader`, zero weight duplication, unified-memory mode | **Implemented & Tested** |
-| **Phase 5** | Static, LRU, Cost-Aware, LFU-Decay & Predictive Co-Activation expert schedulers (`eval-schedulers`) | **Implemented & Simulated** |
-| **Phase 6** | `AQ8_0`/`AQ6_0`/`AQ5_0`/`AQ4_0`/`AQ4_1`/`AQ3_0`/`AQ2_0` quantization, sparse outlier overlay, FWHT + Trellis 2-bit, GGUF dequant, fused CPU/CUDA kernels | **Implemented & Measured** |
-| **Phase 7** | Native WinSock2/POSIX HTTP/1.1 + SSE server (`aether-cli serve`), bearer auth, live `/aether/*` budget control, Mana adapter (`integrations/mana/`) | **Implemented & Tested** |
-| **Phase 8** | Unified device factory (`aether-cli devices`), Apple Metal (`.mm`/`.metal`), AMD HIP (`amdhip64`/`.hip`), Vulkan compute probing (`.comp`) | **Implemented** *(Metal/HIP execution `[PENDING HARDWARE]`)* |
-| **Phase 9** | Reliability/fuzz tests (`test_reliability`), cross-engine `benchmark_suite.py` vs `llama-server`, documentation & CI | **Implemented & Measured** |
+| **Phase 1** | CPU reference engine (`CpuBackend`, Safetensors + single-file `.gguf` execution, `BpeTokenizer`, `Sampler`, PyTorch parity) | **Implemented & Measured** |
+| **Phase 2** | CUDA Driver API + PTX 7.5 JIT (Blackwell `sm_120`, zero `nvcc`, 8-token batched prefill GEMM, direct GGUF `Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`, Q8 KV cache) | **Implemented** *(v0.1 Measured; v1.0 batched/GGUF/Q8-KV `[PENDING GPU RUN]`)* |
+| **Phase 3** | MoE auto-detection + top-k/shared routing, Gated DeltaNet, Qwen Sparse Attention (QSA), PLE, lossless speculative decoding (`--speculative`) | **Implemented & CPU-Tested** |
+| **Phase 4** | 3-tier VRAM / System RAM / NVMe `ThreeTierPagedTable`, `OsDirectIoReader`, dynamic budgets, zero weight duplication (`duplicate_weight_bytes == 0`) | **Implemented & CPU-Tested** |
+| **Phase 5** | Static, LRU, Cost-Aware, LFU-Decay & Predictive Co-Activation expert schedulers (`--scheduler`, `eval-schedulers`) | **Implemented & Tested** |
+| **Phase 6** | `AQ8_0`..`AQ2_0` quantization, sparse outlier overlay, FWHT + Trellis 2-bit, GGUF dequant (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`), quantized KV caches (`--kv-quant`) | **Implemented & Measured** |
+| **Phase 7** | Native WinSock2/POSIX HTTP/1.1 + SSE server (`aether-cli serve`), clean-room vision encoder (`/aether/vision`, `image_url`), `GET /props` `model_path`, opt-in Mana backend | **Implemented & CPU-Tested** |
+| **Phase 8** | Unified device factory (`aether-cli devices`), Apple Metal (`.mm`/`.metal` BF16/F16/AQ8/AQ4), AMD HIP (`amdhip64`), Vulkan SPIR-V 1.0 compute shaders | **Implemented** *(Metal/HIP/Vulkan `[PENDING HARDWARE]`)* |
+| **Phase 9** | Reliability/fuzz suite (`test_reliability`), vision & GGUF suites, CMake/CPack v1.0.0 packaging, deferred GPU validation kit (`scripts/run_gpu_validation_1_0.ps1`) | **Implemented & Verified** |
 
 ---
 
@@ -72,30 +72,34 @@ Compile a Safetensors checkpoint into Aether quantized weights (`aq8_0`, `aq6_0`
 aether-cli quantize --model /path/to/model --out /path/to/model-aq4 --format aq4_0 --json
 ```
 
-Run inference (`cpu`, `cuda`, or `auto`):
+Run inference (`cpu`, `cuda`, `metal`, `hip`, `vulkan`, or `auto`) on Safetensors directories or single-file `.gguf` models:
 ```bash
-aether-cli forward --model /path/to/model --tokens 1,2,3 --dump-layer-stats --logits-out logits.f32 --device cuda
-aether-cli generate --model /path/to/model --prompt "Hello" --max-tokens 64 --temp 0.0 --ctx 2048 --device cuda
-```
-
-Evaluate simulated MoE expert placement schedulers:
-```bash
-aether-cli eval-schedulers --json
+aether-cli forward --model /path/to/model --tokens 1,2,3 --dump-layer-stats --logits-out logits.f32 --device cpu
+aether-cli generate --model /path/to/model.gguf --prompt "Hello" --max-tokens 64 --temp 0.0 --ctx 2048 --kv-quant aq8_0 --speculative --scheduler predictive
 ```
 
 Start the localhost OpenAI-compatible HTTP/SSE server (for Mana or general clients):
 ```bash
-aether-cli serve --model /path/to/model --host 127.0.0.1 --port 8092 --device cuda --ctx 16384 --vram-budget-mb 13312
+aether-cli serve --model /path/to/model.gguf --vision-model /path/to/mmproj.gguf --host 127.0.0.1 --port 8092 --device auto --ctx 16384 --vram-budget-mb 13312 --ram-budget-mb 16384 --kv-quant aq8_0
 ```
 *(Non-loopback binds such as `--host 0.0.0.0` are refused unless `--api-key` or `AETHER_API_KEY` is provided.)*
 
+Build redistributable CPack v1.0.0 archives:
+```powershell
+cpack --config build/CPackConfig.cmake -C Release -B build/packages
+```
+
 ---
 
-## Running Verification & Cross-Engine Benchmarks
+## Running Verification & Deferred GPU Validation
 
-```bash
-# Full C++ test suite (31 tests across core, formats, CPU/CUDA ops, backends, memory tiers, scheduler, quant, MoE/hybrid, reliability)
+```powershell
+# CPU-only C++ test suite (when GPU is busy)
+$env:AETHER_SKIP_GPU_TESTS = "1"
 ctest --test-dir build -C Release --output-on-failure
+
+# Full RTX 5080 / CUDA / Vulkan SPIR-V validation & benchmark report (when GPU is free)
+powershell -ExecutionPolicy Bypass -File scripts/run_gpu_validation_1_0.ps1 -ModelPath /path/to/model.gguf
 
 # Python parity & server API suite
 python -m pytest tests/python/test_pytorch_parity.py tests/python/test_moe_hybrid_parity.py tests/python/test_server_api.py -v

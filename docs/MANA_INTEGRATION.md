@@ -26,15 +26,16 @@ aether-cli serve \
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Readiness probe (`status`, `model_loaded`, `device`) |
-| `GET` | `/props` | Context limit and ChatML template metadata |
+| `GET` | `/props` | Context limit, ChatML template metadata, loaded `model_path` (for Mana process adoption), and `vision_loaded` |
 | `GET` | `/v1/models` | Loaded model plus discoverable models in `--models-dir` |
 | `GET` | `/lora-adapters` | Compatibility stub (`[]`) |
 | `POST` | `/tokenize` | BPE tokenization (`{"content": "..."}`) |
-| `POST` | `/v1/chat/completions` | Chat completions (SSE streaming + JSON, `<think>` -> `reasoning_content`, `<tool_call>` parsing, `response_format` JSON validation, `timings`, socket-disconnect cancellation) |
-| `POST` | `/aether/load` | Hot-load / switch active model & device (`auto`, `cpu`, `cuda`) |
+| `POST` | `/v1/chat/completions` | Chat completions (SSE streaming + JSON, multimodal `image_url`, `<think>` -> `reasoning_content`, `<tool_call>` parsing, `response_format` JSON validation, `timings`, socket-disconnect cancellation) |
+| `POST` | `/aether/load` | Hot-load / switch active model & device (`auto`, `cpu`, `cuda`, `metal`, `hip`, `vulkan`) |
 | `POST` | `/aether/unload` | Cancel active generation & release mapped weights/KV cache |
-| `POST` | `/aether/budget` | Update live VRAM/RAM/NVMe tier budget (`vram_budget_mb`, etc.) |
-| `GET` | `/aether/telemetry` | Active residency bytes, duplicate byte count (`0`), and tier budgets |
+| `POST` | `/aether/vision` | Attach (`{"action":"attach","path":"..."}`) or detach (`{"action":"detach"}`) the vision projector |
+| `POST` | `/aether/budget` | Update live VRAM/RAM/NVMe tier budget (`vram_budget_mb`, `ram_budget_mb`, `nvme_budget_mb`) |
+| `GET` | `/aether/telemetry` | Active residency bytes, duplicate byte count (`0`), scheduler telemetry, `kv_quant`, vision state, and tier budgets |
 
 ## Using `aether-server-runtime.js` from Node.js / Mana
 
@@ -60,7 +61,7 @@ console.log(reply.choices[0].message.content);
 await aether.stop();
 ```
 
-### Vision Pipeline Status
+### Vision Pipeline & Opt-In Mana Toggle (v1.0.0)
 
-- Structured OpenAI multimodal message content arrays (`type: "text"`) are parsed cleanly without failing.
-- Image tensor preprocessing (`image_url` -> vision encoder patch embeddings) remains pending vision-encoder adapter implementation; see [ROADMAP.md](../ROADMAP.md).
+- OpenAI multimodal `messages[].content` arrays containing `type: "text"` and `type: "image_url"` (`data:image/...;base64,...` BMP/PPM/PGM payloads) are decoded and encoded cleanly via `VisionEncoder`, with runtime attach/detach via `POST /aether/vision`.
+- On Mana builds carrying the `aether-backend.js` adapter, setting `MANA_INFERENCE_ENGINE=aether` + `MANA_AETHER_BIN=/path/to/aether-cli` switches Mana cleanly to Aether (defaulting to `llama.cpp` when unset).

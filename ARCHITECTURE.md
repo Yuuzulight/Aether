@@ -40,13 +40,14 @@ flowchart TB
 - **`parse_json`**, cross-platform 64-bit **`MmapFile`**, single/sharded **`SafetensorsArchive`**, and **`GgufFile`** (v2/v3 parser + bounds validation).
 
 ### 3.2 Execution Backends (`backend/`)
-- **`CpuBackend`:** Reference `F32`/`F16`/`BF16` kernels and fused `AQ8_0`..`AQ2_0` matvec.
-- **`CudaBackend` & `CudaModelRunner`:** Dynamic `nvcuda.dll` / `libcuda.so.1` loader compiling inline PTX 7.5 kernels cleanly onto Blackwell `sm_120` without requiring an installed `nvcc` compiler, supporting `BF16`/`F16`/`F32` and fused `AQ8_0`/`AQ4_0` execution.
-- **`MetalBackend` (`APPLE`), `HipBackend`, `VulkanBackend` & `factory.cpp`:** Unified `enumerate_devices()` + `create_backend()`. Metal uses `MTLResourceStorageModeShared` zero-copy buffers with `.metal` compute kernels; Vulkan probes physical devices, heaps, and compute queues via `vulkan-1.dll` / `libvulkan.so.1`; HIP probes `amdhip64` / `libamdhip64.so` dynamically.
+- **`CpuBackend`:** Reference `F32`/`F16`/`BF16` kernels and fused `AQ8_0`..`AQ2_0` + direct GGUF (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`) matvec.
+- **`CudaBackend` & `CudaModelRunner`:** Dynamic `nvcuda.dll` / `libcuda.so.1` loader compiling inline PTX 7.5 kernels cleanly onto Blackwell `sm_120` without requiring `nvcc`, supporting Safetensors + single-file `.gguf` (`BF16`/`F16`/`F32`/`AQ8_0`/`AQ4_0`/`Q4_K`/`Q6_K`), 8-token batched prefill GEMMs (`cuda_ptx_batch.hpp`), and Q8_0 quantized KV cache (`rollback_kv` for speculative decoding).
+- **`MetalBackend` (`APPLE`), `HipBackend`, `VulkanBackend` & `factory.cpp`:** Unified `enumerate_devices()` + `create_backend()`. Metal compiles `F32`/`BF16`/`F16` `.metal` compute pipelines over `MTLResourceStorageModeShared`; Vulkan embeds clean-room SPIR-V 1.0 compute shaders (`vulkan_spirv.hpp`); HIP resolves dynamic `amdhip64` memory/module APIs.
 
-### 3.3 Dense, Hybrid & MoE Models (`model/`, `tokenizer/`, `runtime/`)
-- **Dense:** `LlamaForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM` (`head_dim`, `q_norm`/`k_norm`, split-half RoPE, tied/untied LM head).
-- **MoE & Hybrid:** `MoeBlock` (top-k + shared expert), `GatedDeltaNetBlock`, `QwenSparseAttentionBlock` (with compressed indexer), `PerLayerEmbeddingBlock`, `qwen4_35b_a3b_spec()`, and lossless `NgramDrafter` + `SpeculativeVerifier`.
+### 3.3 Dense, Hybrid, MoE & Vision Models (`model/`, `vision/`, `tokenizer/`, `runtime/`)
+- **Dense & GGUF:** `LlamaForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM` loaded from Safetensors directories or single `.gguf` files (with `gguf` metadata & BPE vocab extraction).
+- **MoE & Hybrid:** Auto-detected Hugging Face MoE checkpoints (`HybridTransformerModel::load_moe`), `MoeBlock`, `GatedDeltaNetBlock`, `QwenSparseAttentionBlock`, `PerLayerEmbeddingBlock`, `qwen4_35b_a3b_spec()`, and lossless N-gram speculative decoding with KV rollback in `InferenceEngine::generate`.
+- **Vision Pipeline:** Clean-room Base64 / data-URI decoder, PPM/PGM/uncompressed-BMP raster decoder, and bilinear patch / linear ViT projector (`vision_encoder.hpp`) supporting Safetensors & `mmproj` GGUF files.
 
 ### 3.4 Three-Tier Memory & Adaptive Scheduling (`memory/`, `scheduler/`)
 - **`OsDirectIoReader`:** Unbuffered / positional NVMe reader (`OVERLAPPED` / `pread`).
@@ -58,5 +59,5 @@ flowchart TB
 
 ### 3.6 HTTP/SSE Server & Mana Control Plane (`server/`, `integrations/mana/`)
 - Embedded WinSock2/POSIX HTTP/1.1 + SSE server (`aether-cli serve`).
-- Supports `/health`, `/props`, `/lora-adapters`, `/v1/models`, `/tokenize`, `/v1/chat/completions` (SSE delta streaming, `<think>` -> `reasoning_content`, `<tool_call>` -> OpenAI `tool_calls`, `response_format` JSON checks, disconnect cancellation, `timings`), plus `/aether/load`, `/aether/unload`, `/aether/budget`, and `/aether/telemetry`.
-- Isolated optional adapter [`integrations/mana/aether-server-runtime.js`](integrations/mana/aether-server-runtime.js) preserves Mana's existing `llama.cpp` pipeline completely unchanged.
+- Supports `/health`, `/props` (including `model_path` & `vision_loaded`), `/lora-adapters`, `/v1/models`, `/tokenize`, `/v1/chat/completions` (SSE streaming, multimodal `image_url`, `<think>`, `<tool_call>`, `response_format` JSON checks, disconnect cancellation, `timings`), plus `/aether/load`, `/aether/unload`, `/aether/budget`, `/aether/vision`, and `/aether/telemetry`.
+- Opt-in Mana integration via `MANA_INFERENCE_ENGINE=aether` preserves Mana's existing `llama.cpp` pipeline by default.
