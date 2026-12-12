@@ -6,16 +6,17 @@
 namespace aether {
 
 // Clean-room SPIR-V 1.0 compute binaries (GLCompute, LocalSize 64x1x1) using Logical + GLSL450
-// and Uniform BufferBlock bindings with OpArrayLength bounds checking.
+// and PushConstant element count (`struct { uint32_t n; }`) for bounds checking.
 
 inline constexpr uint32_t kSpirvMagic = 0x07230203u;
 inline constexpr uint32_t kSpirvVersion10 = 0x00010000u;
 
 // DescriptorSet 0:
-//   binding 0: SSBO dst { float data[]; }  (updated in-place: dst[i] += src[i])
-//   binding 1: SSBO src { float data[]; }
+//   binding 0: SSBO src { float data[]; }
+//   binding 1: SSBO dst { float data[]; }  (updated in-place: dst[i] += src[i])
+// PushConstant: struct { uint32_t n; }
 inline constexpr uint32_t kSpvAddInplaceF32[] = {
-    0x07230203u, 0x00010000u, 0x00000000u, 31u, 0u,
+    0x07230203u, 0x00010000u, 0x00000000u, 35u, 0u,
     // OpCapability Shader
     (2u << 16) | 17u, 1u,
     // OpMemoryModel Logical GLSL450
@@ -28,11 +29,13 @@ inline constexpr uint32_t kSpvAddInplaceF32[] = {
     (4u << 16) | 71u, 6u, 6u, 4u,       // ArrayStride 4 on %6
     (5u << 16) | 72u, 7u, 0u, 35u, 0u,  // Member 0 Offset 0 on %7
     (3u << 16) | 71u, 7u, 3u,           // BufferBlock on %7
-    (4u << 16) | 71u, 9u, 34u, 0u,      // DescriptorSet 0 on %9 (dst)
+    (4u << 16) | 71u, 9u, 34u, 0u,      // DescriptorSet 0 on %9 (src)
     (4u << 16) | 71u, 9u, 33u, 0u,      // Binding 0 on %9
-    (4u << 16) | 71u, 10u, 34u, 0u,     // DescriptorSet 0 on %10 (src)
+    (4u << 16) | 71u, 10u, 34u, 0u,     // DescriptorSet 0 on %10 (dst)
     (4u << 16) | 71u, 10u, 33u, 1u,     // Binding 1 on %10
     (4u << 16) | 71u, 11u, 11u, 28u,    // BuiltIn GlobalInvocationId on %11
+    (5u << 16) | 72u, 31u, 0u, 35u, 0u, // Member 0 Offset 0 on %31
+    (3u << 16) | 71u, 31u, 2u,          // Block on %31 (PushConstant)
     // Types & Constants
     (2u << 16) | 19u, 1u,               // %1 = void
     (4u << 16) | 21u, 2u, 32u, 0u,      // %2 = u32
@@ -47,22 +50,27 @@ inline constexpr uint32_t kSpvAddInplaceF32[] = {
     (4u << 16) | 32u, 15u, 1u, 2u,      // %15 = ptr(Input, u32)
     (2u << 16) | 20u, 16u,              // %16 = bool
     (4u << 16) | 43u, 2u, 17u, 0u,      // %17 = const u32 0
+    (3u << 16) | 30u, 31u, 2u,          // %31 = struct { u32 }
+    (4u << 16) | 32u, 32u, 9u, 31u,     // %32 = ptr(PushConstant, %31)
+    (4u << 16) | 32u, 33u, 9u, 2u,      // %33 = ptr(PushConstant, u32)
     // Variables
-    (4u << 16) | 59u, 8u, 9u, 2u,       // %9 = dst
-    (4u << 16) | 59u, 8u, 10u, 2u,      // %10 = src
+    (4u << 16) | 59u, 8u, 9u, 2u,       // %9 = src
+    (4u << 16) | 59u, 8u, 10u, 2u,      // %10 = dst
     (4u << 16) | 59u, 14u, 11u, 1u,     // %11 = gl_GlobalInvocationID
+    (4u << 16) | 59u, 32u, 34u, 9u,     // %34 = push_constant { n }
     // Function %4
     (5u << 16) | 54u, 1u, 4u, 0u, 3u,   // OpFunction %1 %4 None %3
     (2u << 16) | 248u, 19u,             // %19 = OpLabel
     (5u << 16) | 65u, 15u, 20u, 11u, 17u,    // %20 = &gid.x
     (4u << 16) | 61u, 2u, 21u, 20u,          // %21 = gid.x
-    (5u << 16) | 268u, 2u, 22u, 9u, 0u,      // %22 = dst.length()
+    (5u << 16) | 65u, 33u, 18u, 34u, 17u,    // %18 = &pc.n
+    (4u << 16) | 61u, 2u, 22u, 18u,          // %22 = pc.n
     (5u << 16) | 176u, 16u, 23u, 21u, 22u,   // %23 = (i < n)
     (3u << 16) | 247u, 24u, 0u,              // OpSelectionMerge %24 None
     (4u << 16) | 250u, 23u, 25u, 24u,        // OpBranchConditional %23 %25 %24
     (2u << 16) | 248u, 25u,                  // %25 = OpLabel
-    (6u << 16) | 65u, 13u, 26u, 9u, 17u, 21u,  // %26 = &dst[i]
-    (6u << 16) | 65u, 13u, 27u, 10u, 17u, 21u, // %27 = &src[i]
+    (6u << 16) | 65u, 13u, 26u, 10u, 17u, 21u,  // %26 = &dst[i]
+    (6u << 16) | 65u, 13u, 27u, 9u, 17u, 21u,   // %27 = &src[i]
     (4u << 16) | 61u, 5u, 28u, 26u,          // %28 = dst[i]
     (4u << 16) | 61u, 5u, 29u, 27u,          // %29 = src[i]
     (5u << 16) | 129u, 5u, 30u, 28u, 29u,    // %30 = dst[i] + src[i]
@@ -77,8 +85,9 @@ inline constexpr uint32_t kSpvAddInplaceF32[] = {
 //   binding 0: SSBO gate { float data[]; }
 //   binding 1: SSBO up   { float data[]; }
 //   binding 2: SSBO out  { float data[]; } (out[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i])
+// PushConstant: struct { uint32_t n; }
 inline constexpr uint32_t kSpvSwigluF32[] = {
-    0x07230203u, 0x00010000u, 0x00000000u, 38u, 0u,
+    0x07230203u, 0x00010000u, 0x00000000u, 44u, 0u,
     // OpCapability Shader
     (2u << 16) | 17u, 1u,
     // %18 = OpExtInstImport "GLSL.std.450"
@@ -100,6 +109,8 @@ inline constexpr uint32_t kSpvSwigluF32[] = {
     (4u << 16) | 71u, 19u, 34u, 0u,     // DescriptorSet 0 on %19 (out)
     (4u << 16) | 71u, 19u, 33u, 2u,     // Binding 2 on %19
     (4u << 16) | 71u, 11u, 11u, 28u,    // BuiltIn GlobalInvocationId on %11
+    (5u << 16) | 72u, 38u, 0u, 35u, 0u, // Member 0 Offset 0 on %38
+    (3u << 16) | 71u, 38u, 2u,          // Block on %38 (PushConstant)
     // Types & Constants
     (2u << 16) | 19u, 1u,               // %1 = void
     (4u << 16) | 21u, 2u, 32u, 0u,      // %2 = u32
@@ -115,17 +126,22 @@ inline constexpr uint32_t kSpvSwigluF32[] = {
     (2u << 16) | 20u, 16u,              // %16 = bool
     (4u << 16) | 43u, 2u, 17u, 0u,      // %17 = const u32 0
     (4u << 16) | 43u, 5u, 20u, 0x3F800000u,  // %20 = const f32 1.0f
+    (3u << 16) | 30u, 38u, 2u,          // %38 = struct { u32 }
+    (4u << 16) | 32u, 39u, 9u, 38u,     // %39 = ptr(PushConstant, %38)
+    (4u << 16) | 32u, 40u, 9u, 2u,      // %40 = ptr(PushConstant, u32)
     // Variables
     (4u << 16) | 59u, 8u, 9u, 2u,       // %9 = gate
     (4u << 16) | 59u, 8u, 10u, 2u,      // %10 = up
     (4u << 16) | 59u, 8u, 19u, 2u,      // %19 = out
     (4u << 16) | 59u, 14u, 11u, 1u,     // %11 = gl_GlobalInvocationID
+    (4u << 16) | 59u, 39u, 41u, 9u,     // %41 = push_constant { n }
     // Function %4
     (5u << 16) | 54u, 1u, 4u, 0u, 3u,   // OpFunction %1 %4 None %3
     (2u << 16) | 248u, 21u,             // %21 = OpLabel
     (5u << 16) | 65u, 15u, 22u, 11u, 17u,    // %22 = &gid.x
     (4u << 16) | 61u, 2u, 23u, 22u,          // %23 = gid.x
-    (5u << 16) | 268u, 2u, 24u, 19u, 0u,     // %24 = out.length()
+    (5u << 16) | 65u, 40u, 42u, 41u, 17u,    // %42 = &pc.n
+    (4u << 16) | 61u, 2u, 24u, 42u,          // %24 = pc.n
     (5u << 16) | 176u, 16u, 25u, 23u, 24u,   // %25 = (i < n)
     (3u << 16) | 247u, 26u, 0u,              // OpSelectionMerge %26 None
     (4u << 16) | 250u, 25u, 27u, 26u,        // OpBranchConditional %25 %27 %26

@@ -999,6 +999,8 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
     st = gguf_dequantize_row(
         host_embed_ggml_type_,
         std::span<const std::byte>(host_embed_view_.data + off, row_bytes), emb_row);
+    // Sync non-blocking compute stream before legacy default-stream HtoD into shared d_x_
+    if (st) st = drv.stream_synchronize(backend_->stream());
     if (st) st = drv.memcpy_htod(d_x_, emb_row.data(), H * sizeof(float));
   } else if (host_embed_qfmt_ != QuantFormat::None) {
     auto rb = quant_row_bytes(host_embed_qfmt_, H);
@@ -1008,6 +1010,7 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
     st = dequantize_row(host_embed_qfmt_,
                         std::span<const std::byte>(host_embed_view_.data + off, rb.value()),
                         emb_row);
+    if (st) st = drv.stream_synchronize(backend_->stream());
     if (st) st = drv.memcpy_htod(d_x_, emb_row.data(), H * sizeof(float));
   } else {
     st = backend_->launch_embed_lookup(
@@ -1109,35 +1112,50 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
 
   Status st;
-  std::vector<float> emb_row;
-  for (uint32_t b = 0; b < batch; ++b) {
-    const int32_t tid = tokens[b];
-    if (tid < 0 || tid >= cfg_.vocab_size) {
-      return Status::err(ErrorCode::BoundsError, "Token ID out of range");
-    }
-    const CuDevicePtr dst_x = d_x_ + static_cast<uint64_t>(b) * H * sizeof(float);
-    if (host_embed_is_gguf_quant_) {
-      emb_row.resize(H);
-      const size_t row_bytes = host_embed_view_.byte_size / static_cast<size_t>(cfg_.vocab_size);
-      const size_t off = static_cast<size_t>(tid) * row_bytes;
-      st = gguf_dequantize_row(
-          host_embed_ggml_type_,
-          std::span<const std::byte>(host_embed_view_.data + off, row_bytes), emb_row);
-      if (st) st = drv.memcpy_htod(dst_x, emb_row.data(), H * sizeof(float));
-    } else if (host_embed_qfmt_ != QuantFormat::None) {
-      emb_row.resize(H);
+  if (host_embed_is_gguf_quant_ || host_embed_qfmt_ != QuantFormat::None) {
+    std::vector<float> emb_batch(static_cast<size_t>(batch) * H);
+    const size_t gguf_row_bytes =
+        host_embed_is_gguf_quant_ ? (host_embed_view_.byte_size / static_cast<size_t>(cfg_.vocab_size)) : 0;
+    size_t quant_rb = 0;
+    if (!host_embed_is_gguf_quant_) {
       auto rb = quant_row_bytes(host_embed_qfmt_, H);
       if (!rb) return rb.status();
-      const size_t off = static_cast<size_t>(tid) * rb.value();
-      st = dequantize_row(host_embed_qfmt_,
-                          std::span<const std::byte>(host_embed_view_.data + off, rb.value()),
-                          emb_row);
-      if (st) st = drv.memcpy_htod(dst_x, emb_row.data(), H * sizeof(float));
-    } else {
+      quant_rb = rb.value();
+    }
+    for (uint32_t b = 0; b < batch; ++b) {
+      const int32_t tid = tokens[b];
+      if (tid < 0 || tid >= cfg_.vocab_size) {
+        return Status::err(ErrorCode::BoundsError, "Token ID out of range");
+      }
+      std::span<float> dst_span(emb_batch.data() + static_cast<size_t>(b) * H, H);
+      if (host_embed_is_gguf_quant_) {
+        const size_t off = static_cast<size_t>(tid) * gguf_row_bytes;
+        st = gguf_dequantize_row(
+            host_embed_ggml_type_,
+            std::span<const std::byte>(host_embed_view_.data + off, gguf_row_bytes), dst_span);
+      } else {
+        const size_t off = static_cast<size_t>(tid) * quant_rb;
+        st = dequantize_row(host_embed_qfmt_,
+                            std::span<const std::byte>(host_embed_view_.data + off, quant_rb),
+                            dst_span);
+      }
+      if (!st) return st;
+    }
+    // Sync non-blocking compute stream before overwriting d_x_ from legacy default-stream HtoD
+    st = drv.stream_synchronize(backend_->stream());
+    if (st) st = drv.memcpy_htod(d_x_, emb_batch.data(), emb_batch.size() * sizeof(float));
+    if (!st) return st;
+  } else {
+    for (uint32_t b = 0; b < batch; ++b) {
+      const int32_t tid = tokens[b];
+      if (tid < 0 || tid >= cfg_.vocab_size) {
+        return Status::err(ErrorCode::BoundsError, "Token ID out of range");
+      }
+      const CuDevicePtr dst_x = d_x_ + static_cast<uint64_t>(b) * H * sizeof(float);
       st = backend_->launch_embed_lookup(
           dst_x, embed_tokens_.ptr, embed_tokens_.dtype, static_cast<uint32_t>(tid), H);
+      if (!st) return st;
     }
-    if (!st) return st;
   }
 
   auto launch_gemm = [&](CuDevicePtr dst, const GpuTensor& w, CuDevicePtr x_ptr,

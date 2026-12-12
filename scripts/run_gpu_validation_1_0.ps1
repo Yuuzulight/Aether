@@ -63,9 +63,11 @@ try {
   # Compare shared prefix tokens between CPU (16 max) or full tokens
   $cpuIds = ($CpuParity.generated_tokens | Select-Object -First 8) -join ","
   $cudaIds = ($CudaF32.generated_tokens | Select-Object -First 8) -join ","
+  $cudaQ8Ids = ($CudaQ8.generated_tokens | Select-Object -First 8) -join ","
   $cudaSpecIds = ($CudaSpec.generated_tokens | Select-Object -First 8) -join ","
   Write-Host "CPU first-8 tokens      : [$cpuIds]"
   Write-Host "CUDA F32 first-8 tokens : [$cudaIds]"
+  Write-Host "CUDA AQ8 first-8 tokens : [$cudaQ8Ids]"
   Write-Host "CUDA Spec first-8 tokens: [$cudaSpecIds]"
 
   $LlamaResult = $null
@@ -107,14 +109,15 @@ try {
 - **Model:** ``$(Split-Path -Leaf $ModelPath)``
 - **Context / MaxTokens:** $Ctx / $MaxTokens
 
-| Configuration | Device | Prefill (`tok/s`) | Decode (`tok/s`) | TTFT (`ms`) | VRAM Allocated (`B`) | Spec Accepted / Drafted |
+| Configuration | Device | Prefill (``tok/s``) | Decode (``tok/s``) | TTFT (``ms``) | VRAM Allocated (``B``) | Spec Accepted / Drafted |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| CPU Reference (`F32 KV`) | $($CpuParity.device) | $([math]::Round($CpuParity.prefill_tok_per_sec, 2)) | $([math]::Round($CpuParity.decode_tok_per_sec, 2)) | $([math]::Round($CpuParity.ttft_ms, 1)) | $($CpuParity.vram_allocated_bytes) | $($CpuParity.speculative_accepted) / $($CpuParity.speculative_drafted) |
-| CUDA (`F32 KV`, batched b8) | $($CudaF32.device) | $([math]::Round($CudaF32.prefill_tok_per_sec, 2)) | $([math]::Round($CudaF32.decode_tok_per_sec, 2)) | $([math]::Round($CudaF32.ttft_ms, 1)) | $($CudaF32.vram_allocated_bytes) | $($CudaF32.speculative_accepted) / $($CudaF32.speculative_drafted) |
-| CUDA (`AQ8_0 KV`, batched b8) | $($CudaQ8.device) | $([math]::Round($CudaQ8.prefill_tok_per_sec, 2)) | $([math]::Round($CudaQ8.decode_tok_per_sec, 2)) | $([math]::Round($CudaQ8.ttft_ms, 1)) | $($CudaQ8.vram_allocated_bytes) | $($CudaQ8.speculative_accepted) / $($CudaQ8.speculative_drafted) |
-| CUDA (`AQ8_0 KV`, `--speculative`) | $($CudaSpec.device) | $([math]::Round($CudaSpec.prefill_tok_per_sec, 2)) | $([math]::Round($CudaSpec.decode_tok_per_sec, 2)) | $([math]::Round($CudaSpec.ttft_ms, 1)) | $($CudaSpec.vram_allocated_bytes) | $($CudaSpec.speculative_accepted) / $($CudaSpec.speculative_drafted) |
+| CPU Reference (``F32 KV``) | $($CpuParity.device) | $([math]::Round($CpuParity.prefill_tok_per_sec, 2)) | $([math]::Round($CpuParity.decode_tok_per_sec, 2)) | $([math]::Round($CpuParity.ttft_ms, 1)) | $($CpuParity.vram_allocated_bytes) | $($CpuParity.speculative_accepted) / $($CpuParity.speculative_drafted) |
+| CUDA (``F32 KV``, batched b8) | $($CudaF32.device) | $([math]::Round($CudaF32.prefill_tok_per_sec, 2)) | $([math]::Round($CudaF32.decode_tok_per_sec, 2)) | $([math]::Round($CudaF32.ttft_ms, 1)) | $($CudaF32.vram_allocated_bytes) | $($CudaF32.speculative_accepted) / $($CudaF32.speculative_drafted) |
+| CUDA (``AQ8_0 KV``, batched b8) | $($CudaQ8.device) | $([math]::Round($CudaQ8.prefill_tok_per_sec, 2)) | $([math]::Round($CudaQ8.decode_tok_per_sec, 2)) | $([math]::Round($CudaQ8.ttft_ms, 1)) | $($CudaQ8.vram_allocated_bytes) | $($CudaQ8.speculative_accepted) / $($CudaQ8.speculative_drafted) |
+| CUDA (``AQ8_0 KV``, ``--speculative``) | $($CudaSpec.device) | $([math]::Round($CudaSpec.prefill_tok_per_sec, 2)) | $([math]::Round($CudaSpec.decode_tok_per_sec, 2)) | $([math]::Round($CudaSpec.ttft_ms, 1)) | $($CudaSpec.vram_allocated_bytes) | $($CudaSpec.speculative_accepted) / $($CudaSpec.speculative_drafted) |
 
-- CPU vs CUDA first-8 greedy match: ``[$cpuIds]`` == ``[$cudaIds]`` ($($cpuIds -eq $cudaIds))
+- CPU vs CUDA F32 first-8 greedy match: ``[$cpuIds]`` == ``[$cudaIds]`` ($($cpuIds -eq $cudaIds))
+- CUDA AQ8 vs CUDA Speculative first-8 greedy match: ``[$cudaQ8Ids]`` == ``[$cudaSpecIds]`` ($($cudaQ8Ids -eq $cudaSpecIds))
 "@
   Set-Content -Path $MdPath -Value $Md -Encoding UTF8
   Write-Host "Saved reports: $JsonPath and $MdPath"

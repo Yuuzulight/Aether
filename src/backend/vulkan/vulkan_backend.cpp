@@ -113,6 +113,11 @@ struct VkDescriptorSetLayoutCreateInfo {
   uint32_t bindingCount;
   const VkDescriptorSetLayoutBinding* pBindings;
 };
+struct VkPushConstantRange {
+  uint32_t stageFlags;
+  uint32_t offset;
+  uint32_t size;
+};
 struct VkPipelineLayoutCreateInfo {
   uint32_t sType;
   const void* pNext;
@@ -120,7 +125,7 @@ struct VkPipelineLayoutCreateInfo {
   uint32_t setLayoutCount;
   const VkDescriptorSetLayout* pSetLayouts;
   uint32_t pushConstantRangeCount;
-  const void* pPushConstantRanges;
+  const VkPushConstantRange* pPushConstantRanges;
 };
 struct VkPipelineShaderStageCreateInfo {
   uint32_t sType;
@@ -228,7 +233,7 @@ struct VkInstanceCreateInfo {
   const char* const* ppEnabledExtensionNames;
 };
 
-struct VkPhysicalDeviceLimits {
+struct alignas(8) VkPhysicalDeviceLimits {
   uint8_t raw[504];  // Exact 504-byte Vulkan 1.0 VkPhysicalDeviceLimits layout
 };
 
@@ -251,6 +256,7 @@ struct VkPhysicalDeviceProperties {
   VkPhysicalDeviceLimits limits;
   VkPhysicalDeviceSparseProperties sparseProperties;
 };
+static_assert(sizeof(VkPhysicalDeviceProperties) == 824, "Vulkan 1.0 VkPhysicalDeviceProperties ABI size");
 
 struct VkMemoryType {
   uint32_t propertyFlags;
@@ -336,10 +342,12 @@ struct VulkanApi {
   VkResult (VKAPI_CALL* vkCreateCommandPool)(VkDevice, const VkCommandPoolCreateInfo*, const void*, VkCommandPool*) = nullptr;
   void (VKAPI_CALL* vkDestroyCommandPool)(VkDevice, VkCommandPool, const void*) = nullptr;
   VkResult (VKAPI_CALL* vkAllocateCommandBuffers)(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*) = nullptr;
+  void (VKAPI_CALL* vkFreeCommandBuffers)(VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) = nullptr;
   VkResult (VKAPI_CALL* vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBufferBeginInfo*) = nullptr;
   VkResult (VKAPI_CALL* vkEndCommandBuffer)(VkCommandBuffer) = nullptr;
   void (VKAPI_CALL* vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline) = nullptr;
   void (VKAPI_CALL* vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) = nullptr;
+  void (VKAPI_CALL* vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, uint32_t, const void*) = nullptr;
   void (VKAPI_CALL* vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t) = nullptr;
   VkResult (VKAPI_CALL* vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) = nullptr;
   VkResult (VKAPI_CALL* vkQueueWaitIdle)(VkQueue) = nullptr;
@@ -415,15 +423,25 @@ struct VulkanApi {
     vkCreateCommandPool = reinterpret_cast<decltype(vkCreateCommandPool)>(d("vkCreateCommandPool"));
     vkDestroyCommandPool = reinterpret_cast<decltype(vkDestroyCommandPool)>(d("vkDestroyCommandPool"));
     vkAllocateCommandBuffers = reinterpret_cast<decltype(vkAllocateCommandBuffers)>(d("vkAllocateCommandBuffers"));
+    vkFreeCommandBuffers = reinterpret_cast<decltype(vkFreeCommandBuffers)>(d("vkFreeCommandBuffers"));
     vkBeginCommandBuffer = reinterpret_cast<decltype(vkBeginCommandBuffer)>(d("vkBeginCommandBuffer"));
     vkEndCommandBuffer = reinterpret_cast<decltype(vkEndCommandBuffer)>(d("vkEndCommandBuffer"));
     vkCmdBindPipeline = reinterpret_cast<decltype(vkCmdBindPipeline)>(d("vkCmdBindPipeline"));
     vkCmdBindDescriptorSets = reinterpret_cast<decltype(vkCmdBindDescriptorSets)>(d("vkCmdBindDescriptorSets"));
+    vkCmdPushConstants = reinterpret_cast<decltype(vkCmdPushConstants)>(d("vkCmdPushConstants"));
     vkCmdDispatch = reinterpret_cast<decltype(vkCmdDispatch)>(d("vkCmdDispatch"));
     vkQueueSubmit = reinterpret_cast<decltype(vkQueueSubmit)>(d("vkQueueSubmit"));
     vkQueueWaitIdle = reinterpret_cast<decltype(vkQueueWaitIdle)>(d("vkQueueWaitIdle"));
-    return vkGetDeviceQueue && vkCreateBuffer && vkAllocateMemory && vkCreateShaderModule &&
-           vkCreateComputePipelines && vkQueueSubmit && vkQueueWaitIdle;
+    return vkGetDeviceQueue && vkCreateBuffer && vkDestroyBuffer && vkGetBufferMemoryRequirements &&
+           vkAllocateMemory && vkFreeMemory && vkBindBufferMemory && vkMapMemory && vkUnmapMemory &&
+           vkCreateShaderModule && vkDestroyShaderModule && vkCreateDescriptorSetLayout &&
+           vkDestroyDescriptorSetLayout && vkCreatePipelineLayout && vkDestroyPipelineLayout &&
+           vkCreateComputePipelines && vkDestroyPipeline && vkCreateDescriptorPool &&
+           vkDestroyDescriptorPool && vkAllocateDescriptorSets && vkUpdateDescriptorSets &&
+           vkCreateCommandPool && vkDestroyCommandPool && vkAllocateCommandBuffers &&
+           vkFreeCommandBuffers && vkBeginCommandBuffer && vkEndCommandBuffer &&
+           vkCmdBindPipeline && vkCmdBindDescriptorSets && vkCmdPushConstants &&
+           vkCmdDispatch && vkQueueSubmit && vkQueueWaitIdle;
   }
 
   void unload() {
@@ -503,8 +521,9 @@ struct VulkanBackend::Impl {
       destroy_pipeline(out);
       return false;
     }
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1,
-                                    &out.dsl, 0, nullptr};
+                                    &out.dsl, 1, &pcr};
     if (api.vkCreatePipelineLayout(device, &plci, nullptr, &out.pl) != VK_SUCCESS) {
       destroy_pipeline(out);
       return false;
@@ -619,12 +638,14 @@ struct VulkanBackend::Impl {
     api.vkBeginCommandBuffer(cb, &cbbi);
     api.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipe);
     api.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pl, 0, 1, &ds, 0, nullptr);
+    api.vkCmdPushConstants(cb, cp.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &num_elems);
     api.vkCmdDispatch(cb, (num_elems + 63u) / 64u, 1, 1);
     api.vkEndCommandBuffer(cb);
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
     VkResult sr = api.vkQueueSubmit(queue, 1, &si, 0);
     if (sr == VK_SUCCESS) sr = api.vkQueueWaitIdle(queue);
+    api.vkFreeCommandBuffers(device, cmd_pool, 1, &cb);
     if (sr == VK_SUCCESS) {
       for (size_t i = 0; i < outputs.size(); ++i) {
         const uint32_t idx = static_cast<uint32_t>(inputs.size() + i);
@@ -667,6 +688,8 @@ std::vector<DeviceInfo> VulkanBackend::probe_devices() {
 
   uint32_t count = 0;
   if (api.vkEnumeratePhysicalDevices &&
+      api.vkGetPhysicalDeviceProperties &&
+      api.vkGetPhysicalDeviceMemoryProperties &&
       api.vkEnumeratePhysicalDevices(inst, &count, nullptr) == VK_SUCCESS && count > 0) {
     std::vector<VkPhysicalDevice> devs(count);
     if (api.vkEnumeratePhysicalDevices(inst, &count, devs.data()) == VK_SUCCESS) {
@@ -722,6 +745,9 @@ Result<std::unique_ptr<VulkanBackend>> VulkanBackend::create(int device_index) {
 
   uint32_t count = 0;
   if (!impl->api.vkEnumeratePhysicalDevices ||
+      !impl->api.vkGetPhysicalDeviceQueueFamilyProperties ||
+      !impl->api.vkGetPhysicalDeviceMemoryProperties ||
+      !impl->api.vkCreateDevice ||
       impl->api.vkEnumeratePhysicalDevices(impl->instance, &count, nullptr) != VK_SUCCESS ||
       device_index < 0 || static_cast<uint32_t>(device_index) >= count) {
     return Status::err(ErrorCode::Unimplemented, "No Vulkan physical device at requested index");
@@ -798,9 +824,9 @@ Status VulkanBackend::add_inplace(std::span<float> dst, std::span<const float> s
     return Status::err(ErrorCode::BoundsError, "Vulkan add_inplace size mismatch");
   }
   if (impl_ && impl_->pipe_add.pipe) {
-    // Binding 0 = dst (in/out), Binding 1 = src (in)
+    // Binding 0 = src (in), Binding 1 = dst (in/out)
     return impl_->run_ssbo_kernel(impl_->pipe_add, static_cast<uint32_t>(dst.size()),
-                                  {}, {dst, std::span<float>(const_cast<float*>(src.data()), src.size())});
+                                  {src}, {dst});
   }
   return Status::err(ErrorCode::Unimplemented, "Vulkan SPIR-V compute pipeline not linked");
 }
