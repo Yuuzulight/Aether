@@ -148,9 +148,7 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
                                                                        : DeviceType::Vulkan;
     auto b_res = create_backend(dt, 0, options.num_threads);
     if (!b_res) return b_res.status();
-    return Status::err(ErrorCode::Unimplemented,
-                       "Selected backend initialized (" + b_res.value()->device_info().name +
-                           "), full transformer runner integration awaits SPIR-V/HSACO/Metal runner wiring");
+    engine->backend_ = std::move(b_res.value());
   }
 
   return engine;

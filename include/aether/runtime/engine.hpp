@@ -81,7 +81,7 @@ class InferenceEngine {
     options_.ram_budget_bytes = budget.ram_bytes;
     options_.nvme_budget_bytes = budget.nvme_bytes;
   }
-  const CpuBackend& backend() const { return *backend_; }
+  const Backend& backend() const { return *backend_; }
   bool using_cuda() const { return cuda_runner_ != nullptr; }
   bool hybrid_mode() const { return hybrid_model_.has_value(); }
   SchedulerTelemetry scheduler_telemetry() const {
@@ -105,7 +105,7 @@ class InferenceEngine {
   std::unique_ptr<SafetensorsArchive> archive_;
   std::unique_ptr<GgufFile> gguf_;
   std::optional<QuantManifest> quant_manifest_;
-  std::unique_ptr<CpuBackend> backend_;
+  std::unique_ptr<Backend> backend_;
   std::unique_ptr<CudaBackend> cuda_backend_;
   std::unique_ptr<CudaModelRunner> cuda_runner_;
   DenseTransformerModel model_;

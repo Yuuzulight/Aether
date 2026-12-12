@@ -66,6 +66,92 @@ kernel void aether_matvec_f32(
   out[row] = acc;
 }
 
+kernel void aether_matvec_bf16(
+    device const ushort* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& cols [[buffer(4)]],
+    uint row [[thread_position_in_grid]]) {
+  if (row >= rows) return;
+  device const ushort* rp = w + ulong(row) * ulong(cols);
+  float acc = 0.0f;
+  for (uint c = 0; c < cols; ++c) {
+    float wf = as_type<float>(uint(rp[c]) << 16);
+    acc = fma(wf, x[c], acc);
+  }
+  out[row] = acc;
+}
+
+kernel void aether_matvec_f16(
+    device const half* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& cols [[buffer(4)]],
+    uint row [[thread_position_in_grid]]) {
+  if (row >= rows) return;
+  device const half* rp = w + ulong(row) * ulong(cols);
+  float acc = 0.0f;
+  for (uint c = 0; c < cols; ++c) {
+    acc = fma(float(rp[c]), x[c], acc);
+  }
+  out[row] = acc;
+}
+
+kernel void aether_matvec_aq8_0(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& cols [[buffer(4)]],
+    uint row [[thread_position_in_grid]]) {
+  if (row >= rows) return;
+  uint nblk = cols / 32;
+  device const uchar* rp = w + ulong(row) * ulong(nblk) * 34ul;
+  float acc = 0.0f;
+  for (uint b = 0; b < nblk; ++b) {
+    device const uchar* bp = rp + ulong(b) * 34ul;
+    half d_h = *(device const half*)bp;
+    float d = float(d_h);
+    device const char* qs = (device const char*)(bp + 2);
+    float bsum = 0.0f;
+    for (uint i = 0; i < 32; ++i) {
+      bsum = fma(float(qs[i]), x[b * 32 + i], bsum);
+    }
+    acc = fma(d, bsum, acc);
+  }
+  out[row] = acc;
+}
+
+kernel void aether_matvec_aq4_0(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& cols [[buffer(4)]],
+    uint row [[thread_position_in_grid]]) {
+  if (row >= rows) return;
+  uint nblk = cols / 32;
+  device const uchar* rp = w + ulong(row) * ulong(nblk) * 18ul;
+  float acc = 0.0f;
+  for (uint b = 0; b < nblk; ++b) {
+    device const uchar* bp = rp + ulong(b) * 18ul;
+    half d_h = *(device const half*)bp;
+    float d = float(d_h);
+    device const uchar* qs = bp + 2;
+    float bsum = 0.0f;
+    for (uint i = 0; i < 16; ++i) {
+      int q0 = int(qs[i] & 0x0Fu) - 8;
+      int q1 = int(qs[i] >> 4) - 8;
+      bsum = fma(float(q0), x[b * 32 + i], bsum);
+      bsum = fma(float(q1), x[b * 32 + i + 16], bsum);
+    }
+    acc = fma(d, bsum, acc);
+  }
+  out[row] = acc;
+}
+
 kernel void aether_add_inplace_f32(
     device float* dst [[buffer(0)]],
     device const float* src [[buffer(1)]],

@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(AETHER_BUILD_TESTS "Build Aether GoogleTest unit tests" ON)
 option(AETHER_BUILD_CLI "Build aether-cli executable" ON)
+option(AETHER_ENABLE_HIP "Enable optional ROCm HIP HSACO kernel compilation when hipcc is available" OFF)
 set(AETHER_GTEST_SOURCE_DIR "" CACHE PATH "Optional local path to GoogleTest source directory for offline builds")
 
 if(MSVC)

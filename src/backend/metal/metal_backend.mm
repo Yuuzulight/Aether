@@ -17,9 +17,13 @@ struct MetalBackend::Impl {
   id<MTLComputePipelineState> pso_rms = nil;
   id<MTLComputePipelineState> pso_rope = nil;
   id<MTLComputePipelineState> pso_matvec = nil;
+  id<MTLComputePipelineState> pso_matvec_bf16 = nil;
+  id<MTLComputePipelineState> pso_matvec_f16 = nil;
   id<MTLComputePipelineState> pso_add = nil;
   id<MTLComputePipelineState> pso_swiglu = nil;
   id<MTLComputePipelineState> pso_gqa = nil;
+  id<MTLBuffer> scratch_buf = nil;
+  NSUInteger scratch_bytes = 0;
 };
 
 namespace {
@@ -72,6 +76,18 @@ kernel void aether_matvec_f32(device const float* w [[buffer(0)]], device const 
   if (r >= rows) return;
   device const float* rp = w + ulong(r) * cols; float acc = 0.0f;
   for (uint c = 0; c < cols; ++c) acc = fma(rp[c], x[c], acc);
+  out[r] = acc;
+}
+kernel void aether_matvec_bf16(device const ushort* w [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]], constant uint& rows [[buffer(3)]], constant uint& cols [[buffer(4)]], uint r [[thread_position_in_grid]]) {
+  if (r >= rows) return;
+  device const ushort* rp = w + ulong(r) * cols; float acc = 0.0f;
+  for (uint c = 0; c < cols; ++c) acc = fma(as_type<float>(uint(rp[c]) << 16), x[c], acc);
+  out[r] = acc;
+}
+kernel void aether_matvec_f16(device const half* w [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]], constant uint& rows [[buffer(3)]], constant uint& cols [[buffer(4)]], uint r [[thread_position_in_grid]]) {
+  if (r >= rows) return;
+  device const half* rp = w + ulong(r) * cols; float acc = 0.0f;
+  for (uint c = 0; c < cols; ++c) acc = fma(float(rp[c]), x[c], acc);
   out[r] = acc;
 }
 kernel void aether_add_inplace_f32(device float* dst [[buffer(0)]], device const float* src [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) dst[i] += src[i]; }
@@ -137,6 +153,8 @@ Result<std::unique_ptr<MetalBackend>> MetalBackend::create(int device_index) {
     backend->impl_->pso_rms = mk_pso(@"aether_rms_norm_f32");
     backend->impl_->pso_rope = mk_pso(@"aether_rope_inplace_f32");
     backend->impl_->pso_matvec = mk_pso(@"aether_matvec_f32");
+    backend->impl_->pso_matvec_bf16 = mk_pso(@"aether_matvec_bf16");
+    backend->impl_->pso_matvec_f16 = mk_pso(@"aether_matvec_f16");
     backend->impl_->pso_add = mk_pso(@"aether_add_inplace_f32");
     backend->impl_->pso_swiglu = mk_pso(@"aether_swiglu_f32");
     backend->impl_->pso_gqa = mk_pso(@"aether_gqa_attention_f32");
@@ -204,15 +222,29 @@ Status MetalBackend::rope_inplace(std::span<float> vec, int32_t num_heads, int32
 
 Status MetalBackend::matvec(std::span<float> out, const TensorView& weight, std::span<const float> x) {
   @autoreleasepool {
-    auto w32 = tensor_to_f32(weight);
-    id<MTLBuffer> bw = alloc_shared_f32(impl_->device, w32);
+    id<MTLComputePipelineState> pso = impl_->pso_matvec;
+    id<MTLBuffer> bw = nil;
+    if (weight.dtype == DType::BF16 && impl_->pso_matvec_bf16) {
+      pso = impl_->pso_matvec_bf16;
+      const NSUInteger bytes = static_cast<NSUInteger>(weight.byte_size);
+      bw = [impl_->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+      if (bw) std::memcpy([bw contents], weight.data, bytes);
+    } else if (weight.dtype == DType::F16 && impl_->pso_matvec_f16) {
+      pso = impl_->pso_matvec_f16;
+      const NSUInteger bytes = static_cast<NSUInteger>(weight.byte_size);
+      bw = [impl_->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+      if (bw) std::memcpy([bw contents], weight.data, bytes);
+    } else {
+      auto w32 = tensor_to_f32(weight);
+      bw = alloc_shared_f32(impl_->device, w32);
+    }
     id<MTLBuffer> bx = alloc_shared_f32(impl_->device, x);
     id<MTLBuffer> bo = alloc_shared_f32(impl_->device, out);
     uint32_t rows = static_cast<uint32_t>(weight.shape[0]);
     uint32_t cols = static_cast<uint32_t>(weight.shape[1]);
     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:impl_->pso_matvec];
+    [enc setComputePipelineState:pso];
     [enc setBuffer:bw offset:0 atIndex:0];
     [enc setBuffer:bx offset:0 atIndex:1];
     [enc setBuffer:bo offset:0 atIndex:2];

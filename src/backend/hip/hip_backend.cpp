@@ -28,6 +28,16 @@ struct HipApi {
   HipError (*hipMemGetInfo)(size_t* free_bytes, size_t* total_bytes) = nullptr;
   HipError (*hipDeviceSynchronize)() = nullptr;
   HipError (*hipDeviceGetAttribute)(int* value, int attr, int deviceId) = nullptr;
+  HipError (*hipMalloc)(void** ptr, size_t size) = nullptr;
+  HipError (*hipFree)(void* ptr) = nullptr;
+  HipError (*hipMemcpy)(void* dst, const void* src, size_t sizeBytes, int kind) = nullptr;
+  HipError (*hipModuleLoadData)(void** module, const void* image) = nullptr;
+  HipError (*hipModuleUnload)(void* module) = nullptr;
+  HipError (*hipModuleGetFunction)(void** function, void* module, const char* kname) = nullptr;
+  HipError (*hipModuleLaunchKernel)(void* f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                    unsigned int bx, unsigned int by, unsigned int bz,
+                                    unsigned int sharedMemBytes, void* stream, void** kernelParams,
+                                    void** extra) = nullptr;
 
   bool load() {
 #ifdef _WIN32
@@ -52,6 +62,13 @@ struct HipApi {
     hipMemGetInfo = reinterpret_cast<decltype(hipMemGetInfo)>(sym("hipMemGetInfo"));
     hipDeviceSynchronize = reinterpret_cast<decltype(hipDeviceSynchronize)>(sym("hipDeviceSynchronize"));
     hipDeviceGetAttribute = reinterpret_cast<decltype(hipDeviceGetAttribute)>(sym("hipDeviceGetAttribute"));
+    hipMalloc = reinterpret_cast<decltype(hipMalloc)>(sym("hipMalloc"));
+    hipFree = reinterpret_cast<decltype(hipFree)>(sym("hipFree"));
+    hipMemcpy = reinterpret_cast<decltype(hipMemcpy)>(sym("hipMemcpy"));
+    hipModuleLoadData = reinterpret_cast<decltype(hipModuleLoadData)>(sym("hipModuleLoadData"));
+    hipModuleUnload = reinterpret_cast<decltype(hipModuleUnload)>(sym("hipModuleUnload"));
+    hipModuleGetFunction = reinterpret_cast<decltype(hipModuleGetFunction)>(sym("hipModuleGetFunction"));
+    hipModuleLaunchKernel = reinterpret_cast<decltype(hipModuleLaunchKernel)>(sym("hipModuleLaunchKernel"));
     return hipGetDeviceCount && hipDeviceGetName && hipDeviceTotalMem;
   }
 
