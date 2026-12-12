@@ -7,6 +7,32 @@
 
 namespace aether {
 
+namespace {
+
+Result<std::unique_ptr<ExpertScheduler>> make_scheduler(const std::string& policy,
+                                                        const ModelConfig& cfg,
+                                                        const EngineOptions& opts) {
+  SchedulerConfig sc;
+  sc.num_layers = std::max(1, cfg.num_hidden_layers);
+  sc.experts_per_layer = std::max(1, cfg.num_local_experts);
+  if (opts.vram_budget_bytes > 0 && sc.expert_bytes > 0) {
+    sc.vram_expert_capacity = std::max<size_t>(1, static_cast<size_t>(opts.vram_budget_bytes / sc.expert_bytes));
+  }
+  if (opts.ram_budget_bytes > 0 && sc.expert_bytes > 0) {
+    sc.ram_expert_capacity = std::max<size_t>(1, static_cast<size_t>(opts.ram_budget_bytes / sc.expert_bytes));
+  }
+  if (policy == "static") return std::unique_ptr<ExpertScheduler>(std::make_unique<StaticLayerPlacementScheduler>(sc));
+  if (policy == "lru") return std::unique_ptr<ExpertScheduler>(std::make_unique<LruExpertScheduler>(sc));
+  if (policy == "lfu") return std::unique_ptr<ExpertScheduler>(std::make_unique<LfuExpertScheduler>(sc));
+  if (policy == "cost_aware") return std::unique_ptr<ExpertScheduler>(std::make_unique<CostAwareAdaptiveScheduler>(sc));
+  if (policy == "predictive" || policy.empty()) {
+    return std::unique_ptr<ExpertScheduler>(std::make_unique<PredictiveCoActivationScheduler>(sc));
+  }
+  return Status::err(ErrorCode::InvalidArgument, "Unknown scheduler policy: " + policy);
+}
+
+}  // namespace
+
 Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     const std::filesystem::path& model_path, EngineOptions options) {
   std::error_code ec;
@@ -22,6 +48,8 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
   auto engine = std::make_unique<InferenceEngine>();
   engine->options_ = options;
   engine->backend_ = std::make_unique<CpuBackend>(options.num_threads);
+  engine->memory_manager_.set_budget(
+      TierBudget{options.vram_budget_bytes, options.ram_budget_bytes, options.nvme_budget_bytes});
 
   if (is_gguf) {
     auto gf_res = GgufFile::open(model_path);
@@ -38,6 +66,9 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
       engine->tokenizer_ = std::move(tok_res.value());
     }
     engine->memory_manager_.record_mapped_model(engine->gguf_->file_size());
+    if (options.ram_budget_bytes > 0 && engine->gguf_->file_size() > options.ram_budget_bytes) {
+      engine->memory_manager_.record_nvme_backed(engine->gguf_->file_size() - options.ram_budget_bytes);
+    }
   } else {
     auto cfg_res = ModelConfig::load_from_file(model_path / "config.json");
     if (!cfg_res) return cfg_res.status();
@@ -52,14 +83,20 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
       quant_manifest = std::move(qm.value());
     }
 
-    auto model_res = DenseTransformerModel::load(
-        cfg_res.value(), *archive_res.value(), quant_manifest ? &(*quant_manifest) : nullptr);
-    if (!model_res) return model_res.status();
+    if (cfg_res.value().is_moe()) {
+      auto moe_res = HybridTransformerModel::load_moe(cfg_res.value(), *archive_res.value());
+      if (!moe_res) return moe_res.status();
+      engine->hybrid_model_ = std::move(moe_res.value());
+    } else {
+      auto model_res = DenseTransformerModel::load(
+          cfg_res.value(), *archive_res.value(), quant_manifest ? &(*quant_manifest) : nullptr);
+      if (!model_res) return model_res.status();
+      engine->model_ = std::move(model_res.value());
+    }
 
     engine->config_ = std::move(cfg_res.value());
     engine->archive_ = std::move(archive_res.value());
     engine->quant_manifest_ = std::move(quant_manifest);
-    engine->model_ = std::move(model_res.value());
 
     const auto tok_path = model_path / "tokenizer.json";
     if (std::filesystem::exists(tok_path, ec)) {
@@ -67,22 +104,31 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
       if (!tok_res) return tok_res.status();
       engine->tokenizer_ = std::move(tok_res.value());
     }
-    engine->memory_manager_.record_mapped_model(engine->archive_->total_mapped_bytes());
+    const uint64_t mapped_bytes = engine->archive_->total_mapped_bytes();
+    engine->memory_manager_.record_mapped_model(mapped_bytes);
+    if (options.ram_budget_bytes > 0 && mapped_bytes > options.ram_budget_bytes) {
+      engine->memory_manager_.record_nvme_backed(mapped_bytes - options.ram_budget_bytes);
+    }
   }
 
+  auto sched_res = make_scheduler(options.scheduler_policy, engine->config_, options);
+  if (!sched_res) return sched_res.status();
+  engine->scheduler_ = std::move(sched_res.value());
+
+  const bool kv_q8 = (options.kv_quant == QuantFormat::AQ8_0);
   const bool want_cuda =
       (options.device == DeviceSelection::Cuda) || (options.device == DeviceSelection::Auto);
-  if (want_cuda && (engine->archive_ || engine->gguf_)) {
+  if (want_cuda && !engine->hybrid_model_ && (engine->archive_ || engine->gguf_)) {
     auto cb = CudaBackend::create(0);
     if (cb) {
       auto runner = engine->archive_
                         ? CudaModelRunner::create(
                               *cb.value(), engine->config_, *engine->archive_,
                               std::max(1, options.context_limit), options.vram_budget_bytes,
-                              engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr)
+                              engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr, kv_q8)
                         : CudaModelRunner::create_from_gguf(
                               *cb.value(), engine->config_, *engine->gguf_,
-                              std::max(1, options.context_limit), options.vram_budget_bytes);
+                              std::max(1, options.context_limit), options.vram_budget_bytes, kv_q8);
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());
@@ -123,7 +169,7 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
   }
 
   std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
-  if (cuda_runner_ && !layer_stats_out) {
+  if (cuda_runner_ && !layer_stats_out && !hybrid_model_) {
     if (static_cast<int32_t>(prompt_tokens.size()) > cuda_runner_->max_seq_len()) {
       return Status::err(ErrorCode::BoundsError, "Prompt exceeds CUDA runner context_limit");
     }
@@ -134,10 +180,19 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
   }
 
   const int32_t needed_ctx = std::max(options_.context_limit, static_cast<int32_t>(prompt_tokens.size()));
-  auto state_res = SequenceState::create_dense_kv(config_, needed_ctx);
+  auto state_res = hybrid_model_
+                       ? hybrid_model_->create_state(needed_ctx)
+                       : SequenceState::create_kv(config_, needed_ctx, options_.kv_quant);
   if (!state_res) return state_res.status();
   SequenceState state = std::move(state_res.value());
   memory_manager_.record_ram_state(state.total_byte_size());
+
+  if (hybrid_model_) {
+    Status st = hybrid_model_->forward_sequence(*backend_, prompt_tokens, state, logits,
+                                                scheduler_.get(), cancel_flag);
+    if (!st) return st;
+    return logits;
+  }
 
   LayerStatsCallback cb = nullptr;
   if (layer_stats_out) {
@@ -163,14 +218,17 @@ Result<GenerationResult> InferenceEngine::generate(
 
   const int32_t total_needed =
       static_cast<int32_t>(prompt_tokens.size()) + std::max(1, max_new_tokens);
-  const bool use_cuda = cuda_runner_ && total_needed <= cuda_runner_->max_seq_len();
+  const bool use_cuda = !hybrid_model_ && cuda_runner_ && total_needed <= cuda_runner_->max_seq_len();
+  const int32_t ctx_cap = use_cuda ? cuda_runner_->max_seq_len()
+                                   : std::max(options_.context_limit, total_needed);
 
   std::unique_ptr<SequenceState> cpu_state;
   if (use_cuda) {
     cuda_runner_->reset_kv();
   } else {
-    const int32_t ctx_cap = std::max(options_.context_limit, total_needed);
-    auto state_res = SequenceState::create_dense_kv(config_, ctx_cap);
+    auto state_res = hybrid_model_
+                         ? hybrid_model_->create_state(ctx_cap)
+                         : SequenceState::create_kv(config_, ctx_cap, options_.kv_quant);
     if (!state_res) return state_res.status();
     cpu_state = std::make_unique<SequenceState>(std::move(state_res.value()));
     memory_manager_.record_ram_state(cpu_state->total_byte_size());
@@ -184,9 +242,15 @@ Result<GenerationResult> InferenceEngine::generate(
   Sampler sampler(sampling);
 
   const auto t_start = std::chrono::steady_clock::now();
-  Status st = use_cuda
-                  ? cuda_runner_->forward_sequence(prompt_tokens, logits, cancel_flag)
-                  : model_.forward_sequence(*backend_, prompt_tokens, *cpu_state, logits, cancel_flag);
+  Status st;
+  if (use_cuda) {
+    st = cuda_runner_->forward_sequence(prompt_tokens, logits, cancel_flag);
+  } else if (hybrid_model_) {
+    st = hybrid_model_->forward_sequence(*backend_, prompt_tokens, *cpu_state, logits,
+                                         scheduler_.get(), cancel_flag);
+  } else {
+    st = model_.forward_sequence(*backend_, prompt_tokens, *cpu_state, logits, cancel_flag);
+  }
   if (!st) return st;
   const auto t_prefill_done = std::chrono::steady_clock::now();
   res.prefill_ms =
@@ -197,37 +261,92 @@ Result<GenerationResult> InferenceEngine::generate(
   std::vector<int32_t> history(prompt_tokens.begin(), prompt_tokens.end());
   const auto t_decode_start = std::chrono::steady_clock::now();
 
-  for (int32_t step = 0; step < max_new_tokens; ++step) {
-    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-      return Status::err(ErrorCode::Cancelled, "Generation cancelled");
+  auto forward_one = [&](int32_t tok, int32_t pos, std::span<float> out) -> Status {
+    if (use_cuda) return cuda_runner_->forward_token(tok, pos, out, cancel_flag);
+    if (hybrid_model_) {
+      return hybrid_model_->forward_token(*backend_, tok, pos, *cpu_state, out,
+                                          scheduler_.get(), cancel_flag);
     }
-    auto tok_res = sampler.sample(logits, history);
-    if (!tok_res) return tok_res.status();
-    const int32_t next_tok = tok_res.value();
+    return model_.forward_token(*backend_, tok, pos, *cpu_state, out, cancel_flag);
+  };
 
-    if (step == 0) {
+  auto emit_token = [&](int32_t tok) -> bool {
+    if (res.generated_tokens.empty()) {
       const auto t_first = std::chrono::steady_clock::now();
       res.ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
     }
-
-    res.generated_tokens.push_back(next_tok);
-    history.push_back(next_tok);
-
+    res.generated_tokens.push_back(tok);
+    history.push_back(tok);
     std::string piece;
     if (tokenizer_) {
-      int32_t single[1] = {next_tok};
+      int32_t single[1] = {tok};
       auto dec = tokenizer_->decode(single, false);
       if (dec) piece = std::move(dec.value());
     }
-    if (on_token) on_token(next_tok, piece);
+    if (on_token) on_token(tok, piece);
+    return config_.is_eos(tok);
+  };
 
-    if (config_.is_eos(next_tok)) break;
-    if (step + 1 < max_new_tokens) {
-      if (use_cuda) {
-        st = cuda_runner_->forward_token(next_tok, cuda_runner_->seq_len(), logits, cancel_flag);
-      } else {
-        st = model_.forward_token(*backend_, next_tok, cpu_state->seq_len(), *cpu_state, logits, cancel_flag);
+  int32_t generated_count = 0;
+  const bool spec_greedy = options_.enable_speculative && !hybrid_model_ &&
+                           sampling.temperature <= 0.0f && sampling.repeat_penalty == 1.0f;
+
+  while (generated_count < max_new_tokens) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      return Status::err(ErrorCode::Cancelled, "Generation cancelled");
+    }
+    const int32_t remaining = max_new_tokens - generated_count;
+    const int32_t cur_seq = use_cuda ? cuda_runner_->seq_len() : cpu_state->seq_len();
+
+    if (spec_greedy && remaining > 1 && cur_seq + 1 < ctx_cap) {
+      const int32_t max_draft =
+          std::min({options_.speculative_draft_tokens, remaining - 1, ctx_cap - cur_seq - 1});
+      if (max_draft > 0) {
+        NgramDrafter drafter(2, 4, max_draft);
+        auto draft = drafter.draft(history);
+        if (!draft.empty()) {
+          std::vector<std::vector<float>> target_logits;
+          target_logits.reserve(draft.size() + 1);
+          target_logits.push_back(logits);
+          for (size_t di = 0; di < draft.size(); ++di) {
+            std::vector<float> step_logits(static_cast<size_t>(config_.vocab_size), 0.0f);
+            st = forward_one(draft[di], cur_seq + static_cast<int32_t>(di), step_logits);
+            if (!st) return st;
+            target_logits.push_back(std::move(step_logits));
+          }
+
+          auto ver = SpeculativeVerifier::verify_greedy(draft, target_logits);
+          res.speculative_drafted += draft.size();
+          res.speculative_accepted += ver.draft_hits;
+
+          const int32_t rollback_len = cur_seq + static_cast<int32_t>(ver.draft_hits);
+          if (use_cuda) cuda_runner_->rollback_kv(rollback_len);
+          else cpu_state->set_seq_len(rollback_len);
+
+          bool hit_eos = false;
+          for (size_t ai = 0; ai < ver.accepted_tokens.size() && generated_count < max_new_tokens; ++ai) {
+            ++generated_count;
+            if (emit_token(ver.accepted_tokens[ai])) {
+              hit_eos = true;
+              break;
+            }
+          }
+          if (hit_eos || generated_count >= max_new_tokens) break;
+          st = forward_one(ver.accepted_tokens.back(), rollback_len, logits);
+          if (!st) return st;
+          continue;
+        }
       }
+    }
+
+    auto tok_res = sampler.sample(logits, history);
+    if (!tok_res) return tok_res.status();
+    const int32_t next_tok = tok_res.value();
+    ++generated_count;
+    if (emit_token(next_tok)) break;
+
+    if (generated_count < max_new_tokens) {
+      st = forward_one(next_tok, cur_seq, logits);
       if (!st) return st;
     }
   }
@@ -246,6 +365,7 @@ Result<GenerationResult> InferenceEngine::generate(
     if (dec) res.generated_text = std::move(dec.value());
   }
   res.memory_stats = memory_manager_.stats();
+  if (scheduler_) res.scheduler_telemetry = scheduler_->telemetry();
   return res;
 }
 

@@ -17,9 +17,12 @@
 #include "aether/format/safetensors.hpp"
 #include "aether/memory/memory_manager.hpp"
 #include "aether/model/config.hpp"
+#include "aether/model/hybrid_model.hpp"
 #include "aether/model/sampler.hpp"
 #include "aether/model/sequence_state.hpp"
+#include "aether/model/speculative.hpp"
 #include "aether/model/transformer.hpp"
+#include "aether/scheduler/schedulers.hpp"
 #include "aether/tokenizer/bpe_tokenizer.hpp"
 
 namespace aether {
@@ -38,6 +41,12 @@ struct EngineOptions {
   size_t num_threads = 0;  // 0 = hardware concurrency
   DeviceSelection device = DeviceSelection::Auto;
   uint64_t vram_budget_bytes = 0;  // 0 = no explicit cap
+  uint64_t ram_budget_bytes = 0;
+  uint64_t nvme_budget_bytes = 0;
+  std::string scheduler_policy = "predictive";  // static | lru | lfu | cost_aware | predictive
+  QuantFormat kv_quant = QuantFormat::None;     // None | AQ8_0 | AQ4_0
+  bool enable_speculative = false;
+  int32_t speculative_draft_tokens = 4;
 };
 
 struct GenerationResult {
@@ -51,6 +60,9 @@ struct GenerationResult {
   double prefill_tok_per_sec = 0.0;
   double decode_tok_per_sec = 0.0;
   ResidencyStats memory_stats;
+  uint64_t speculative_drafted = 0;
+  uint64_t speculative_accepted = 0;
+  SchedulerTelemetry scheduler_telemetry{};
 };
 
 class InferenceEngine {
@@ -58,6 +70,7 @@ class InferenceEngine {
   static Result<std::unique_ptr<InferenceEngine>> load(const std::filesystem::path& model_dir,
                                                        EngineOptions options = {});
 
+  const EngineOptions& options() const { return options_; }
   const ModelConfig& config() const { return config_; }
   bool has_tokenizer() const { return tokenizer_.has_value(); }
   const BpeTokenizer& tokenizer() const { return *tokenizer_; }
@@ -65,9 +78,15 @@ class InferenceEngine {
   void set_tier_budget(TierBudget budget) {
     memory_manager_.set_budget(budget);
     options_.vram_budget_bytes = budget.vram_bytes;
+    options_.ram_budget_bytes = budget.ram_bytes;
+    options_.nvme_budget_bytes = budget.nvme_bytes;
   }
   const CpuBackend& backend() const { return *backend_; }
   bool using_cuda() const { return cuda_runner_ != nullptr; }
+  bool hybrid_mode() const { return hybrid_model_.has_value(); }
+  SchedulerTelemetry scheduler_telemetry() const {
+    return scheduler_ ? scheduler_->telemetry() : SchedulerTelemetry{};
+  }
   std::string active_device_name() const;
 
   Result<std::vector<float>> forward(std::span<const int32_t> prompt_tokens,
@@ -90,6 +109,8 @@ class InferenceEngine {
   std::unique_ptr<CudaBackend> cuda_backend_;
   std::unique_ptr<CudaModelRunner> cuda_runner_;
   DenseTransformerModel model_;
+  std::optional<HybridTransformerModel> hybrid_model_;
+  std::unique_ptr<ExpertScheduler> scheduler_;
   std::optional<BpeTokenizer> tokenizer_;
   MemoryManager memory_manager_;
 };

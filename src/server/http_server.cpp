@@ -575,12 +575,31 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
   if (method == "GET" && path == "/aether/telemetry") {
     std::lock_guard<std::mutex> lk(engine_mu_);
     std::ostringstream oss;
-    const auto& budget = engine_ ? engine_->memory_manager().budget() : TierBudget{config_.engine_options.vram_budget_bytes, 0, 0};
+    const auto& budget = engine_
+                             ? engine_->memory_manager().budget()
+                             : TierBudget{config_.engine_options.vram_budget_bytes,
+                                          config_.engine_options.ram_budget_bytes,
+                                          config_.engine_options.nvme_budget_bytes};
     const auto stats = engine_ ? engine_->memory_manager().stats() : ResidencyStats{};
+    const auto sched = engine_ ? engine_->scheduler_telemetry() : SchedulerTelemetry{};
+    const auto kvq = engine_ ? engine_->options().kv_quant : config_.engine_options.kv_quant;
+    const std::string& spol =
+        engine_ ? engine_->options().scheduler_policy : config_.engine_options.scheduler_policy;
+    const bool spec_en = engine_ ? engine_->options().enable_speculative
+                                 : config_.engine_options.enable_speculative;
     oss << "{\"model_loaded\":" << (engine_ ? "true" : "false")
         << ",\"model_id\":" << json_escape(loaded_model_id_)
         << ",\"device\":" << json_escape(engine_ ? engine_->active_device_name() : "none")
         << ",\"context_limit\":" << config_.engine_options.context_limit
+        << ",\"hybrid_mode\":" << (engine_ && engine_->hybrid_mode() ? "true" : "false")
+        << ",\"kv_quant\":" << json_escape(quant_format_name(kvq))
+        << ",\"scheduler_policy\":" << json_escape(spol)
+        << ",\"speculative_enabled\":" << (spec_en ? "true" : "false")
+        << ",\"scheduler\":{\"vram_hits\":" << sched.vram_hits
+        << ",\"ram_hits\":" << sched.ram_hits
+        << ",\"nvme_misses\":" << sched.nvme_misses
+        << ",\"bytes_h2d\":" << sched.bytes_transferred_h2d
+        << ",\"bytes_read_nvme\":" << sched.bytes_read_nvme << "}"
         << ",\"budget\":{\"vram_bytes\":" << budget.vram_bytes
         << ",\"ram_bytes\":" << budget.ram_bytes
         << ",\"nvme_bytes\":" << budget.nvme_bytes << "}"
@@ -603,7 +622,11 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     }
     const JsonValue& j = jres.value();
     std::lock_guard<std::mutex> lk(engine_mu_);
-    TierBudget b = engine_ ? engine_->memory_manager().budget() : TierBudget{config_.engine_options.vram_budget_bytes, 0, 0};
+    TierBudget b = engine_
+                       ? engine_->memory_manager().budget()
+                       : TierBudget{config_.engine_options.vram_budget_bytes,
+                                    config_.engine_options.ram_budget_bytes,
+                                    config_.engine_options.nvme_budget_bytes};
     if (const auto* v = j.get("vram_budget_mb"); v && v->is_number()) {
       b.vram_bytes = static_cast<uint64_t>(std::max<int64_t>(0, v->as_int())) * 1024ull * 1024ull;
     } else if (const auto* vb = j.get("vram_bytes"); vb && vb->is_number()) {
@@ -616,6 +639,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       b.nvme_bytes = static_cast<uint64_t>(std::max<int64_t>(0, n->as_int())) * 1024ull * 1024ull;
     }
     config_.engine_options.vram_budget_bytes = b.vram_bytes;
+    config_.engine_options.ram_budget_bytes = b.ram_bytes;
+    config_.engine_options.nvme_budget_bytes = b.nvme_bytes;
     if (engine_) engine_->set_tier_budget(b);
     std::ostringstream oss;
     oss << "{\"status\":\"ok\",\"budget\":{\"vram_bytes\":" << b.vram_bytes

@@ -43,21 +43,29 @@ bool is_gguf_path(const std::filesystem::path& p) {
   return p.extension() == ".gguf" || p.extension() == ".GGUF";
 }
 
+aether::QuantFormat parse_kv_quant_flag(const std::string& val) {
+  if (val == "aq8_0" || val == "q8_0" || val == "q8") return aether::QuantFormat::AQ8_0;
+  if (val == "aq4_0" || val == "q4_0" || val == "q4") return aether::QuantFormat::AQ4_0;
+  if (val == "none" || val.empty()) return aether::QuantFormat::None;
+  std::cerr << "Unknown --kv-quant value (use none|aq8_0|aq4_0): " << val << "\n";
+  std::exit(1);
+}
+
 void print_usage() {
-  std::cout << "Aether CLI (Mashiron Labs) — Phase 1 CPU Reference Engine\n"
+  std::cout << "Aether CLI (Mashiron Labs) — v1.0 Inference Engine\n"
             << "Usage:\n"
             << "  aether-cli inspect <model_dir_or_file> [--json]\n"
             << "  aether-cli verify <model_dir_or_file> [--json]\n"
             << "  aether-cli devices [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
-            << "  aether-cli serve [--model <dir>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda] [--ctx 2048] [--threads 0] [--vram-budget-mb 0]\n"
+            << "  aether-cli serve [--model <dir>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
-               "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda] [--json]\n"
+               "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda|metal|hip|vulkan] [--kv-quant none|aq8_0|aq4_0] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
                "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
                "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
-               "[--device auto|cpu|cuda] [--vram-budget-mb 0] [--json]\n";
+               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -346,6 +354,18 @@ int main(int argc, char** argv) {
       else if (arg == "--threads") scfg.engine_options.num_threads = std::stoull(nv("--threads"));
       else if (arg == "--vram-budget-mb") {
         scfg.engine_options.vram_budget_bytes = std::stoull(nv("--vram-budget-mb")) * 1024ull * 1024ull;
+      } else if (arg == "--ram-budget-mb") {
+        scfg.engine_options.ram_budget_bytes = std::stoull(nv("--ram-budget-mb")) * 1024ull * 1024ull;
+      } else if (arg == "--nvme-budget-mb") {
+        scfg.engine_options.nvme_budget_bytes = std::stoull(nv("--nvme-budget-mb")) * 1024ull * 1024ull;
+      } else if (arg == "--scheduler") {
+        scfg.engine_options.scheduler_policy = nv("--scheduler");
+      } else if (arg == "--kv-quant") {
+        scfg.engine_options.kv_quant = parse_kv_quant_flag(nv("--kv-quant"));
+      } else if (arg == "--speculative") {
+        scfg.engine_options.enable_speculative = true;
+      } else if (arg == "--speculative-draft") {
+        scfg.engine_options.speculative_draft_tokens = std::stoi(nv("--speculative-draft"));
       } else if (arg == "--device") {
         const std::string d = nv("--device");
         if (d == "cpu") scfg.engine_options.device = aether::DeviceSelection::Cpu;
@@ -390,6 +410,12 @@ int main(int argc, char** argv) {
   size_t threads = 0;
   std::string device_str = "auto";
   uint64_t vram_budget_mb = 0;
+  uint64_t ram_budget_mb = 0;
+  uint64_t nvme_budget_mb = 0;
+  std::string scheduler_policy = "predictive";
+  std::string kv_quant_str = "none";
+  bool enable_speculative = false;
+  int32_t speculative_draft_tokens = 4;
 
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -416,6 +442,12 @@ int main(int argc, char** argv) {
     else if (arg == "--threads") threads = static_cast<size_t>(std::stoul(next_val("--threads")));
     else if (arg == "--device") device_str = next_val("--device");
     else if (arg == "--vram-budget-mb") vram_budget_mb = std::stoull(next_val("--vram-budget-mb"));
+    else if (arg == "--ram-budget-mb") ram_budget_mb = std::stoull(next_val("--ram-budget-mb"));
+    else if (arg == "--nvme-budget-mb") nvme_budget_mb = std::stoull(next_val("--nvme-budget-mb"));
+    else if (arg == "--scheduler") scheduler_policy = next_val("--scheduler");
+    else if (arg == "--kv-quant") kv_quant_str = next_val("--kv-quant");
+    else if (arg == "--speculative") enable_speculative = true;
+    else if (arg == "--speculative-draft") speculative_draft_tokens = std::stoi(next_val("--speculative-draft"));
     else if (arg == "--json") as_json = true;
     else {
       std::cerr << "Unknown option: " << arg << "\n";
@@ -432,6 +464,12 @@ int main(int argc, char** argv) {
   opts.context_limit = ctx;
   opts.num_threads = threads;
   opts.vram_budget_bytes = vram_budget_mb * 1024ull * 1024ull;
+  opts.ram_budget_bytes = ram_budget_mb * 1024ull * 1024ull;
+  opts.nvme_budget_bytes = nvme_budget_mb * 1024ull * 1024ull;
+  opts.scheduler_policy = scheduler_policy;
+  opts.kv_quant = parse_kv_quant_flag(kv_quant_str);
+  opts.enable_speculative = enable_speculative;
+  opts.speculative_draft_tokens = std::max(1, speculative_draft_tokens);
   if (device_str == "cpu") opts.device = aether::DeviceSelection::Cpu;
   else if (device_str == "cuda") opts.device = aether::DeviceSelection::Cuda;
   else if (device_str == "metal") opts.device = aether::DeviceSelection::Metal;
@@ -572,6 +610,9 @@ int main(int argc, char** argv) {
                 << ",\"mapped_model_bytes\":" << r.memory_stats.mapped_model_bytes
                 << ",\"ram_state_bytes\":" << r.memory_stats.ram_state_bytes
                 << ",\"vram_allocated_bytes\":" << r.memory_stats.vram_allocated_bytes
+                << ",\"nvme_backed_bytes\":" << r.memory_stats.nvme_backed_bytes
+                << ",\"speculative_drafted\":" << r.speculative_drafted
+                << ",\"speculative_accepted\":" << r.speculative_accepted
                 << "}\n";
     } else {
       std::cout << "\n---\n"

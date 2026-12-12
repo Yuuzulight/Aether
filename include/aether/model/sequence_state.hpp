@@ -135,6 +135,8 @@ class SparseIndexLayerState final : public LayerState {
 class SequenceState {
  public:
   static Result<SequenceState> create_dense_kv(const ModelConfig& cfg, int32_t max_seq_len);
+  static Result<SequenceState> create_kv(const ModelConfig& cfg, int32_t max_seq_len,
+                                         QuantFormat kv_quant = QuantFormat::None);
   static Result<SequenceState> create_hybrid(int32_t max_seq_len,
                                              std::vector<std::unique_ptr<LayerState>> layers);
 
@@ -149,6 +151,7 @@ class SequenceState {
   const LayerState* layer(size_t layer_idx) const;
   KvCacheLayerState* kv_layer(size_t layer_idx);
   const KvCacheLayerState* kv_layer(size_t layer_idx) const;
+  QuantizedKvCacheLayerState* quantized_kv_layer(size_t layer_idx);
   RecurrentDeltaLayerState* delta_layer(size_t layer_idx);
   SparseIndexLayerState* sparse_layer(size_t layer_idx);
 

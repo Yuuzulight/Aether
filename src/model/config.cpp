@@ -104,6 +104,21 @@ Result<ModelConfig> ModelConfig::load_from_json_str(std::string_view json_text) 
     }
   }
 
+  if (const auto* v = root.get("num_local_experts"); v && v->is_int()) {
+    cfg.num_local_experts = static_cast<int32_t>(v->as_int());
+  } else if (const auto* v2 = root.get("num_experts"); v2 && v2->is_int()) {
+    cfg.num_local_experts = static_cast<int32_t>(v2->as_int());
+  }
+  if (const auto* v = root.get("num_experts_per_tok"); v && v->is_int()) {
+    cfg.num_experts_per_tok = static_cast<int32_t>(v->as_int());
+  }
+  if (const auto* v = root.get("moe_intermediate_size"); v && v->is_int()) {
+    cfg.moe_intermediate_size = static_cast<int32_t>(v->as_int());
+  }
+  if (cfg.intermediate_size <= 0 && cfg.moe_intermediate_size > 0) {
+    cfg.intermediate_size = cfg.moe_intermediate_size;
+  }
+
   Status st = cfg.validate();
   if (!st) return st;
   return cfg;

@@ -9,6 +9,7 @@
 #include "aether/backend/device.hpp"
 #include "aether/core/status.hpp"
 #include "aether/core/tensor.hpp"
+#include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
 #include "aether/model/hybrid_attention.hpp"
 #include "aether/model/moe.hpp"
@@ -75,11 +76,17 @@ class HybridTransformerModel {
   HybridTransformerModel(HybridModelConfig cfg, TensorView embed_tokens, TensorView final_norm,
                          TensorView lm_head, std::vector<HybridLayerWeights> layers);
 
+  static Result<HybridTransformerModel> load_moe(const ModelConfig& cfg,
+                                                 SafetensorsArchive& archive);
+
   Result<SequenceState> create_state(int32_t max_seq_len) const;
 
   Status forward_token(Backend& backend, int32_t token_id, int32_t pos, SequenceState& state,
                        std::span<float> logits_out, ExpertScheduler* scheduler = nullptr,
                        const std::atomic<bool>* cancel_flag = nullptr) const;
+  Status forward_sequence(Backend& backend, std::span<const int32_t> tokens, SequenceState& state,
+                          std::span<float> final_logits_out, ExpertScheduler* scheduler = nullptr,
+                          const std::atomic<bool>* cancel_flag = nullptr) const;
 
   const HybridModelConfig& config() const { return cfg_; }
 

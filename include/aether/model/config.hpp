@@ -27,7 +27,11 @@ struct ModelConfig {
   bool attention_bias = false;
   int32_t bos_token_id = -1;
   std::vector<int32_t> eos_token_ids;
+  int32_t num_local_experts = 0;
+  int32_t num_experts_per_tok = 0;
+  int32_t moe_intermediate_size = 0;
 
+  bool is_moe() const { return num_local_experts > 1; }
   Status validate() const;
   bool is_eos(int32_t token_id) const;
 

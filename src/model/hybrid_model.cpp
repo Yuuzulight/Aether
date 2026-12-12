@@ -168,4 +168,122 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
   return st;
 }
 
+Status HybridTransformerModel::forward_sequence(Backend& backend, std::span<const int32_t> tokens,
+                                                SequenceState& state,
+                                                std::span<float> final_logits_out,
+                                                ExpertScheduler* scheduler,
+                                                const std::atomic<bool>* cancel_flag) const {
+  if (tokens.empty()) {
+    return Status::err(ErrorCode::InvalidArgument, "Hybrid forward_sequence requires tokens");
+  }
+  const int32_t base_pos = state.seq_len();
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    Status st = forward_token(backend, tokens[i], base_pos + static_cast<int32_t>(i), state,
+                              final_logits_out, scheduler, cancel_flag);
+    if (!st) return st;
+  }
+  return Status::ok();
+}
+
+Result<HybridTransformerModel> HybridTransformerModel::load_moe(const ModelConfig& cfg,
+                                                                SafetensorsArchive& archive) {
+  Status cfg_ok = cfg.validate();
+  if (!cfg_ok) return cfg_ok;
+  if (!cfg.is_moe()) {
+    return Status::err(ErrorCode::InvalidArgument, "ModelConfig is not an MoE model");
+  }
+
+  auto emb = archive.tensor("model.embed_tokens.weight");
+  if (!emb) return emb.status();
+  auto fn = archive.tensor("model.norm.weight");
+  if (!fn) return fn.status();
+  TensorView head;
+  if (archive.contains("lm_head.weight")) {
+    auto hv = archive.tensor("lm_head.weight");
+    if (!hv) return hv.status();
+    head = hv.value();
+  } else if (cfg.tie_word_embeddings) {
+    head = emb.value();
+  } else {
+    return Status::err(ErrorCode::BoundsError, "MoE lm_head.weight missing and embeddings untied");
+  }
+
+  HybridModelConfig hcfg;
+  hcfg.base = cfg;
+  hcfg.moe.num_routed_experts = cfg.num_local_experts;
+  hcfg.moe.num_experts_per_tok = std::max(1, cfg.num_experts_per_tok);
+  hcfg.moe.moe_intermediate_size =
+      cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size;
+  hcfg.moe.norm_topk_prob = true;
+
+  std::vector<HybridLayerWeights> layers;
+  layers.reserve(static_cast<size_t>(cfg.num_hidden_layers));
+  for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    const std::string p = "model.layers." + std::to_string(l) + ".";
+    HybridLayerWeights lw;
+    auto in_ln = archive.tensor(p + "input_layernorm.weight");
+    if (!in_ln) return in_ln.status();
+    lw.input_layernorm = in_ln.value();
+    auto post_ln = archive.tensor(p + "post_attention_layernorm.weight");
+    if (!post_ln) return post_ln.status();
+    lw.post_attention_layernorm = post_ln.value();
+
+    lw.attn_kind = LayerAttentionKind::GqaSoftmax;
+    auto qp = archive.tensor(p + "self_attn.q_proj.weight");
+    auto kp = archive.tensor(p + "self_attn.k_proj.weight");
+    auto vp = archive.tensor(p + "self_attn.v_proj.weight");
+    auto op = archive.tensor(p + "self_attn.o_proj.weight");
+    if (!qp) return qp.status();
+    if (!kp) return kp.status();
+    if (!vp) return vp.status();
+    if (!op) return op.status();
+    lw.gqa.q_proj = LinearWeight{qp.value(), QuantFormat::None, qp.value().shape[0], qp.value().shape[1]};
+    lw.gqa.k_proj = LinearWeight{kp.value(), QuantFormat::None, kp.value().shape[0], kp.value().shape[1]};
+    lw.gqa.v_proj = LinearWeight{vp.value(), QuantFormat::None, vp.value().shape[0], vp.value().shape[1]};
+    lw.gqa.o_proj = LinearWeight{op.value(), QuantFormat::None, op.value().shape[0], op.value().shape[1]};
+
+    const std::string gate_name = p + "mlp.gate.weight";
+    if (archive.contains(gate_name)) {
+      lw.ffn_kind = LayerFfnKind::RoutedMoe;
+      auto rg = archive.tensor(gate_name);
+      if (!rg) return rg.status();
+      lw.moe_ffn.router_gate = rg.value();
+      lw.moe_ffn.experts.reserve(static_cast<size_t>(cfg.num_local_experts));
+      for (int32_t e = 0; e < cfg.num_local_experts; ++e) {
+        const std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+        auto eg = archive.tensor(ep + "gate_proj.weight");
+        auto eu = archive.tensor(ep + "up_proj.weight");
+        auto ed = archive.tensor(ep + "down_proj.weight");
+        if (!eg) return eg.status();
+        if (!eu) return eu.status();
+        if (!ed) return ed.status();
+        lw.moe_ffn.experts.push_back(ExpertWeights{eg.value(), eu.value(), ed.value()});
+      }
+      if (archive.contains(p + "mlp.shared_expert.gate_proj.weight")) {
+        auto sg = archive.tensor(p + "mlp.shared_expert.gate_proj.weight");
+        auto su = archive.tensor(p + "mlp.shared_expert.up_proj.weight");
+        auto sd = archive.tensor(p + "mlp.shared_expert.down_proj.weight");
+        if (sg && su && sd) {
+          lw.moe_ffn.has_shared_expert = true;
+          lw.moe_ffn.shared_expert = ExpertWeights{sg.value(), su.value(), sd.value()};
+        }
+      }
+    } else {
+      lw.ffn_kind = LayerFfnKind::DenseSwiGlu;
+      auto gp = archive.tensor(p + "mlp.gate_proj.weight");
+      auto up = archive.tensor(p + "mlp.up_proj.weight");
+      auto dp = archive.tensor(p + "mlp.down_proj.weight");
+      if (!gp) return gp.status();
+      if (!up) return up.status();
+      if (!dp) return dp.status();
+      lw.dense_ffn.gate_proj = LinearWeight{gp.value(), QuantFormat::None, gp.value().shape[0], gp.value().shape[1]};
+      lw.dense_ffn.up_proj = LinearWeight{up.value(), QuantFormat::None, up.value().shape[0], up.value().shape[1]};
+      lw.dense_ffn.down_proj = LinearWeight{dp.value(), QuantFormat::None, dp.value().shape[0], dp.value().shape[1]};
+    }
+    hcfg.layers.push_back(HybridLayerSpec{lw.attn_kind, lw.ffn_kind, false});
+    layers.push_back(std::move(lw));
+  }
+  return HybridTransformerModel(std::move(hcfg), emb.value(), fn.value(), head, std::move(layers));
+}
+
 }  // namespace aether

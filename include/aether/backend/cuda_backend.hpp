@@ -139,6 +139,9 @@ class CudaModelRunner {
   CudaModelRunner& operator=(const CudaModelRunner&) = delete;
 
   void reset_kv();
+  void rollback_kv(int32_t new_seq_len) {
+    if (new_seq_len >= 0 && new_seq_len <= seq_len_) seq_len_ = new_seq_len;
+  }
   int32_t seq_len() const { return seq_len_; }
   int32_t max_seq_len() const { return max_seq_len_; }
   uint64_t allocated_vram_bytes() const { return total_vram_bytes_; }

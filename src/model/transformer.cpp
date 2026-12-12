@@ -431,8 +431,9 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
 
     const TransformerLayerWeights& lw = layers_[static_cast<size_t>(l)];
     KvCacheLayerState* kv = state.kv_layer(static_cast<size_t>(l));
-    if (!kv) {
-      return Status::err(ErrorCode::InternalError, "Expected KvCacheLayerState for dense layer");
+    QuantizedKvCacheLayerState* qkv = state.quantized_kv_layer(static_cast<size_t>(l));
+    if (!kv && !qkv) {
+      return Status::err(ErrorCode::InternalError, "Expected KV layer state for dense layer");
     }
 
     st = backend.rms_norm(scratch_.xb, scratch_.x, lw.input_layernorm, cfg_.rms_norm_eps);
@@ -480,12 +481,21 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
                               cfg_.rope_theta);
     if (!st) return st;
 
-    std::copy(scratch_.k.begin(), scratch_.k.end(), kv->k_at(pos));
-    std::copy(scratch_.v.begin(), scratch_.v.end(), kv->v_at(pos));
-
-    st = backend.gqa_attention(scratch_.attn_out, scratch_.q, kv->k_span(seq_len),
-                               kv->v_span(seq_len), cfg_.num_attention_heads,
-                               cfg_.num_key_value_heads, cfg_.head_dim, seq_len);
+    if (kv) {
+      std::copy(scratch_.k.begin(), scratch_.k.end(), kv->k_at(pos));
+      std::copy(scratch_.v.begin(), scratch_.v.end(), kv->v_at(pos));
+      st = backend.gqa_attention(scratch_.attn_out, scratch_.q, kv->k_span(seq_len),
+                                 kv->v_span(seq_len), cfg_.num_attention_heads,
+                                 cfg_.num_key_value_heads, cfg_.head_dim, seq_len);
+    } else {
+      st = qkv->write_kv(pos, scratch_.k, scratch_.v);
+      if (!st) return st;
+      st = qkv->read_kv_range(seq_len, scratch_.k_dequant, scratch_.v_dequant);
+      if (!st) return st;
+      st = backend.gqa_attention(scratch_.attn_out, scratch_.q, scratch_.k_dequant,
+                                 scratch_.v_dequant, cfg_.num_attention_heads,
+                                 cfg_.num_key_value_heads, cfg_.head_dim, seq_len);
+    }
     if (!st) return st;
 
     st = eval_linear(backend, scratch_.proj_out, lw.attn.o_proj, scratch_.attn_out);

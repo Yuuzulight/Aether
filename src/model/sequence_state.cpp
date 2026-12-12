@@ -189,6 +189,33 @@ Result<SequenceState> SequenceState::create_dense_kv(const ModelConfig& cfg, int
   return state;
 }
 
+Result<SequenceState> SequenceState::create_kv(const ModelConfig& cfg, int32_t max_seq_len,
+                                               QuantFormat kv_quant) {
+  if (kv_quant == QuantFormat::None) {
+    return create_dense_kv(cfg, max_seq_len);
+  }
+  if (kv_quant != QuantFormat::AQ8_0 && kv_quant != QuantFormat::AQ4_0) {
+    return Status::err(ErrorCode::InvalidArgument,
+                       "Quantized KV cache only supports AQ8_0 or AQ4_0");
+  }
+  if (max_seq_len <= 0) {
+    return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be positive");
+  }
+  const int32_t kv_stride = cfg.num_key_value_heads * cfg.head_dim;
+  if ((kv_stride % 32) != 0) {
+    return Status::err(ErrorCode::InvalidArgument,
+                       "Quantized KV cache requires num_key_value_heads * head_dim divisible by 32");
+  }
+  SequenceState state;
+  state.max_seq_len_ = max_seq_len;
+  state.layers_.reserve(static_cast<size_t>(cfg.num_hidden_layers));
+  for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    state.layers_.push_back(std::make_unique<QuantizedKvCacheLayerState>(
+        max_seq_len, cfg.num_key_value_heads, cfg.head_dim, kv_quant));
+  }
+  return state;
+}
+
 Result<SequenceState> SequenceState::create_hybrid(int32_t max_seq_len,
                                                    std::vector<std::unique_ptr<LayerState>> layers) {
   if (max_seq_len <= 0) {
@@ -235,6 +262,13 @@ const KvCacheLayerState* SequenceState::kv_layer(size_t layer_idx) const {
     return nullptr;
   }
   return static_cast<const KvCacheLayerState*>(layers_[layer_idx].get());
+}
+
+QuantizedKvCacheLayerState* SequenceState::quantized_kv_layer(size_t layer_idx) {
+  if (layer_idx >= layers_.size() || layers_[layer_idx]->kind() != LayerStateKind::QuantizedKvCache) {
+    return nullptr;
+  }
+  return static_cast<QuantizedKvCacheLayerState*>(layers_[layer_idx].get());
 }
 
 RecurrentDeltaLayerState* SequenceState::delta_layer(size_t layer_idx) {

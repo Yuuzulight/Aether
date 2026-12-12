@@ -93,6 +93,8 @@ class DenseTransformerModel {
     std::vector<float> gate;
     std::vector<float> up;
     std::vector<float> swiglu_out;
+    std::vector<float> k_dequant;
+    std::vector<float> v_dequant;
   };
 
   void ensure_scratch() const;
