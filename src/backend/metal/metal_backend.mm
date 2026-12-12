@@ -37,7 +37,9 @@ id<MTLBuffer> alloc_shared_f32(id<MTLDevice> dev, std::span<const float> data) {
 }
 
 std::vector<float> tensor_to_f32(const TensorView& tv) {
-  const size_t n = static_cast<size_t>(tv.numel());
+  auto n_res = tv.numel();
+  if (!n_res) return {};
+  const size_t n = static_cast<size_t>(n_res.value());
   std::vector<float> out(n);
   if (tv.dtype == DType::F32) {
     std::memcpy(out.data(), tv.data, n * sizeof(float));

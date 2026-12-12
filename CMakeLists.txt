@@ -50,6 +50,7 @@ add_library(aether_core STATIC
   src/model/speculative.cpp
   src/model/sampler.cpp
   src/tokenizer/bpe_tokenizer.cpp
+  src/vision/vision_encoder.cpp
   src/runtime/engine.cpp
   src/server/http_server.cpp
 )
@@ -116,6 +117,7 @@ if(AETHER_BUILD_TESTS)
     test_moe_hybrid
     test_transformer
     test_tokenizer
+    test_vision
     test_reliability
   )
     add_executable(${test_name} tests/${test_name}.cpp)

@@ -12,6 +12,7 @@
 
 #include "aether/core/status.hpp"
 #include "aether/runtime/engine.hpp"
+#include "aether/vision/vision_encoder.hpp"
 
 namespace aether {
 
@@ -20,6 +21,7 @@ struct ServerConfig {
   uint16_t port = 8080;
   std::string api_key;  // Required whenever host is non-loopback; optional on loopback.
   std::filesystem::path model_path;
+  std::filesystem::path vision_model_path;
   std::filesystem::path models_dir;
   std::string model_id;
   EngineOptions engine_options;
@@ -77,6 +79,8 @@ class HttpServer {
 
   mutable std::mutex engine_mu_;
   std::unique_ptr<InferenceEngine> engine_;
+  std::optional<VisionEncoder> vision_;
+  std::filesystem::path vision_model_path_;
   std::string loaded_model_id_;
   std::filesystem::path loaded_model_path_;
 

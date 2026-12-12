@@ -90,25 +90,46 @@ void send_json_error(SOCKET sock, int status_code, std::string_view reason,
   send_http_response(sock, status_code, reason, "application/json; charset=utf-8", oss.str());
 }
 
-std::string extract_message_text(const JsonValue& msg) {
+Result<std::string> extract_message_text_multimodal(const JsonValue& msg,
+                                                   const std::optional<VisionEncoder>& vision) {
   const JsonValue* content = msg.get("content");
-  if (!content) return {};
+  if (!content) return std::string{};
   if (content->is_string()) return content->as_string();
   if (content->is_array()) {
     std::string combined;
     for (const auto& part : content->as_array()) {
       if (!part.is_object()) continue;
       const JsonValue* type = part.get("type");
-      if (type && type->is_string() && type->as_string() == "text") {
+      if (!type || !type->is_string()) continue;
+      if (type->as_string() == "text") {
         if (const JsonValue* text = part.get("text"); text && text->is_string()) {
           if (!combined.empty()) combined.push_back('\n');
           combined += text->as_string();
+        }
+      } else if (type->as_string() == "image_url") {
+        std::string url;
+        if (const JsonValue* iu = part.get("image_url")) {
+          if (iu->is_string()) url = iu->as_string();
+          else if (iu->is_object()) {
+            if (const JsonValue* uv = iu->get("url"); uv && uv->is_string()) url = uv->as_string();
+          }
+        }
+        if (!url.empty()) {
+          if (vision) {
+            auto f = vision->encode_image_url(url);
+            if (!f) return f.status();
+            if (!combined.empty()) combined.push_back('\n');
+            combined += f.value().prompt_tag;
+          } else {
+            if (!combined.empty()) combined.push_back('\n');
+            combined += "[vision: image attached without projector]";
+          }
         }
       }
     }
     return combined;
   }
-  return {};
+  return std::string{};
 }
 
 std::string format_tools_instruction(const JsonArray& tools) {
@@ -269,6 +290,13 @@ Status HttpServer::start() {
     std::lock_guard<std::mutex> lk(engine_mu_);
     Status st = load_model_locked(config_.model_path, config_.engine_options, config_.model_id);
     if (!st) return st;
+  }
+  if (!config_.vision_model_path.empty()) {
+    auto v_res = VisionEncoder::load(config_.vision_model_path);
+    if (!v_res) return v_res.status();
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    vision_ = std::move(v_res.value());
+    vision_model_path_ = config_.vision_model_path;
   }
 
 #ifdef _WIN32
@@ -532,7 +560,9 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     std::ostringstream oss;
     oss << "{\"default_generation_settings\":{\"n_ctx\":" << config_.engine_options.context_limit
         << "},\"total_slots\":1,\"chat_template\":\"chatml\",\"model_alias\":"
-        << json_escape(loaded_model_id_) << "}";
+        << json_escape(loaded_model_id_)
+        << ",\"model_path\":" << json_escape(loaded_model_path_.string())
+        << ",\"vision_loaded\":" << (vision_ ? "true" : "false") << "}";
     send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
     close_guard();
     return;
@@ -592,6 +622,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         << ",\"device\":" << json_escape(engine_ ? engine_->active_device_name() : "none")
         << ",\"context_limit\":" << config_.engine_options.context_limit
         << ",\"hybrid_mode\":" << (engine_ && engine_->hybrid_mode() ? "true" : "false")
+        << ",\"vision_loaded\":" << (vision_ ? "true" : "false")
+        << ",\"vision_model_path\":" << json_escape(vision_model_path_.string())
         << ",\"kv_quant\":" << json_escape(quant_format_name(kvq))
         << ",\"scheduler_policy\":" << json_escape(spol)
         << ",\"speculative_enabled\":" << (spec_en ? "true" : "false")
@@ -661,6 +693,49 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     loaded_model_id_.clear();
     loaded_model_path_.clear();
     send_http_response(sock, 200, "OK", "application/json; charset=utf-8", "{\"status\":\"unloaded\"}");
+    close_guard();
+    return;
+  }
+
+  if (method == "POST" && path == "/aether/vision") {
+    auto jres = parse_json(body);
+    if (!jres || !jres.value().is_object()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid JSON body");
+      close_guard();
+      return;
+    }
+    const JsonValue& j = jres.value();
+    const auto* av = j.get("action");
+    const std::string action = (av && av->is_string()) ? to_lower_ascii(av->as_string()) : "attach";
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    if (action == "detach") {
+      vision_.reset();
+      vision_model_path_.clear();
+      send_http_response(sock, 200, "OK", "application/json; charset=utf-8",
+                         "{\"status\":\"detached\",\"vision_loaded\":false}");
+      close_guard();
+      return;
+    }
+    const auto* pv = j.get("path");
+    std::filesystem::path vpath = (pv && pv->is_string()) ? std::filesystem::path(pv->as_string()) : std::filesystem::path{};
+    if (vpath.empty()) {
+      vision_ = VisionEncoder::create_default();
+      vision_model_path_ = "<builtin-patch-encoder>";
+    } else {
+      auto v_res = VisionEncoder::load(vpath);
+      if (!v_res) {
+        send_json_error(sock, 400, "Bad Request", "vision_load_error", v_res.status().message);
+        close_guard();
+        return;
+      }
+      vision_ = std::move(v_res.value());
+      vision_model_path_ = vpath;
+    }
+    std::ostringstream oss;
+    oss << "{\"status\":\"attached\",\"vision_loaded\":true,\"has_projector_weights\":"
+        << (vision_->has_projector_weights() ? "true" : "false")
+        << ",\"vision_model_path\":" << json_escape(vision_model_path_.string()) << "}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
     close_guard();
     return;
   }
@@ -831,7 +906,15 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       }
     }
 
-    // Build ChatML prompt.
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    if (!engine_ || !engine_->has_tokenizer()) {
+      send_json_error(sock, 503, "Service Unavailable", "server_error",
+                      "No model/tokenizer loaded");
+      close_guard();
+      return;
+    }
+
+    // Build ChatML prompt (evaluating any attached multimodal image_url payloads cleanly).
     std::ostringstream prompt_ss;
     if (!extra_system.empty()) {
       prompt_ss << "<|im_start|>system\n" << extra_system << "<|im_end|>\n";
@@ -840,19 +923,16 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       if (!m.is_object()) continue;
       const auto* rv = m.get("role");
       const std::string role = (rv && rv->is_string()) ? rv->as_string() : "user";
-      const std::string content = extract_message_text(m);
-      prompt_ss << "<|im_start|>" << role << "\n" << content << "<|im_end|>\n";
+      auto cres = extract_message_text_multimodal(m, vision_);
+      if (!cres) {
+        send_json_error(sock, 400, "Bad Request", "invalid_request_error", cres.status().message);
+        close_guard();
+        return;
+      }
+      prompt_ss << "<|im_start|>" << role << "\n" << cres.value() << "<|im_end|>\n";
     }
     prompt_ss << "<|im_start|>assistant\n";
     const std::string prompt_str = prompt_ss.str();
-
-    std::lock_guard<std::mutex> lk(engine_mu_);
-    if (!engine_ || !engine_->has_tokenizer()) {
-      send_json_error(sock, 503, "Service Unavailable", "server_error",
-                      "No model/tokenizer loaded");
-      close_guard();
-      return;
-    }
 
     auto enc_res = engine_->tokenizer().encode(prompt_str);
     if (!enc_res) {

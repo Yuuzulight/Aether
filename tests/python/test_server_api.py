@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -197,9 +198,11 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
 
         auth = {"Authorization": f"Bearer {api_key}"}
 
-        # /props, /lora-adapters, /v1/models, /tokenize
+        # /props (including model_path for Mana adoption), /lora-adapters, /v1/models, /tokenize
         _, props = _http_json(f"{base}/props", headers=auth)
         assert props["default_generation_settings"]["n_ctx"] == 128
+        assert "mini-qwen" in props["model_path"]
+        assert props["vision_loaded"] is False
 
         _, loras = _http_json(f"{base}/lora-adapters", headers=auth)
         assert loras == []
@@ -284,10 +287,46 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         assert events[-1] == "[DONE]"
         assert len(events) >= 3
 
-        # Telemetry & live budget update & unload & reload
+        # Telemetry, /aether/vision attach/detach & multimodal image_url, live budget, unload & reload
         _, tel = _http_json(f"{base}/aether/telemetry", headers=auth)
         assert tel["model_loaded"] is True
+        assert tel["vision_loaded"] is False
         assert tel["residency"]["duplicate_weight_bytes"] == 0
+
+        _, vatt = _http_json(
+            f"{base}/aether/vision",
+            method="POST",
+            body={"action": "attach"},
+            headers=auth,
+        )
+        assert vatt["vision_loaded"] is True
+
+        ppm_b64 = base64.b64encode(b"P6\n2 2\n255\n" + bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])).decode("ascii")
+        _, mm_res = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hello"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/x-portable-pixmap;base64,{ppm_b64}"}},
+                    ],
+                }],
+                "max_tokens": 3,
+                "temperature": 0.0,
+            },
+            headers=auth,
+        )
+        assert mm_res["usage"]["prompt_tokens"] > 3
+
+        _, vdet = _http_json(
+            f"{base}/aether/vision",
+            method="POST",
+            body={"action": "detach"},
+            headers=auth,
+        )
+        assert vdet["vision_loaded"] is False
 
         _, bud = _http_json(
             f"{base}/aether/budget",
