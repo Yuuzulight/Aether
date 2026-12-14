@@ -14,13 +14,13 @@ Its primary goal is high-quality local inference of large models—including spa
 | :--- | :--- | :--- |
 | **Phase 0** | Mana audit, `Qwen4-35B-A3B` & prior-art research, architecture design | **Implemented** |
 | **Phase 1** | CPU reference engine (`CpuBackend`, Safetensors + single-file `.gguf` execution, `BpeTokenizer`, `Sampler`, PyTorch parity) | **Implemented & Measured** |
-| **Phase 2** | CUDA Driver API + PTX 7.5 JIT (Blackwell `sm_120`, zero `nvcc`, 8-token batched prefill GEMM, direct GGUF `Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`, Q8 KV cache) | **Implemented** *(v0.1 Measured; v1.0 batched/GGUF/Q8-KV `[PENDING GPU RUN]`)* |
+| **Phase 2** | CUDA Driver API + PTX 7.5 JIT (Blackwell `sm_120`, zero `nvcc`, 8-token batched prefill GEMM, direct GGUF `Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`, Q8 KV cache) | **Implemented & Measured** *(RTX 5080, see `BENCHMARKS.md`)* |
 | **Phase 3** | MoE auto-detection + top-k/shared routing, Gated DeltaNet, Qwen Sparse Attention (QSA), PLE, lossless speculative decoding (`--speculative`) | **Implemented & CPU-Tested** |
 | **Phase 4** | 3-tier VRAM / System RAM / NVMe `ThreeTierPagedTable`, `OsDirectIoReader`, dynamic budgets, zero weight duplication (`duplicate_weight_bytes == 0`) | **Implemented & CPU-Tested** |
 | **Phase 5** | Static, LRU, Cost-Aware, LFU-Decay & Predictive Co-Activation expert schedulers (`--scheduler`, `eval-schedulers`) | **Implemented & Tested** |
 | **Phase 6** | `AQ8_0`..`AQ2_0` quantization, sparse outlier overlay, FWHT + Trellis 2-bit, GGUF dequant (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`), quantized KV caches (`--kv-quant`) | **Implemented & Measured** |
 | **Phase 7** | Native WinSock2/POSIX HTTP/1.1 + SSE server (`aether-cli serve`), clean-room vision encoder (`/aether/vision`, `image_url`), `GET /props` `model_path`, opt-in Mana backend | **Implemented & CPU-Tested** |
-| **Phase 8** | Unified device factory (`aether-cli devices`), Apple Metal (`.mm`/`.metal` BF16/F16/AQ8/AQ4), AMD HIP (`amdhip64`), Vulkan SPIR-V 1.0 compute shaders | **Implemented** *(Metal/HIP/Vulkan `[PENDING HARDWARE]`)* |
+| **Phase 8** | Unified device factory (`aether-cli devices`), Apple Metal (`.mm`/`.metal` BF16/F16/AQ8/AQ4), AMD HIP (`amdhip64`), Vulkan SPIR-V 1.0 compute shaders | **Implemented** *(Vulkan `add_inplace`+`swiglu` measured on RTX 5080, see `BENCHMARKS.md`; Metal/HIP `[PENDING HARDWARE]`)* |
 | **Phase 9** | Reliability/fuzz suite (`test_reliability`), vision & GGUF suites, CMake/CPack v1.0.0 packaging, deferred GPU validation kit (`scripts/run_gpu_validation_1_0.ps1`) | **Implemented & Verified** |
 
 ---

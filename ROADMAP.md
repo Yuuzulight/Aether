@@ -54,11 +54,18 @@ This roadmap tracks every development milestone for Project Aether under Mashiro
 ## Phase 8 — Cross-Platform Acceleration (`Implemented — Host Enumeration Verified; Target Execution Pending Target HW`)
 - [x] `MetalBackend` Objective-C++ + `.metal` kernels (`F32`, `BF16`, `F16`, `AQ8_0`, `AQ4_0`, shared unified memory) & non-Apple stub *(runtime validation `[PENDING HARDWARE]` on macOS)*
 - [x] `HipBackend` dynamic `amdhip64` loader (`hipMalloc`/`hipModule*` + `AETHER_ENABLE_HIP`) *(HSACO kernel execution `[PENDING HARDWARE]` on ROCm GPU)*
-- [x] `VulkanBackend` dynamic Vulkan loader, compute queue init & verified clean-room SPIR-V 1.0 compute shaders (`add_inplace`, `swiglu`)
+- [x] `VulkanBackend` dynamic Vulkan loader, compute queue init & verified clean-room SPIR-V 1.0 compute shaders (`add_inplace`, `swiglu`) — *Measured on RTX 5080 (see `BENCHMARKS.md`)*
 - [x] Generic polymorphic `Backend` dispatch in `InferenceEngine` across CPU, CUDA, Metal, HIP, and Vulkan
 
-## v1.0.0 Release Packaging (`Implemented — CPU Verified; GPU Validation Script Ready`)
-- [x] Direct single-file `.gguf` execution on CPU (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`BF16`/`F16`/`F32`) & CUDA PTX 7.5 kernels (`[PENDING GPU RUN]`)
-- [x] Batched 8-token CUDA prefill GEMM kernels (`gemm_*_b8`) & Q8_0 quantized KV cache (`kv_store_q8_0_batch` / `gqa_attention_kv_q8_0`) (`[PENDING GPU RUN]`)
-- [x] Auto-detected Safetensors MoE execution + `--scheduler`, `--kv-quant`, `--speculative` CLI & telemetry wiring (`CPU Verified`)
+## v1.0.0 Release Packaging (`Implemented — RTX 5080 Measured`)
+- [x] Direct single-file `.gguf` execution on CPU (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`BF16`/`F16`/`F32`) & CUDA PTX 7.5 kernels — *Measured on RTX 5080 (see `BENCHMARKS.md`)*
+- [x] Batched 8-token CUDA prefill GEMM kernels (`gemm_*_b8`) & Q8_0 quantized KV cache (`kv_store_q8_0_batch` / `gqa_attention_kv_q8_0`) — *Measured on RTX 5080 (see `BENCHMARKS.md`)*
+- [x] Auto-detected Safetensors MoE execution + `--scheduler`, `--kv-quant`, `--speculative` CLI & telemetry wiring (`CPU Verified`; `Qwen4-35B-A3B` checkpoint `[PENDING HARDWARE]`)
 - [x] CMake 1.0.0 `install()` + `CPack` ZIP/TGZ packaging & deferred RTX 5080 validator (`scripts/run_gpu_validation_1_0.ps1`)
+
+## v1.0 in progress
+- [ ] M2: KV prefix caching for multi-turn prompt reuse
+- [ ] M3: RoPE scaling (`linear`/`yarn`/`llama3` + GGUF `rope_freqs.weight`) and model-aware chat templates
+- [ ] M4: Broader GGUF quantization support (`Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_NL`, `IQ4_XS`)
+- [ ] M5: Constrained decoding (`json_object`, `json_schema`, required `tool_calls`)
+- [ ] M6: Native PNG / JPEG / GIF / WebP image decoding

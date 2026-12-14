@@ -59,6 +59,10 @@ target_include_directories(aether_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+if(NOT MSVC)
+  target_compile_options(aether_core PRIVATE -Wno-overlength-strings)
+endif()
+
 if(WIN32)
   target_link_libraries(aether_core PUBLIC ws2_32)
 endif()

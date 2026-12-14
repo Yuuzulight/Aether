@@ -1,8 +1,9 @@
 #include "aether/server/http_server.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cctype>
+#include <chrono>
+#include <csignal>
 #include <cstring>
 #include <sstream>
 #include <thread>
