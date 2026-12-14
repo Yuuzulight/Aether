@@ -1,5 +1,10 @@
 #include "aether/backend/cuda_backend.hpp"
+#include "aether/core/thread_pool.hpp"
 #include "aether/model/rope.hpp"
+
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 #include <algorithm>
 #include <cmath>
@@ -631,9 +636,20 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
   if (!bytes_res) return bytes_res.status();
   const auto raw = bytes_res.value();
 
+  // GGUF stores 2D dims as [cols, rows].
+  const int64_t rows = info->dims.size() >= 2
+                           ? info->dims[1]
+                           : (info->dims.size() == 1 ? info->dims[0] : 0);
+  const int64_t cols = info->dims.size() >= 2 ? info->dims[0] : 0;
+
   DType dtype = DType::F32;
   QuantFormat qfmt = QuantFormat::None;
   bool is_gguf_quant = false;
+  uint32_t out_ggml_type = info->type;
+  const std::byte* upload_src = raw.data();
+  size_t upload_bytes = raw.size();
+  std::vector<std::byte> transcoded_buf;
+
   switch (info->type) {
     case static_cast<uint32_t>(GgmlType::F32):
       dtype = DType::F32;
@@ -660,23 +676,105 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
       qfmt = QuantFormat::None;
       is_gguf_quant = true;
       break;
+    case static_cast<uint32_t>(GgmlType::Q4_1):
+    case static_cast<uint32_t>(GgmlType::Q5_0):
+    case static_cast<uint32_t>(GgmlType::Q5_1):
+    case static_cast<uint32_t>(GgmlType::Q2_K):
+    case static_cast<uint32_t>(GgmlType::Q3_K):
+    case static_cast<uint32_t>(GgmlType::Q5_K):
+    case static_cast<uint32_t>(GgmlType::IQ4_NL):
+    case static_cast<uint32_t>(GgmlType::IQ4_XS): {
+      const int64_t eff_rows = (info->dims.size() >= 2) ? rows : 1;
+      const int64_t eff_cols = (info->dims.size() >= 2) ? cols : (info->dims.size() == 1 ? info->dims[0] : 0);
+      if (eff_rows <= 0 || eff_cols <= 0 || (raw.size() % static_cast<size_t>(eff_rows)) != 0) {
+        return Status::err(ErrorCode::BoundsError, "Invalid quantized tensor shape for CUDA transcode: " + name);
+      }
+      const size_t src_row_bytes = raw.size() / static_cast<size_t>(eff_rows);
+      if ((eff_cols % 32) == 0) {
+        const size_t blocks_per_row = static_cast<size_t>(eff_cols) / 32;
+        const size_t q8_row_bytes = blocks_per_row * 34;
+        transcoded_buf.resize(static_cast<size_t>(eff_rows) * q8_row_bytes);
+        std::mutex err_mu;
+        Status transcode_err = Status::ok();
+        auto transcode_range = [&](size_t b_row, size_t e_row) {
+          std::vector<float> tmp_row(static_cast<size_t>(eff_cols));
+          for (size_t r = b_row; r < e_row; ++r) {
+            Status dst_st = gguf_dequantize_row(
+                info->type,
+                std::span<const std::byte>(raw.data() + r * src_row_bytes, src_row_bytes), tmp_row);
+            if (!dst_st) {
+              std::lock_guard<std::mutex> lk(err_mu);
+              if (transcode_err.is_ok()) transcode_err = dst_st;
+              return;
+            }
+            std::byte* dst_row = transcoded_buf.data() + r * q8_row_bytes;
+            for (size_t b = 0; b < blocks_per_row; ++b) {
+              const float* bp = tmp_row.data() + b * 32;
+              float max_abs = 0.0f;
+              for (int i = 0; i < 32; ++i) max_abs = std::max(max_abs, std::fabs(bp[i]));
+              const float d = max_abs / 127.0f;
+              const uint16_t d16 = f32_to_f16(d);
+              std::byte* blk = dst_row + b * 34;
+              std::memcpy(blk, &d16, sizeof(d16));
+              auto* qs = reinterpret_cast<int8_t*>(blk + 2);
+              const float d16_val = f16_to_f32(d16);
+              const float inv_d = (d16_val > 0.0f) ? (1.0f / d16_val) : 0.0f;
+              for (int i = 0; i < 32; ++i) {
+                const long qv = std::lround(bp[i] * inv_d);
+                qs[i] = static_cast<int8_t>(std::clamp<long>(qv, -127, 127));
+              }
+            }
+          }
+        };
+        if (eff_rows >= 256) {
+          const size_t nth = std::min<size_t>(
+              8, std::max<size_t>(2, std::thread::hardware_concurrency()));
+          ThreadPool pool(nth);
+          pool.parallel_for(static_cast<size_t>(eff_rows), transcode_range, 64);
+        } else {
+          transcode_range(0, static_cast<size_t>(eff_rows));
+        }
+        if (!transcode_err) return transcode_err;
+        dtype = DType::U8;
+        qfmt = QuantFormat::AQ8_0;
+        is_gguf_quant = true;
+        out_ggml_type = static_cast<uint32_t>(GgmlType::Q8_0);
+      } else {
+        std::vector<float> tmp_row(static_cast<size_t>(eff_cols));
+        transcoded_buf.resize(static_cast<size_t>(eff_rows) * static_cast<size_t>(eff_cols) * sizeof(uint16_t));
+        auto* f16_out = reinterpret_cast<uint16_t*>(transcoded_buf.data());
+        for (int64_t r = 0; r < eff_rows; ++r) {
+          Status dst_st = gguf_dequantize_row(
+              info->type,
+              std::span<const std::byte>(raw.data() + static_cast<size_t>(r) * src_row_bytes, src_row_bytes),
+              tmp_row);
+          if (!dst_st) return dst_st;
+          for (int64_t c = 0; c < eff_cols; ++c) {
+            f16_out[static_cast<size_t>(r) * static_cast<size_t>(eff_cols) + static_cast<size_t>(c)] =
+                f32_to_f16(tmp_row[static_cast<size_t>(c)]);
+          }
+        }
+        dtype = DType::F16;
+        qfmt = QuantFormat::None;
+        is_gguf_quant = false;
+        out_ggml_type = static_cast<uint32_t>(GgmlType::F16);
+      }
+      upload_src = transcoded_buf.data();
+      upload_bytes = transcoded_buf.size();
+      break;
+    }
     default:
       return Status::err(ErrorCode::Unimplemented,
                          "Unsupported GGUF tensor type (" +
                              std::string(ggml_type_name(info->type)) + ") for CUDA: " + name);
   }
 
-  auto ptr_res = backend_->upload_bytes(raw.data(), raw.size());
+  auto ptr_res = backend_->upload_bytes(upload_src, upload_bytes);
   if (!ptr_res) return ptr_res.status();
   owned_allocs_.push_back(ptr_res.value());
-  total_vram_bytes_ += raw.size();
+  total_vram_bytes_ += upload_bytes;
 
-  // GGUF stores 2D dims as [cols, rows].
-  const int64_t rows = info->dims.size() >= 2
-                           ? info->dims[1]
-                           : (info->dims.size() == 1 ? info->dims[0] : 0);
-  const int64_t cols = info->dims.size() >= 2 ? info->dims[0] : 0;
-  return GpuTensor{ptr_res.value(), dtype, qfmt, rows, cols, raw.size(), info->type, is_gguf_quant};
+  return GpuTensor{ptr_res.value(), dtype, qfmt, rows, cols, upload_bytes, out_ggml_type, is_gguf_quant};
 }
 
 Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg,
@@ -880,9 +978,11 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
   if (st && runner->embed_tokens_.is_gguf_quant) {
     auto emb_bytes = gguf.tensor_bytes("token_embd.weight");
     if (!emb_bytes) return emb_bytes.status();
+    const auto* emb_info = gguf.find_tensor("token_embd.weight");
     runner->host_embed_view_.data = emb_bytes.value().data();
     runner->host_embed_view_.byte_size = emb_bytes.value().size();
-    runner->host_embed_ggml_type_ = runner->embed_tokens_.ggml_type;
+    runner->host_embed_ggml_type_ =
+        emb_info ? emb_info->type : runner->embed_tokens_.ggml_type;
     runner->host_embed_is_gguf_quant_ = true;
   }
   if (st) st = check_and_upload("output_norm.weight", true, runner->final_norm_);

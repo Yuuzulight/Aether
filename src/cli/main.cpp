@@ -256,6 +256,81 @@ int main(int argc, char** argv) {
     std::cout << "]}\n";
     return 0;
   }
+  if (cmd == "dequant-tensor") {
+    std::string gguf_path;
+    std::string tensor_name;
+    int64_t row_idx = 0;
+    for (int i = 2; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "--gguf" && i + 1 < argc) gguf_path = argv[++i];
+      else if (a == "--tensor" && i + 1 < argc) tensor_name = argv[++i];
+      else if (a == "--row" && i + 1 < argc) row_idx = std::stoll(argv[++i]);
+    }
+    if (gguf_path.empty() || tensor_name.empty()) {
+      std::cerr << "Error: --gguf and --tensor are required\n";
+      return 1;
+    }
+    auto gf_res = aether::GgufFile::open(gguf_path);
+    if (!gf_res) {
+      std::cerr << "Error: " << gf_res.status().message << "\n";
+      return 1;
+    }
+    const auto* info = gf_res.value()->find_tensor(tensor_name);
+    if (!info) {
+      std::cerr << "Error: tensor not found: " << tensor_name << "\n";
+      return 1;
+    }
+    const int64_t cols = info->dims.empty() ? 0 : static_cast<int64_t>(info->dims[0]);
+    const int64_t rows = info->dims.size() >= 2 ? static_cast<int64_t>(info->dims[1]) : 1;
+    if (cols <= 0 || row_idx < 0 || row_idx >= rows) {
+      std::cerr << "Error: invalid row or cols\n";
+      return 1;
+    }
+    std::vector<float> vals(static_cast<size_t>(cols), 0.0f);
+    if (info->type == static_cast<uint32_t>(aether::GgmlType::F32) ||
+        info->type == static_cast<uint32_t>(aether::GgmlType::F16) ||
+        info->type == static_cast<uint32_t>(aether::GgmlType::BF16)) {
+      auto tv_res = gf_res.value()->tensor_view(tensor_name);
+      if (!tv_res) {
+        std::cerr << "Error: " << tv_res.status().message << "\n";
+        return 1;
+      }
+      const size_t base = static_cast<size_t>(row_idx) * static_cast<size_t>(cols);
+      for (int64_t c = 0; c < cols; ++c) {
+        auto v_res = tv_res.value().at_f32(base + static_cast<size_t>(c));
+        if (!v_res) {
+          std::cerr << "Error: " << v_res.status().message << "\n";
+          return 1;
+        }
+        vals[static_cast<size_t>(c)] = v_res.value();
+      }
+    } else {
+      auto bytes_res = gf_res.value()->tensor_bytes(tensor_name);
+      if (!bytes_res) {
+        std::cerr << "Error: " << bytes_res.status().message << "\n";
+        return 1;
+      }
+      const auto raw = bytes_res.value();
+      const size_t row_bytes = raw.size() / static_cast<size_t>(rows);
+      auto st = aether::gguf_dequantize_row(
+          info->type,
+          std::span<const std::byte>(raw.data() + static_cast<size_t>(row_idx) * row_bytes, row_bytes),
+          vals);
+      if (!st) {
+        std::cerr << "Error: " << st.message << "\n";
+        return 1;
+      }
+    }
+    std::cout << std::setprecision(8) << "{\"ggml_type\":" << info->type
+              << ",\"type_name\":" << aether::json_escape(aether::ggml_type_name(info->type))
+              << ",\"cols\":" << cols << ",\"values\":[";
+    for (size_t i = 0; i < vals.size(); ++i) {
+      if (i > 0) std::cout << ",";
+      std::cout << vals[i];
+    }
+    std::cout << "]}\n";
+    return 0;
+  }
   if (cmd == "devices") {
     const auto devs = aether::enumerate_devices();
     if (as_json) {

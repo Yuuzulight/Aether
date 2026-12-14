@@ -109,6 +109,19 @@ Reproducible command: `powershell -ExecutionPolicy Bypass -File scripts/run_gpu_
 - **Multi-Turn KV Prefix Cache (`Qwen3-1.7B-Q4_K_M.gguf`, `--device cuda --ctx 512`, Turn-2 `prompt_n=73`, `cache_n=53` reused):** Turn-2 TTFT dropped from `134.68 ms` (`--no-prefix-cache`) to `41.53 ms` (**3.24x speedup**) with exact greedy token & text equality.
 - **Vulkan Compute (`vkCreateComputePipelines` + Queue Dispatch):** `NVIDIA GeForce RTX 5080` (`16,979,591,168` B device-local memory) enumerated cleanly; clean-room SPIR-V 1.0 push-constant shaders (`kSpvAddInplaceF32`, `kSpvSwigluF32`) compiled and passed `BackendFactoryTest.EnumeratesCpuAndHostAcceleratorsCleanly` (`0.36 s`).
 
+### 3. Broader GGUF Quantization Types (`Qwen3-1.7B`, `--ctx 128`, 8-token greedy CUDA on-load `Q8_0` transcode) `[MEASURED]`
+
+| GGUF Preset | Tested Tensor (`row 0`) | Max Dequant Error vs. `gguf.quants` | CUDA Decode (`tok/s`) | CPU vs. CUDA Greedy Match (2 tok) |
+| :--- | :--- | ---: | ---: | :--- |
+| `Q4_1` | `token_embd.weight` (`Q4_1`) | `9.31e-10` | `47.90` | **Exact match** |
+| `Q5_0` | `token_embd.weight` (`Q5_0`) | `9.31e-10` | `75.86` | **Exact match** |
+| `Q5_1` | `token_embd.weight` (`Q5_1`) | `9.31e-10` | `45.17` | **Exact match** |
+| `Q2_K` | `token_embd.weight` (`Q2_K`) | `9.31e-10` | `54.27` | **Exact match** |
+| `Q3_K_M` | `token_embd.weight` (`Q3_K`) | `9.31e-10` | `39.90` | **Exact match** |
+| `Q5_K_M` | `token_embd.weight` (`Q5_K`) | `9.31e-10` | `42.82` | **Exact match** |
+| `IQ4_NL` | `token_embd.weight` (`IQ4_NL`) | `7.45e-09` | `43.47` | **Exact match** |
+| `IQ4_XS` | `token_embd.weight` (`IQ4_XS`) | `7.45e-09` | `43.52` | **Exact match** |
+
 ---
 
 ## MoE Expert Scheduler Trace Evaluation (`eval-schedulers`) `[SIMULATED TRACE]`

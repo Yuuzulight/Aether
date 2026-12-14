@@ -156,4 +156,118 @@ TEST(QuantTest, FwhtOrthogonalityTrellis2BitAndGgufDequant) {
   EXPECT_NEAR(out[16], 0.0f, 1e-3f);
 }
 
+TEST(QuantTest, BroaderGgufDequantAndMatvecRoundTrip) {
+  auto write_u16 = [](std::byte* p, uint16_t v) { std::memcpy(p, &v, 2); };
+  auto write_u32 = [](std::byte* p, uint32_t v) { std::memcpy(p, &v, 4); };
+  const uint16_t one_f16 = aether::f32_to_f16(1.0f);
+  const uint16_t half_f16 = aether::f32_to_f16(0.5f);
+  const uint16_t quarter_f16 = aether::f32_to_f16(0.25f);
+
+  auto verify_type = [&](uint32_t ggml_type, const std::vector<std::byte>& blk, size_t n)
+      -> std::vector<float> {
+    std::vector<float> deq(n, 0.0f);
+    EXPECT_TRUE(aether::gguf_dequantize_row(ggml_type, blk, deq).is_ok()) << "type=" << ggml_type;
+    std::vector<float> x(n);
+    for (size_t i = 0; i < n; ++i) x[i] = 0.05f * static_cast<float>((i % 7) - 3);
+    std::vector<float> mv(1, 0.0f);
+    EXPECT_TRUE(aether::matvec_gguf_cpu(mv, blk, ggml_type, 1, static_cast<int64_t>(n), x, nullptr).is_ok());
+    float dot = 0.0f;
+    for (size_t i = 0; i < n; ++i) dot += deq[i] * x[i];
+    EXPECT_NEAR(mv[0], dot, 1e-4f) << "type=" << ggml_type;
+    return deq;
+  };
+
+  // Q4_1 (type 3): 32 elems, 20 B -> d=0.5, m=1.0, byte0=0x53 -> elem0=3*0.5+1=2.5, elem16=5*0.5+1=3.5
+  {
+    std::vector<std::byte> blk(20, std::byte{0});
+    write_u16(blk.data(), half_f16);
+    write_u16(blk.data() + 2, one_f16);
+    blk[4] = std::byte{0x53};
+    auto deq = verify_type(3, blk, 32);
+    EXPECT_NEAR(deq[0], 2.5f, 1e-3f);
+    EXPECT_NEAR(deq[16], 3.5f, 1e-3f);
+  }
+
+  // Q5_0 (type 6): 32 elems, 22 B -> d=1.0, qh bit0=1 (16+3-16=3), bit16=0 (0+2-16=-14)
+  {
+    std::vector<std::byte> blk(22, std::byte{0});
+    write_u16(blk.data(), one_f16);
+    write_u32(blk.data() + 2, 0x00000001u);
+    blk[6] = std::byte{0x23};
+    auto deq = verify_type(6, blk, 32);
+    EXPECT_NEAR(deq[0], 3.0f, 1e-3f);
+    EXPECT_NEAR(deq[16], -14.0f, 1e-3f);
+  }
+
+  // Q5_1 (type 7): 32 elems, 24 B -> d=0.5, m=2.0, qh bit0=1 (16+3=19 -> 11.5), bit16=0 (2 -> 3.0)
+  {
+    std::vector<std::byte> blk(24, std::byte{0});
+    write_u16(blk.data(), half_f16);
+    write_u16(blk.data() + 2, aether::f32_to_f16(2.0f));
+    write_u32(blk.data() + 4, 0x00000001u);
+    blk[8] = std::byte{0x23};
+    auto deq = verify_type(7, blk, 32);
+    EXPECT_NEAR(deq[0], 11.5f, 1e-3f);
+    EXPECT_NEAR(deq[16], 3.0f, 1e-3f);
+  }
+
+  // Q2_K (type 10): 256 elems, 84 B -> scales[0]=(min=1,sc=2)->0x12, d=1.0, dmin=0.5, qs[0]=0x03 -> q0=3
+  {
+    std::vector<std::byte> blk(84, std::byte{0});
+    blk[0] = std::byte{0x12};
+    blk[16] = std::byte{0x03};
+    write_u16(blk.data() + 80, one_f16);
+    write_u16(blk.data() + 82, half_f16);
+    auto deq = verify_type(10, blk, 256);
+    EXPECT_NEAR(deq[0], 2.0f * 3.0f - 0.5f, 1e-3f);
+  }
+
+  // Q3_K (type 11): 256 elems, 110 B -> sc[0]=35 -> lo=scales[0]&0xF=3, hi=scales[8]&3=2 -> 35-32=+3; hmask[0]=1, qs[0]=2
+  {
+    std::vector<std::byte> blk(110, std::byte{0});
+    blk[0] = std::byte{0x01};
+    blk[32] = std::byte{0x02};
+    blk[96] = std::byte{0x03};
+    blk[104] = std::byte{0x02};
+    write_u16(blk.data() + 108, half_f16);
+    auto deq = verify_type(11, blk, 256);
+    EXPECT_NEAR(deq[0], 0.5f * 3.0f * 2.0f, 1e-3f);
+  }
+
+  // Q5_K (type 13): 256 elems, 176 B -> scales[0]=2, scales[4]=1, qh[0]=1 (bit0->+16), qs[0]=0x03
+  {
+    std::vector<std::byte> blk(176, std::byte{0});
+    write_u16(blk.data(), one_f16);
+    write_u16(blk.data() + 2, quarter_f16);
+    blk[4] = std::byte{2};
+    blk[8] = std::byte{1};
+    blk[16] = std::byte{0x01};
+    blk[48] = std::byte{0x03};
+    auto deq = verify_type(13, blk, 256);
+    EXPECT_NEAR(deq[0], 2.0f * 19.0f - 0.25f, 1e-3f);
+  }
+
+  // IQ4_NL (type 20): 32 elems, 18 B -> d=0.5, byte0=0x80 -> idx0=0 (-127 -> -63.5), idx16=8 (1 -> 0.5)
+  {
+    std::vector<std::byte> blk(18, std::byte{0});
+    write_u16(blk.data(), half_f16);
+    blk[2] = std::byte{0x80};
+    auto deq = verify_type(20, blk, 32);
+    EXPECT_NEAR(deq[0], -63.5f, 1e-3f);
+    EXPECT_NEAR(deq[16], 0.5f, 1e-3f);
+  }
+
+  // IQ4_XS (type 23): 256 elems, 136 B -> d=0.5, scales_l[0]=0x02, scales_h=0x0002 -> ls0 = 2 | (2<<4) = 34 -> dl = 0.5*(34-32)=1
+  {
+    std::vector<std::byte> blk(136, std::byte{0});
+    write_u16(blk.data(), half_f16);
+    write_u16(blk.data() + 2, 0x0002u);
+    blk[4] = std::byte{0x02};
+    blk[8] = std::byte{0x80};
+    auto deq = verify_type(23, blk, 256);
+    EXPECT_NEAR(deq[0], -127.0f, 1e-3f);
+    EXPECT_NEAR(deq[16], 1.0f, 1e-3f);
+  }
+}
+
 }  // namespace

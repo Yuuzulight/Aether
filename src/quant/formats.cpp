@@ -15,6 +15,11 @@ uint16_t read_u16(const std::byte* p) {
   std::memcpy(&v, p, sizeof(v));
   return v;
 }
+uint32_t read_u32(const std::byte* p) {
+  uint32_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
 
 void pack_bits(const uint8_t* vals, int bits, int count, std::byte* dst) {
   const size_t total_bytes = (static_cast<size_t>(bits) * static_cast<size_t>(count) + 7) / 8;
@@ -384,6 +389,62 @@ Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
     }
     return Status::ok();
   }
+  if (ggml_type == 3) {  // Q4_1: 32 elems -> 2B f16 d + 2B f16 m + 16B qs = 20B
+    if (n % 32 != 0 || src.size() != (n / 32) * 20) {
+      return Status::err(ErrorCode::BoundsError, "GGUF Q4_1 row size mismatch");
+    }
+    for (size_t b = 0; b < n / 32; ++b) {
+      const std::byte* bd = src.data() + b * 20;
+      const float d = f16_to_f32(read_u16(bd));
+      const float m = f16_to_f32(read_u16(bd + 2));
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 4);
+      float* out = dst.data() + b * 32;
+      for (int i = 0; i < 16; ++i) {
+        out[i] = static_cast<float>(qs[i] & 0x0Fu) * d + m;
+        out[i + 16] = static_cast<float>(qs[i] >> 4) * d + m;
+      }
+    }
+    return Status::ok();
+  }
+  if (ggml_type == 6) {  // Q5_0: 32 elems -> 2B f16 d + 4B qh + 16B qs = 22B
+    if (n % 32 != 0 || src.size() != (n / 32) * 22) {
+      return Status::err(ErrorCode::BoundsError, "GGUF Q5_0 row size mismatch");
+    }
+    for (size_t b = 0; b < n / 32; ++b) {
+      const std::byte* bd = src.data() + b * 22;
+      const float d = f16_to_f32(read_u16(bd));
+      const uint32_t qh = read_u32(bd + 2);
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 6);
+      float* out = dst.data() + b * 32;
+      for (int i = 0; i < 16; ++i) {
+        const uint32_t xh0 = ((qh >> i) & 1u) << 4;
+        const uint32_t xh1 = ((qh >> (i + 16)) & 1u) << 4;
+        out[i] = static_cast<float>(static_cast<int>((qs[i] & 0x0Fu) | xh0) - 16) * d;
+        out[i + 16] = static_cast<float>(static_cast<int>((qs[i] >> 4) | xh1) - 16) * d;
+      }
+    }
+    return Status::ok();
+  }
+  if (ggml_type == 7) {  // Q5_1: 32 elems -> 2B f16 d + 2B f16 m + 4B qh + 16B qs = 24B
+    if (n % 32 != 0 || src.size() != (n / 32) * 24) {
+      return Status::err(ErrorCode::BoundsError, "GGUF Q5_1 row size mismatch");
+    }
+    for (size_t b = 0; b < n / 32; ++b) {
+      const std::byte* bd = src.data() + b * 24;
+      const float d = f16_to_f32(read_u16(bd));
+      const float m = f16_to_f32(read_u16(bd + 2));
+      const uint32_t qh = read_u32(bd + 4);
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 8);
+      float* out = dst.data() + b * 32;
+      for (int i = 0; i < 16; ++i) {
+        const uint32_t xh0 = ((qh >> i) & 1u) << 4;
+        const uint32_t xh1 = ((qh >> (i + 16)) & 1u) << 4;
+        out[i] = static_cast<float>((qs[i] & 0x0Fu) | xh0) * d + m;
+        out[i + 16] = static_cast<float>((qs[i] >> 4) | xh1) * d + m;
+      }
+    }
+    return Status::ok();
+  }
   if (ggml_type == 8) {  // Q8_0: 32 elems -> 2B f16 d + 32B int8 qs
     if (n % 32 != 0 || src.size() != (n / 32) * 34) {
       return Status::err(ErrorCode::BoundsError, "GGUF Q8_0 row size mismatch");
@@ -394,6 +455,80 @@ Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
       const auto* qs = reinterpret_cast<const int8_t*>(bd + 2);
       float* out = dst.data() + b * 32;
       for (int i = 0; i < 32; ++i) out[i] = static_cast<float>(qs[i]) * d;
+    }
+    return Status::ok();
+  }
+  if (ggml_type == 10) {  // Q2_K: 256 elems -> 16B scales + 64B qs + 2B d + 2B dmin = 84B
+    if (n % 256 != 0 || src.size() != (n / 256) * 84) {
+      return Status::err(ErrorCode::BoundsError, "GGUF Q2_K row size mismatch");
+    }
+    for (size_t b = 0; b < n / 256; ++b) {
+      const std::byte* bd = src.data() + b * 84;
+      const auto* scales = reinterpret_cast<const uint8_t*>(bd);
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 16);
+      const float d = f16_to_f32(read_u16(bd + 80));
+      const float dmin = f16_to_f32(read_u16(bd + 82));
+      float* y = dst.data() + b * 256;
+      for (int n128 = 0; n128 < 2; ++n128) {
+        const uint8_t* q = qs + n128 * 32;
+        const int sc_base = n128 * 8;
+        float* yp = y + n128 * 128;
+        for (int s = 0; s < 4; ++s) {
+          const int shift = s * 2;
+          const int is = sc_base + s * 2;
+          const float dl0 = d * static_cast<float>(scales[is] & 0x0Fu);
+          const float ml0 = dmin * static_cast<float>(scales[is] >> 4);
+          const float dl1 = d * static_cast<float>(scales[is + 1] & 0x0Fu);
+          const float ml1 = dmin * static_cast<float>(scales[is + 1] >> 4);
+          for (int l = 0; l < 16; ++l) {
+            yp[s * 32 + l] = dl0 * static_cast<float>((q[l] >> shift) & 3u) - ml0;
+          }
+          for (int l = 16; l < 32; ++l) {
+            yp[s * 32 + l] = dl1 * static_cast<float>((q[l] >> shift) & 3u) - ml1;
+          }
+        }
+      }
+    }
+    return Status::ok();
+  }
+  if (ggml_type == 11) {  // Q3_K: 256 elems -> 32B hmask + 64B qs + 12B scales + 2B d = 110B
+    if (n % 256 != 0 || src.size() != (n / 256) * 110) {
+      return Status::err(ErrorCode::BoundsError, "GGUF Q3_K row size mismatch");
+    }
+    for (size_t b = 0; b < n / 256; ++b) {
+      const std::byte* bd = src.data() + b * 110;
+      const auto* hmask = reinterpret_cast<const uint8_t*>(bd);
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 32);
+      const auto* scales = reinterpret_cast<const uint8_t*>(bd + 96);
+      const float d = f16_to_f32(read_u16(bd + 108));
+      int8_t sc[16];
+      for (int k = 0; k < 8; ++k) {
+        const uint8_t lo = scales[k] & 0x0Fu;
+        const uint8_t hi = (scales[8 + (k % 4)] >> (2 * (k / 4))) & 3u;
+        sc[k] = static_cast<int8_t>(static_cast<int>(lo | (hi << 4)) - 32);
+      }
+      for (int j = 0; j < 8; ++j) {
+        const uint8_t lo = scales[j] >> 4;
+        const uint8_t hi = (scales[8 + (j % 4)] >> (4 + 2 * (j / 4))) & 3u;
+        sc[8 + j] = static_cast<int8_t>(static_cast<int>(lo | (hi << 4)) - 32);
+      }
+      float* y = dst.data() + b * 256;
+      for (int n128 = 0; n128 < 2; ++n128) {
+        const uint8_t* q = qs + n128 * 32;
+        float* yp = y + n128 * 128;
+        for (int s = 0; s < 4; ++s) {
+          const int shift = s * 2;
+          const int hbit = n128 * 4 + s;
+          const int is = n128 * 8 + s * 2;
+          for (int l = 0; l < 32; ++l) {
+            const int sb = is + (l / 16);
+            const uint8_t ql = (q[l] >> shift) & 3u;
+            const uint8_t qh = (hmask[l] >> hbit) & 1u;
+            const int val_q = static_cast<int>(ql) - (qh ? 0 : 4);
+            yp[s * 32 + l] = d * static_cast<float>(sc[sb]) * static_cast<float>(val_q);
+          }
+        }
+      }
     }
     return Status::ok();
   }
@@ -438,6 +573,50 @@ Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
     }
     return Status::ok();
   }
+  if (ggml_type == 13) {  // Q5_K: 256 elems -> 2B d + 2B dmin + 12B scales + 32B qh + 128B qs = 176B
+    if (n % 256 != 0 || src.size() != (n / 256) * 176) {
+      return Status::err(ErrorCode::BoundsError, "GGUF Q5_K row size mismatch");
+    }
+    for (size_t b = 0; b < n / 256; ++b) {
+      const std::byte* bd = src.data() + b * 176;
+      const float d = f16_to_f32(read_u16(bd));
+      const float dmin = f16_to_f32(read_u16(bd + 2));
+      const auto* scales = reinterpret_cast<const uint8_t*>(bd + 4);
+      const auto* qh = reinterpret_cast<const uint8_t*>(bd + 16);
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 48);
+      float* y = dst.data() + b * 256;
+
+      auto get_scale_min = [&](int j, uint8_t& sc, uint8_t& m) {
+        if (j < 4) {
+          sc = scales[j] & 63;
+          m = scales[j + 4] & 63;
+        } else {
+          sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
+          m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        }
+      };
+
+      for (int j = 0; j < 4; ++j) {
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min(2 * j, sc1, m1);
+        get_scale_min(2 * j + 1, sc2, m2);
+        const float d1 = d * static_cast<float>(sc1);
+        const float min1 = dmin * static_cast<float>(m1);
+        const float d2 = d * static_cast<float>(sc2);
+        const float min2 = dmin * static_cast<float>(m2);
+        const uint8_t* q = qs + j * 32;
+        const uint8_t u1 = static_cast<uint8_t>(1u << (2 * j));
+        const uint8_t u2 = static_cast<uint8_t>(1u << (2 * j + 1));
+        for (int l = 0; l < 32; ++l) {
+          const uint8_t q_lo = static_cast<uint8_t>((q[l] & 0x0Fu) | ((qh[l] & u1) ? 16u : 0u));
+          const uint8_t q_hi = static_cast<uint8_t>((q[l] >> 4) | ((qh[l] & u2) ? 16u : 0u));
+          y[j * 64 + l] = d1 * static_cast<float>(q_lo) - min1;
+          y[j * 64 + 32 + l] = d2 * static_cast<float>(q_hi) - min2;
+        }
+      }
+    }
+    return Status::ok();
+  }
   if (ggml_type == 14) {  // Q6_K: 256 elems -> 128B ql + 64B qh + 16B scales + 2B d = 210B
     if (n % 256 != 0 || src.size() != (n / 256) * 210) {
       return Status::err(ErrorCode::BoundsError, "GGUF Q6_K row size mismatch");
@@ -470,6 +649,51 @@ Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
     }
     return Status::ok();
   }
+  static constexpr int8_t kIq4NlValues[16] = {
+      -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+  };
+  if (ggml_type == 20) {  // IQ4_NL: 32 elems -> 2B f16 d + 16B qs = 18B
+    if (n % 32 != 0 || src.size() != (n / 32) * 18) {
+      return Status::err(ErrorCode::BoundsError, "GGUF IQ4_NL row size mismatch");
+    }
+    for (size_t b = 0; b < n / 32; ++b) {
+      const std::byte* bd = src.data() + b * 18;
+      const float d = f16_to_f32(read_u16(bd));
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 2);
+      float* out = dst.data() + b * 32;
+      for (int i = 0; i < 16; ++i) {
+        out[i] = d * static_cast<float>(kIq4NlValues[qs[i] & 0x0Fu]);
+        out[i + 16] = d * static_cast<float>(kIq4NlValues[qs[i] >> 4]);
+      }
+    }
+    return Status::ok();
+  }
+  if (ggml_type == 23) {  // IQ4_XS: 256 elems -> 2B d + 2B scales_h + 4B scales_l + 128B qs = 136B
+    if (n % 256 != 0 || src.size() != (n / 256) * 136) {
+      return Status::err(ErrorCode::BoundsError, "GGUF IQ4_XS row size mismatch");
+    }
+    for (size_t b = 0; b < n / 256; ++b) {
+      const std::byte* bd = src.data() + b * 136;
+      const float d = f16_to_f32(read_u16(bd));
+      const uint16_t scales_h = read_u16(bd + 2);
+      const auto* scales_l = reinterpret_cast<const uint8_t*>(bd + 4);
+      const auto* qs = reinterpret_cast<const uint8_t*>(bd + 8);
+      float* y = dst.data() + b * 256;
+      for (int ib = 0; ib < 8; ++ib) {
+        const uint32_t ls =
+            ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0Fu) |
+            (((scales_h >> (2 * ib)) & 3u) << 4);
+        const float dl = d * static_cast<float>(static_cast<int>(ls) - 32);
+        const uint8_t* q = qs + ib * 16;
+        float* yp = y + ib * 32;
+        for (int i = 0; i < 16; ++i) {
+          yp[i] = dl * static_cast<float>(kIq4NlValues[q[i] & 0x0Fu]);
+          yp[i + 16] = dl * static_cast<float>(kIq4NlValues[q[i] >> 4]);
+        }
+      }
+    }
+    return Status::ok();
+  }
   return Status::err(ErrorCode::Unimplemented,
                      "GGUF block dequant unsupported for ggml_type=" + std::to_string(ggml_type));
 }
@@ -484,9 +708,17 @@ Status matvec_gguf_cpu(std::span<float> out, std::span<const std::byte> raw_weig
   size_t blk_elems = 0;
   size_t blk_bytes = 0;
   if (ggml_type == 2) { blk_elems = 32; blk_bytes = 18; }
+  else if (ggml_type == 3) { blk_elems = 32; blk_bytes = 20; }
+  else if (ggml_type == 6) { blk_elems = 32; blk_bytes = 22; }
+  else if (ggml_type == 7) { blk_elems = 32; blk_bytes = 24; }
   else if (ggml_type == 8) { blk_elems = 32; blk_bytes = 34; }
+  else if (ggml_type == 10) { blk_elems = 256; blk_bytes = 84; }
+  else if (ggml_type == 11) { blk_elems = 256; blk_bytes = 110; }
   else if (ggml_type == 12) { blk_elems = 256; blk_bytes = 144; }
+  else if (ggml_type == 13) { blk_elems = 256; blk_bytes = 176; }
   else if (ggml_type == 14) { blk_elems = 256; blk_bytes = 210; }
+  else if (ggml_type == 20) { blk_elems = 32; blk_bytes = 18; }
+  else if (ggml_type == 23) { blk_elems = 256; blk_bytes = 136; }
   else {
     return Status::err(ErrorCode::Unimplemented,
                        "matvec_gguf_cpu unsupported ggml_type=" + std::to_string(ggml_type));
