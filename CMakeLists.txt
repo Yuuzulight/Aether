@@ -42,6 +42,7 @@ add_library(aether_core STATIC
   src/quant/trellis.cpp
   src/quant/compiler.cpp
   src/model/config.cpp
+  src/model/rope.cpp
   src/model/sequence_state.cpp
   src/model/transformer.cpp
   src/model/moe.cpp
@@ -52,6 +53,7 @@ add_library(aether_core STATIC
   src/tokenizer/bpe_tokenizer.cpp
   src/vision/vision_encoder.cpp
   src/runtime/engine.cpp
+  src/server/chat_template.cpp
   src/server/http_server.cpp
 )
 
@@ -140,6 +142,7 @@ if(AETHER_BUILD_TESTS)
     test_quant
     test_moe_hybrid
     test_transformer
+    test_chat_template
     test_tokenizer
     test_vision
     test_reliability

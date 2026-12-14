@@ -48,6 +48,10 @@ class Backend {
   virtual Status rope_inplace(std::span<float> vec, int32_t num_heads, int32_t head_dim,
                               int32_t pos, double rope_theta) = 0;
 
+  // Applies precomputed interleaved [cos_0, sin_0, ...] RoPE row across num_heads heads.
+  virtual Status rope_inplace_cs(std::span<float> vec, int32_t num_heads, int32_t head_dim,
+                                 std::span<const float> cs_row);
+
   // Matrix-vector product: out[out_dim] = weight[out_dim, in_dim] * x[in_dim].
   virtual Status matvec(std::span<float> out, const TensorView& weight,
                         std::span<const float> x) = 0;

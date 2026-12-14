@@ -19,6 +19,7 @@
 #include "aether/format/json.hpp"
 #include "aether/format/safetensors.hpp"
 #include "aether/model/config.hpp"
+#include "aether/model/rope.hpp"
 #include "aether/quant/compiler.hpp"
 #include "aether/runtime/engine.hpp"
 #include "aether/scheduler/schedulers.hpp"
@@ -215,6 +216,45 @@ int main(int argc, char** argv) {
       return 1;
     }
     return cmd_verify(std::filesystem::path(argv[2]), as_json);
+  }
+  if (cmd == "rope-inv-freq") {
+    std::string cfg_path;
+    for (int i = 2; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "--config" && i + 1 < argc) {
+        cfg_path = argv[++i];
+      } else if (a != "--json" && a.rfind("--", 0) != 0 && cfg_path.empty()) {
+        cfg_path = a;
+      }
+    }
+    if (cfg_path.empty()) {
+      std::cerr << "Error: --config <config.json> is required\n";
+      return 1;
+    }
+    std::ifstream f(cfg_path, std::ios::binary);
+    if (!f) {
+      std::cerr << "Error: cannot open " << cfg_path << "\n";
+      return 1;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    const std::string txt = ss.str();
+    auto cfg_res = aether::ModelConfig::load_from_json_str(txt);
+    if (!cfg_res) {
+      std::cerr << "Error: " << cfg_res.status().message << "\n";
+      return 1;
+    }
+    const auto inv = aether::compute_rope_inv_freq(cfg_res.value());
+    const double ms = aether::rope_mscale(cfg_res.value());
+    std::cout << std::setprecision(15) << "{\"rope_scaling_type\":"
+              << aether::json_escape(cfg_res.value().rope_scaling_type) << ",\"mscale\":" << ms
+              << ",\"inv_freq\":[";
+    for (size_t i = 0; i < inv.size(); ++i) {
+      if (i > 0) std::cout << ",";
+      std::cout << inv[i];
+    }
+    std::cout << "]}\n";
+    return 0;
   }
   if (cmd == "devices") {
     const auto devs = aether::enumerate_devices();

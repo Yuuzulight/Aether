@@ -1,4 +1,5 @@
 #include "aether/backend/cuda_backend.hpp"
+#include "aether/model/rope.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -693,20 +694,8 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
     return Status::ok();
   };
 
-  // Precompute RoPE cos/sin table on host in double for exact parity
-  std::vector<float> rope_cs(static_cast<size_t>(max_seq_len) * static_cast<size_t>(cfg.head_dim));
-  const int32_t half = cfg.head_dim / 2;
-  for (int32_t pos = 0; pos < max_seq_len; ++pos) {
-    for (int32_t i = 0; i < half; ++i) {
-      const double inv_freq =
-          1.0 / std::pow(cfg.rope_theta, static_cast<double>(2 * i) / cfg.head_dim);
-      const double ang = static_cast<double>(pos) * inv_freq;
-      const size_t base = static_cast<size_t>(pos) * static_cast<size_t>(cfg.head_dim) +
-                          static_cast<size_t>(2 * i);
-      rope_cs[base] = static_cast<float>(std::cos(ang));
-      rope_cs[base + 1] = static_cast<float>(std::sin(ang));
-    }
-  }
+  // Precompute RoPE cos/sin table on host in double for exact parity (supports RoPE scaling + mscale)
+  std::vector<float> rope_cs = build_rope_cos_sin_table(cfg, max_seq_len);
   const size_t rope_bytes = rope_cs.size() * sizeof(float);
   if (vram_budget_bytes > 0 && total_vram_bytes_ + rope_bytes > vram_budget_bytes) {
     return Status::err(ErrorCode::OutOfMemory, "VRAM budget exceeded allocating RoPE table");

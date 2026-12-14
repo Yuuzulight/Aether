@@ -74,6 +74,7 @@ class InferenceEngine {
 
   const EngineOptions& options() const { return options_; }
   const ModelConfig& config() const { return config_; }
+  const std::string& chat_template_raw() const { return chat_template_raw_; }
   bool has_tokenizer() const { return tokenizer_.has_value(); }
   const BpeTokenizer& tokenizer() const { return *tokenizer_; }
   const MemoryManager& memory_manager() const { return memory_manager_; }
@@ -114,6 +115,7 @@ class InferenceEngine {
   std::optional<HybridTransformerModel> hybrid_model_;
   std::unique_ptr<ExpertScheduler> scheduler_;
   std::optional<BpeTokenizer> tokenizer_;
+  std::string chat_template_raw_;
   std::vector<int32_t> kv_tokens_;
   std::unique_ptr<SequenceState> cpu_kv_state_;
   MemoryManager memory_manager_;

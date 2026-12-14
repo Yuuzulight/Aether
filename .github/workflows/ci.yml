@@ -43,7 +43,7 @@ jobs:
       - name: Run Python Parity & Server API Tests
         env:
           AETHER_SKIP_GPU_TESTS: "1"
-        run: python -m pytest tests/python/test_pytorch_parity.py tests/python/test_moe_hybrid_parity.py tests/python/test_server_api.py -v
+        run: python -m pytest tests/python/test_pytorch_parity.py tests/python/test_moe_hybrid_parity.py tests/python/test_rope_scaling.py tests/python/test_server_api.py -v
 
       - name: Verify CPack Release Archive
         run: cpack --config build/CPackConfig.cmake -C Release -B build/packages

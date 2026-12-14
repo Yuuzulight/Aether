@@ -1,4 +1,5 @@
 #include "aether/model/transformer.hpp"
+#include "aether/model/rope.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -474,11 +475,17 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
       }
     }
 
-    st = backend.rope_inplace(scratch_.q, cfg_.num_attention_heads, cfg_.head_dim, pos,
-                              cfg_.rope_theta);
+    if (pos >= static_cast<int32_t>(rope_cs_table_.size() / static_cast<size_t>(cfg_.head_dim))) {
+      const int32_t build_to =
+          std::max({pos + 1, state.capacity(), std::min(cfg_.max_position_embeddings, 4096)});
+      rope_cs_table_ = build_rope_cos_sin_table(cfg_, build_to);
+    }
+    const std::span<const float> cs_row(
+        rope_cs_table_.data() + static_cast<size_t>(pos) * static_cast<size_t>(cfg_.head_dim),
+        static_cast<size_t>(cfg_.head_dim));
+    st = backend.rope_inplace_cs(scratch_.q, cfg_.num_attention_heads, cfg_.head_dim, cs_row);
     if (!st) return st;
-    st = backend.rope_inplace(scratch_.k, cfg_.num_key_value_heads, cfg_.head_dim, pos,
-                              cfg_.rope_theta);
+    st = backend.rope_inplace_cs(scratch_.k, cfg_.num_key_value_heads, cfg_.head_dim, cs_row);
     if (!st) return st;
 
     if (kv) {

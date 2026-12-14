@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -8,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "aether/backend/cpu_backend.hpp"
+#include "aether/model/rope.hpp"
 #include "aether/runtime/engine.hpp"
 
 namespace {
@@ -379,6 +382,109 @@ TEST(TransformerTest, PrefixCacheReusesMultiTurnKvWithoutChangingGreedyOutput) {
     EXPECT_EQ(c3.value().generated_tokens, u3.value().generated_tokens);
   }
   std::filesystem::remove_all(dir);
+}
+
+TEST(TransformerTest, RopeScalingTableAndForwardDiffersFromDefault) {
+  aether::ModelConfig base_cfg;
+  base_cfg.head_dim = 16;
+  base_cfg.rope_theta = 10000.0;
+  base_cfg.max_position_embeddings = 128;
+
+  const auto base_tbl = aether::build_rope_cos_sin_table(base_cfg, 8);
+  ASSERT_EQ(base_tbl.size(), 8u * 16u);
+  EXPECT_NEAR(aether::rope_mscale(base_cfg), 1.0, 1e-9);
+
+  aether::ModelConfig lin_cfg = base_cfg;
+  lin_cfg.rope_scaling_type = "linear";
+  lin_cfg.rope_scaling_factor = 2.0;
+  const auto lin_inv = aether::compute_rope_inv_freq(lin_cfg);
+  const auto base_inv = aether::compute_rope_inv_freq(base_cfg);
+  ASSERT_EQ(lin_inv.size(), base_inv.size());
+  for (size_t i = 0; i < base_inv.size(); ++i) {
+    EXPECT_NEAR(lin_inv[i], base_inv[i] * 0.5, 1e-12);
+  }
+
+  aether::ModelConfig yarn_cfg = base_cfg;
+  yarn_cfg.rope_scaling_type = "yarn";
+  yarn_cfg.rope_scaling_factor = 4.0;
+  yarn_cfg.rope_original_max_pos = 32;
+  const double ms = aether::rope_mscale(yarn_cfg);
+  EXPECT_GT(ms, 1.0);
+  const auto yarn_tbl = aether::build_rope_cos_sin_table(yarn_cfg, 8);
+  // At pos=0, cos=mscale and sin=0.
+  EXPECT_NEAR(yarn_tbl[0], static_cast<float>(ms), 1e-5f);
+  EXPECT_NEAR(yarn_tbl[1], 0.0f, 1e-6f);
+
+  aether::ModelConfig l3_cfg = base_cfg;
+  l3_cfg.rope_scaling_type = "llama3";
+  l3_cfg.rope_scaling_factor = 8.0;
+  l3_cfg.rope_original_max_pos = 64;
+  const auto l3_inv = aether::compute_rope_inv_freq(l3_cfg);
+  EXPECT_LT(l3_inv.back(), base_inv.back());
+
+  aether::ModelConfig gguf_rf_cfg = base_cfg;
+  gguf_rf_cfg.rope_freq_factors.assign(8, 4.0);
+  const auto rf_inv = aether::compute_rope_inv_freq(gguf_rf_cfg);
+  for (size_t i = 0; i < rf_inv.size(); ++i) {
+    EXPECT_NEAR(rf_inv[i], base_inv[i] / 4.0, 1e-12);
+  }
+
+  // Verify CpuBackend::rope_inplace matches CpuBackend::rope_inplace_cs for default RoPE.
+  aether::CpuBackend cpu(1);
+  std::vector<float> a = {1.0f, 0.5f, -0.25f, 0.75f, 0.1f, 0.2f, 0.3f, 0.4f};
+  std::vector<float> b = a;
+  aether::ModelConfig small_cfg = base_cfg;
+  small_cfg.head_dim = 4;
+  const auto small_tbl = aether::build_rope_cos_sin_table(small_cfg, 4);
+  ASSERT_TRUE(cpu.rope_inplace(a, 2, 4, 2, small_cfg.rope_theta).is_ok());
+  ASSERT_TRUE(cpu.rope_inplace_cs(b, 2, 4, std::span<const float>(small_tbl.data() + 2 * 4, 4)).is_ok());
+  for (size_t i = 0; i < a.size(); ++i) {
+    EXPECT_NEAR(a[i], b[i], 1e-5f);
+  }
+
+  // End-to-end forward comparison: synthetic tiny model unscaled vs YaRN scaling.
+  const auto dir_base = write_synthetic_qwen3_dir();
+  const auto dir_yarn = std::filesystem::temp_directory_path() / "aether_test_qwen3_yarn";
+  std::filesystem::remove_all(dir_yarn);
+  std::filesystem::copy(dir_base, dir_yarn, std::filesystem::copy_options::recursive);
+  {
+    std::ifstream ifs(dir_yarn / "config.json");
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    std::string cfg_txt = oss.str();
+    const size_t pos = cfg_txt.rfind('}');
+    ASSERT_NE(pos, std::string::npos);
+    cfg_txt.replace(
+        pos, 1,
+        ",\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":16}}");
+    std::ofstream ofs(dir_yarn / "config.json", std::ios::binary | std::ios::trunc);
+    ofs << cfg_txt;
+  }
+
+  double max_diff = 0.0;
+  {
+    aether::EngineOptions opts;
+    opts.context_limit = 32;
+    opts.num_threads = 2;
+    auto eb = aether::InferenceEngine::load(dir_base, opts);
+    auto ey = aether::InferenceEngine::load(dir_yarn, opts);
+    ASSERT_TRUE(eb.is_ok()) << eb.status().to_string();
+    ASSERT_TRUE(ey.is_ok()) << ey.status().to_string();
+    const std::vector<int32_t> tokens = {1, 2, 3, 4};
+    auto fb = eb.value()->forward(tokens);
+    auto fy = ey.value()->forward(tokens);
+    ASSERT_TRUE(fb.is_ok());
+    ASSERT_TRUE(fy.is_ok());
+    ASSERT_EQ(fb.value().size(), fy.value().size());
+    for (size_t i = 0; i < fb.value().size(); ++i) {
+      max_diff = std::max(max_diff, std::abs(static_cast<double>(fb.value()[i]) -
+                                             static_cast<double>(fy.value()[i])));
+    }
+  }
+  EXPECT_GT(max_diff, 1e-5);
+
+  std::filesystem::remove_all(dir_base);
+  std::filesystem::remove_all(dir_yarn);
 }
 
 }  // namespace

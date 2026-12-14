@@ -274,6 +274,15 @@ Status HttpServer::load_model_locked(const std::filesystem::path& path, const En
   loaded_model_path_ = path;
   loaded_model_id_ =
       model_id_override.empty() ? default_model_id_from_path(path) : std::move(model_id_override);
+  {
+    const auto& cfg = engine_->config();
+    const std::string_view arch_hint = !cfg.model_type.empty()
+                                           ? std::string_view(cfg.model_type)
+                                           : (!cfg.architectures.empty()
+                                                  ? std::string_view(cfg.architectures.front())
+                                                  : std::string_view{});
+    chat_template_family_ = detect_chat_template(engine_->chat_template_raw(), arch_hint);
+  }
   config_.engine_options = opts;
   return Status::ok();
 }
@@ -560,7 +569,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     std::lock_guard<std::mutex> lk(engine_mu_);
     std::ostringstream oss;
     oss << "{\"default_generation_settings\":{\"n_ctx\":" << config_.engine_options.context_limit
-        << "},\"total_slots\":1,\"chat_template\":\"chatml\",\"model_alias\":"
+        << "},\"total_slots\":1,\"chat_template\":"
+        << json_escape(chat_template_name(chat_template_family_)) << ",\"model_alias\":"
         << json_escape(loaded_model_id_)
         << ",\"model_path\":" << json_escape(loaded_model_path_.string())
         << ",\"vision_loaded\":" << (vision_ ? "true" : "false") << "}";
@@ -895,6 +905,11 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         }
       }
     }
+    for (const auto& default_stop : chat_template_stop_sequences(chat_template_family_)) {
+      if (std::find(stop_seqs.begin(), stop_seqs.end(), default_stop) == stop_seqs.end()) {
+        stop_seqs.push_back(default_stop);
+      }
+    }
 
     std::string extra_system;
     if (const auto* tools_v = j.get("tools"); tools_v && tools_v->is_array()) {
@@ -918,10 +933,10 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       return;
     }
 
-    // Build ChatML prompt (evaluating any attached multimodal image_url payloads cleanly).
-    std::ostringstream prompt_ss;
+    // Build model-aware chat prompt (evaluating any attached multimodal image_url payloads cleanly).
+    std::vector<ChatMessage> chat_msgs;
     if (!extra_system.empty()) {
-      prompt_ss << "<|im_start|>system\n" << extra_system << "<|im_end|>\n";
+      chat_msgs.push_back(ChatMessage{"system", extra_system});
     }
     for (const auto& m : msgs_v->as_array()) {
       if (!m.is_object()) continue;
@@ -933,10 +948,9 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         close_guard();
         return;
       }
-      prompt_ss << "<|im_start|>" << role << "\n" << cres.value() << "<|im_end|>\n";
+      chat_msgs.push_back(ChatMessage{role, std::move(cres.value())});
     }
-    prompt_ss << "<|im_start|>assistant\n";
-    const std::string prompt_str = prompt_ss.str();
+    const std::string prompt_str = format_chat_prompt(chat_template_family_, chat_msgs, true);
 
     auto enc_res = engine_->tokenizer().encode(prompt_str);
     if (!enc_res) {

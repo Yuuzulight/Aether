@@ -1,7 +1,10 @@
 #include "aether/runtime/engine.hpp"
+#include "aether/format/json.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <sstream>
 
 #include "aether/backend/factory.hpp"
 
@@ -65,6 +68,9 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     if (auto tok_res = BpeTokenizer::load_from_gguf(*engine->gguf_); tok_res) {
       engine->tokenizer_ = std::move(tok_res.value());
     }
+    if (auto ct = engine->gguf_->get_string("tokenizer.chat_template"); ct) {
+      engine->chat_template_raw_ = ct.value();
+    }
     engine->memory_manager_.record_mapped_model(engine->gguf_->file_size());
     if (options.ram_budget_bytes > 0 && engine->gguf_->file_size() > options.ram_budget_bytes) {
       engine->memory_manager_.record_nvme_backed(engine->gguf_->file_size() - options.ram_budget_bytes);
@@ -103,6 +109,20 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
       auto tok_res = BpeTokenizer::load_from_file(tok_path);
       if (!tok_res) return tok_res.status();
       engine->tokenizer_ = std::move(tok_res.value());
+    }
+    const auto tok_cfg_path = model_path / "tokenizer_config.json";
+    if (std::filesystem::exists(tok_cfg_path, ec)) {
+      std::ifstream tcf(tok_cfg_path, std::ios::binary);
+      if (tcf) {
+        std::ostringstream tss;
+        tss << tcf.rdbuf();
+        auto tcj = parse_json(tss.str());
+        if (tcj) {
+          if (const auto* ct = tcj.value().get("chat_template"); ct && ct->is_string()) {
+            engine->chat_template_raw_ = ct->as_string();
+          }
+        }
+      }
     }
     const uint64_t mapped_bytes = engine->archive_->total_mapped_bytes();
     engine->memory_manager_.record_mapped_model(mapped_bytes);

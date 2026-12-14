@@ -12,6 +12,7 @@
 
 #include "aether/core/status.hpp"
 #include "aether/runtime/engine.hpp"
+#include "aether/server/chat_template.hpp"
 #include "aether/vision/vision_encoder.hpp"
 
 namespace aether {
@@ -83,6 +84,7 @@ class HttpServer {
   std::filesystem::path vision_model_path_;
   std::string loaded_model_id_;
   std::filesystem::path loaded_model_path_;
+  ChatTemplateFamily chat_template_family_ = ChatTemplateFamily::ChatML;
 
   std::atomic<bool>* active_cancel_ = nullptr;
   std::mutex cancel_mu_;

@@ -109,6 +109,7 @@ class DenseTransformerModel {
   LinearWeight lm_head_;
   std::vector<TransformerLayerWeights> layers_;
   mutable ScratchBuffers scratch_;
+  mutable std::vector<float> rope_cs_table_;
 };
 
 }  // namespace aether

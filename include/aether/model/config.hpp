@@ -23,6 +23,20 @@ struct ModelConfig {
   double rms_norm_eps = 1e-6;
   double rope_theta = 10000.0;
   int32_t max_position_embeddings = 2048;
+
+  // RoPE scaling configuration (HF rope_scaling/rope_parameters & GGUF .rope.scaling.*)
+  std::string rope_scaling_type;
+  double rope_scaling_factor = 1.0;
+  int32_t rope_original_max_pos = 0;
+  double yarn_beta_fast = 32.0;
+  double yarn_beta_slow = 1.0;
+  double rope_attention_factor = 0.0;
+  double yarn_mscale = 0.0;
+  double yarn_mscale_all_dim = 0.0;
+  bool yarn_truncate = true;
+  double llama3_low_freq_factor = 1.0;
+  double llama3_high_freq_factor = 4.0;
+  std::vector<double> rope_freq_factors;
   bool tie_word_embeddings = false;
   bool attention_bias = false;
   int32_t bos_token_id = -1;
