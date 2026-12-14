@@ -64,7 +64,7 @@ This roadmap tracks every development milestone for Project Aether under Mashiro
 - [x] CMake 1.0.0 `install()` + `CPack` ZIP/TGZ packaging & deferred RTX 5080 validator (`scripts/run_gpu_validation_1_0.ps1`)
 
 ## v1.0 in progress
-- [ ] M2: KV prefix caching for multi-turn prompt reuse
+- [x] M2: KV prefix caching for multi-turn prompt reuse
 - [ ] M3: RoPE scaling (`linear`/`yarn`/`llama3` + GGUF `rope_freqs.weight`) and model-aware chat templates
 - [ ] M4: Broader GGUF quantization support (`Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_NL`, `IQ4_XS`)
 - [ ] M5: Constrained decoding (`json_object`, `json_schema`, required `tool_calls`)

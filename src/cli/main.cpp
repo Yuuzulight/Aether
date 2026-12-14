@@ -59,13 +59,13 @@ void print_usage() {
             << "  aether-cli devices [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
-            << "  aether-cli serve [--model <dir>] [--vision-model <path>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative]\n"
+            << "  aether-cli serve [--model <dir>] [--vision-model <path>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--no-prefix-cache]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
                "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda|metal|hip|vulkan] [--kv-quant none|aq8_0|aq4_0] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
                "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
                "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
-               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--json]\n";
+               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--no-prefix-cache] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -367,6 +367,8 @@ int main(int argc, char** argv) {
         scfg.engine_options.enable_speculative = true;
       } else if (arg == "--speculative-draft") {
         scfg.engine_options.speculative_draft_tokens = std::stoi(nv("--speculative-draft"));
+      } else if (arg == "--no-prefix-cache") {
+        scfg.engine_options.enable_prefix_cache = false;
       } else if (arg == "--device") {
         const std::string d = nv("--device");
         if (d == "cpu") scfg.engine_options.device = aether::DeviceSelection::Cpu;
@@ -417,6 +419,7 @@ int main(int argc, char** argv) {
   std::string kv_quant_str = "none";
   bool enable_speculative = false;
   int32_t speculative_draft_tokens = 4;
+  bool enable_prefix_cache = true;
 
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -449,6 +452,7 @@ int main(int argc, char** argv) {
     else if (arg == "--kv-quant") kv_quant_str = next_val("--kv-quant");
     else if (arg == "--speculative") enable_speculative = true;
     else if (arg == "--speculative-draft") speculative_draft_tokens = std::stoi(next_val("--speculative-draft"));
+    else if (arg == "--no-prefix-cache") enable_prefix_cache = false;
     else if (arg == "--json") as_json = true;
     else {
       std::cerr << "Unknown option: " << arg << "\n";
@@ -471,6 +475,7 @@ int main(int argc, char** argv) {
   opts.kv_quant = parse_kv_quant_flag(kv_quant_str);
   opts.enable_speculative = enable_speculative;
   opts.speculative_draft_tokens = std::max(1, speculative_draft_tokens);
+  opts.enable_prefix_cache = enable_prefix_cache;
   if (device_str == "cpu") opts.device = aether::DeviceSelection::Cpu;
   else if (device_str == "cuda") opts.device = aether::DeviceSelection::Cuda;
   else if (device_str == "metal") opts.device = aether::DeviceSelection::Metal;
@@ -614,6 +619,7 @@ int main(int argc, char** argv) {
                 << ",\"nvme_backed_bytes\":" << r.memory_stats.nvme_backed_bytes
                 << ",\"speculative_drafted\":" << r.speculative_drafted
                 << ",\"speculative_accepted\":" << r.speculative_accepted
+                << ",\"prefix_cache_hit_tokens\":" << r.prefix_cache_hit_tokens
                 << "}\n";
     } else {
       std::cout << "\n---\n"

@@ -229,6 +229,25 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         assert chat_res["object"] == "chat.completion"
         assert chat_res["usage"]["completion_tokens"] >= 1
         assert "predicted_per_second" in chat_res["timings"]
+        assert chat_res["timings"]["cache_n"] == 0
+
+        # Second turn extending previous prompt must hit prefix cache
+        _, chat_res2 = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={
+                "model": "mini-qwen",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": chat_res["choices"][0]["message"]["content"]},
+                    {"role": "user", "content": "hello"},
+                ],
+                "max_tokens": 4,
+                "temperature": 0.0,
+            },
+            headers=auth,
+        )
+        assert chat_res2["timings"]["cache_n"] > 0
 
         # response_format json_object handling
         _, rf_res = _http_json(
@@ -291,6 +310,7 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         _, tel = _http_json(f"{base}/aether/telemetry", headers=auth)
         assert tel["model_loaded"] is True
         assert tel["vision_loaded"] is False
+        assert tel["prefix_cache_enabled"] is True
         assert tel["residency"]["duplicate_weight_bytes"] == 0
 
         _, vatt = _http_json(

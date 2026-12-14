@@ -181,6 +181,7 @@ Result<SequenceState> SequenceState::create_dense_kv(const ModelConfig& cfg, int
 
   SequenceState state;
   state.max_seq_len_ = max_seq_len;
+  state.kv_quant_ = QuantFormat::None;
   state.layers_.reserve(static_cast<size_t>(cfg.num_hidden_layers));
   for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
     state.layers_.push_back(std::make_unique<KvCacheLayerState>(
@@ -208,6 +209,7 @@ Result<SequenceState> SequenceState::create_kv(const ModelConfig& cfg, int32_t m
   }
   SequenceState state;
   state.max_seq_len_ = max_seq_len;
+  state.kv_quant_ = kv_quant;
   state.layers_.reserve(static_cast<size_t>(cfg.num_hidden_layers));
   for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
     state.layers_.push_back(std::make_unique<QuantizedKvCacheLayerState>(

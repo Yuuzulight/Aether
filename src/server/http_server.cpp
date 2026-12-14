@@ -618,6 +618,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         engine_ ? engine_->options().scheduler_policy : config_.engine_options.scheduler_policy;
     const bool spec_en = engine_ ? engine_->options().enable_speculative
                                  : config_.engine_options.enable_speculative;
+    const bool pcache_en = engine_ ? engine_->options().enable_prefix_cache
+                                   : config_.engine_options.enable_prefix_cache;
     oss << "{\"model_loaded\":" << (engine_ ? "true" : "false")
         << ",\"model_id\":" << json_escape(loaded_model_id_)
         << ",\"device\":" << json_escape(engine_ ? engine_->active_device_name() : "none")
@@ -628,6 +630,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         << ",\"kv_quant\":" << json_escape(quant_format_name(kvq))
         << ",\"scheduler_policy\":" << json_escape(spol)
         << ",\"speculative_enabled\":" << (spec_en ? "true" : "false")
+        << ",\"prefix_cache_enabled\":" << (pcache_en ? "true" : "false")
         << ",\"scheduler\":{\"vram_hits\":" << sched.vram_hits
         << ",\"ram_hits\":" << sched.ram_hits
         << ",\"nvme_misses\":" << sched.nvme_misses
@@ -1057,6 +1060,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       const double prefill_tps = gen_res ? gen_res.value().prefill_tok_per_sec : 0.0;
       const double decode_tps = gen_res ? gen_res.value().decode_tok_per_sec : 0.0;
       const double ttft_ms = gen_res ? gen_res.value().ttft_ms : 0.0;
+      const int32_t cache_n = gen_res ? gen_res.value().prefix_cache_hit_tokens : 0;
 
       std::ostringstream tail;
       tail << "data: {\"id\":" << json_escape(req_id)
@@ -1068,6 +1072,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
            << ",\"completion_tokens\":" << completion_tok_n
            << ",\"total_tokens\":" << (prompt_tokens.size() + completion_tok_n) << "}"
            << ",\"timings\":{\"prompt_n\":" << prompt_tokens.size()
+           << ",\"cache_n\":" << cache_n
            << ",\"prompt_ms\":" << prefill_ms
            << ",\"prompt_per_second\":" << prefill_tps
            << ",\"predicted_n\":" << completion_tok_n
@@ -1132,6 +1137,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     const double prefill_tps = gen_res ? gen_res.value().prefill_tok_per_sec : 0.0;
     const double decode_tps = gen_res ? gen_res.value().decode_tok_per_sec : 0.0;
     const double ttft_ms = gen_res ? gen_res.value().ttft_ms : 0.0;
+    const int32_t cache_n = gen_res ? gen_res.value().prefix_cache_hit_tokens : 0;
 
     std::ostringstream resp;
     resp << "{\"id\":" << json_escape(req_id)
@@ -1158,6 +1164,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
          << ",\"completion_tokens\":" << comp_tokens
          << ",\"total_tokens\":" << (prompt_tokens.size() + comp_tokens) << "}"
          << ",\"timings\":{\"prompt_n\":" << prompt_tokens.size()
+         << ",\"cache_n\":" << cache_n
          << ",\"prompt_ms\":" << prefill_ms
          << ",\"prompt_per_second\":" << prefill_tps
          << ",\"predicted_n\":" << comp_tokens

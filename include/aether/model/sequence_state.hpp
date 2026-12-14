@@ -143,6 +143,8 @@ class SequenceState {
   void reset();
   int32_t seq_len() const { return seq_len_; }
   int32_t max_seq_len() const { return max_seq_len_; }
+  int32_t capacity() const { return max_seq_len_; }
+  QuantFormat kv_quant() const { return kv_quant_; }
   void set_seq_len(int32_t len) { seq_len_ = len; }
   size_t num_layers() const { return layers_.size(); }
   uint64_t total_byte_size() const;
@@ -158,6 +160,7 @@ class SequenceState {
  private:
   int32_t max_seq_len_ = 0;
   int32_t seq_len_ = 0;
+  QuantFormat kv_quant_ = QuantFormat::None;
   std::vector<std::unique_ptr<LayerState>> layers_;
 };
 

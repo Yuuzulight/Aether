@@ -47,6 +47,7 @@ struct EngineOptions {
   QuantFormat kv_quant = QuantFormat::None;     // None | AQ8_0 | AQ4_0
   bool enable_speculative = false;
   int32_t speculative_draft_tokens = 4;
+  bool enable_prefix_cache = true;
 };
 
 struct GenerationResult {
@@ -59,6 +60,7 @@ struct GenerationResult {
   double ttft_ms = 0.0;
   double prefill_tok_per_sec = 0.0;
   double decode_tok_per_sec = 0.0;
+  int32_t prefix_cache_hit_tokens = 0;
   ResidencyStats memory_stats;
   uint64_t speculative_drafted = 0;
   uint64_t speculative_accepted = 0;
@@ -112,6 +114,8 @@ class InferenceEngine {
   std::optional<HybridTransformerModel> hybrid_model_;
   std::unique_ptr<ExpertScheduler> scheduler_;
   std::optional<BpeTokenizer> tokenizer_;
+  std::vector<int32_t> kv_tokens_;
+  std::unique_ptr<SequenceState> cpu_kv_state_;
   MemoryManager memory_manager_;
 };
 

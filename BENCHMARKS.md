@@ -25,8 +25,8 @@
 
 | Suite | Command | Latest Result |
 | :--- | :--- | :--- |
-| C++ Unit, Format, CUDA, MoE, Memory, Scheduler, Quant, Backends, Vision & Reliability | `ctest --test-dir build -C Release --output-on-failure` | **38 / 38 passed** (`1.76 s`) |
-| Python Parity, Real Qwen3, GGUF Inspect & HTTP/SSE Server API | `pytest tests/python/ -v` | **8 / 8 passed** (`25.84 s`) |
+| C++ Unit, Format, CUDA, MoE, Memory, Scheduler, Quant, Backends, Vision & Reliability | `ctest --test-dir build -C Release --output-on-failure` | **39 / 39 passed** (`2.18 s`) |
+| Python Parity, Real Qwen3, GGUF Inspect, Prefix Cache & HTTP/SSE Server API | `pytest tests/python/ -v` | **9 / 9 passed** (`42.60 s`) |
 
 ---
 
@@ -106,6 +106,7 @@ Reproducible command: `powershell -ExecutionPolicy Bypass -File scripts/run_gpu_
 | CUDA (`AQ8_0 KV`, `--speculative`) | `NVIDIA GeForce RTX 5080 (sm_120)` | `565.00` | `113.04` | `30.2` | `4,096,790,016` | **64 / 64 exact match vs CUDA `AQ8_0`** | `6 / 17` |
 
 - **KV Cache VRAM Reduction (`AQ8_0` vs `F32` at `--ctx 512`):** `86,245,376` B (`82.25` MiB) saved on both `Q4_K_M.gguf` (`1,396,043,264` B -> `1,309,797,888` B) and `BF16` (`4,183,035,392` B -> `4,096,790,016` B).
+- **Multi-Turn KV Prefix Cache (`Qwen3-1.7B-Q4_K_M.gguf`, `--device cuda --ctx 512`, Turn-2 `prompt_n=73`, `cache_n=53` reused):** Turn-2 TTFT dropped from `134.68 ms` (`--no-prefix-cache`) to `41.53 ms` (**3.24x speedup**) with exact greedy token & text equality.
 - **Vulkan Compute (`vkCreateComputePipelines` + Queue Dispatch):** `NVIDIA GeForce RTX 5080` (`16,979,591,168` B device-local memory) enumerated cleanly; clean-room SPIR-V 1.0 push-constant shaders (`kSpvAddInplaceF32`, `kSpvSwigluF32`) compiled and passed `BackendFactoryTest.EnumeratesCpuAndHostAcceleratorsCleanly` (`0.36 s`).
 
 ---

@@ -324,4 +324,61 @@ TEST(TransformerTest, QuantizedKvCacheAndAutoMoeSchedulerWorkEndToEnd) {
   std::filesystem::remove_all(moe_dir);
 }
 
+TEST(TransformerTest, PrefixCacheReusesMultiTurnKvWithoutChangingGreedyOutput) {
+  const auto dir = write_synthetic_qwen3_dir();
+  {
+    aether::EngineOptions cached_opts;
+    cached_opts.context_limit = 64;
+    cached_opts.num_threads = 2;
+    cached_opts.device = aether::DeviceSelection::Cpu;
+    cached_opts.enable_prefix_cache = true;
+
+    aether::EngineOptions uncached_opts = cached_opts;
+    uncached_opts.enable_prefix_cache = false;
+
+    auto e_cached = aether::InferenceEngine::load(dir, cached_opts);
+    auto e_uncached = aether::InferenceEngine::load(dir, uncached_opts);
+    ASSERT_TRUE(e_cached.is_ok()) << e_cached.status().to_string();
+    ASSERT_TRUE(e_uncached.is_ok()) << e_uncached.status().to_string();
+
+    aether::SamplingParams greedy;
+    greedy.temperature = 0.0f;
+
+    const std::vector<int32_t> turn1_prompt = {1, 2, 3};
+    auto c1 = e_cached.value()->generate(turn1_prompt, 4, greedy);
+    auto u1 = e_uncached.value()->generate(turn1_prompt, 4, greedy);
+    ASSERT_TRUE(c1.is_ok()) << c1.status().to_string();
+    ASSERT_TRUE(u1.is_ok()) << u1.status().to_string();
+    EXPECT_EQ(c1.value().prefix_cache_hit_tokens, 0);
+    EXPECT_EQ(u1.value().prefix_cache_hit_tokens, 0);
+    EXPECT_EQ(c1.value().generated_tokens, u1.value().generated_tokens);
+
+    // Turn 2 extends turn 1 prompt + generated tokens + new user tokens.
+    std::vector<int32_t> turn2_prompt = turn1_prompt;
+    turn2_prompt.insert(turn2_prompt.end(), c1.value().generated_tokens.begin(),
+                        c1.value().generated_tokens.end());
+    turn2_prompt.push_back(5);
+    turn2_prompt.push_back(6);
+
+    auto c2 = e_cached.value()->generate(turn2_prompt, 4, greedy);
+    auto u2 = e_uncached.value()->generate(turn2_prompt, 4, greedy);
+    ASSERT_TRUE(c2.is_ok()) << c2.status().to_string();
+    ASSERT_TRUE(u2.is_ok()) << u2.status().to_string();
+    EXPECT_GT(c2.value().prefix_cache_hit_tokens, 0);
+    EXPECT_EQ(u2.value().prefix_cache_hit_tokens, 0);
+    EXPECT_EQ(c2.value().generated_tokens, u2.value().generated_tokens);
+
+    // Turn 3 diverges after token {1, 2, 3}: verify rollback to diverging LCP matches uncached.
+    const std::vector<int32_t> turn3_prompt = {1, 2, 3, 9, 10};
+    auto c3 = e_cached.value()->generate(turn3_prompt, 4, greedy);
+    auto u3 = e_uncached.value()->generate(turn3_prompt, 4, greedy);
+    ASSERT_TRUE(c3.is_ok()) << c3.status().to_string();
+    ASSERT_TRUE(u3.is_ok()) << u3.status().to_string();
+    EXPECT_EQ(c3.value().prefix_cache_hit_tokens, 3);
+    EXPECT_EQ(u3.value().prefix_cache_hit_tokens, 0);
+    EXPECT_EQ(c3.value().generated_tokens, u3.value().generated_tokens);
+  }
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
