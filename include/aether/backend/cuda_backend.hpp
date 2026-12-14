@@ -94,6 +94,19 @@ class CudaBackend final : public Backend {
                               uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
                               uint32_t seq_len, float scale);
 
+  Status launch_rope_partial(CuDevicePtr d_vec, CuDevicePtr d_cs_row, uint32_t num_heads,
+                             uint32_t head_dim, uint32_t rotary_dim);
+  Status launch_split_q_gate(CuDevicePtr d_q, CuDevicePtr d_gate, CuDevicePtr d_q_gate,
+                             uint32_t num_heads, uint32_t head_dim);
+  Status launch_mul_sigmoid_inplace(CuDevicePtr d_dst, CuDevicePtr d_gate, uint32_t n);
+  Status launch_conv1d_silu_step(CuDevicePtr d_qkv, CuDevicePtr d_state, CuDevicePtr d_w,
+                                 uint32_t conv_dim, uint32_t conv_kernel);
+  Status launch_gated_delta_step(CuDevicePtr d_out, CuDevicePtr d_s, CuDevicePtr d_qkv,
+                                 CuDevicePtr d_alpha, CuDevicePtr d_beta, CuDevicePtr d_ssma,
+                                 CuDevicePtr d_dt, uint32_t kh, uint32_t vh, uint32_t hd);
+  Status launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z, CuDevicePtr d_w,
+                                  uint32_t num_heads, uint32_t head_dim, double eps);
+
  private:
   CudaBackend() = default;
 
@@ -103,6 +116,7 @@ class CudaBackend final : public Backend {
   CuStream stream_ = nullptr;
   CuModule mod_ = nullptr;
   CuModule batch_mod_ = nullptr;
+  CuModule hybrid_mod_ = nullptr;
 
   CuFunction fn_rms_f32_ = nullptr, fn_rms_bf16_ = nullptr, fn_rms_f16_ = nullptr;
   CuFunction fn_rope_f32_ = nullptr;
@@ -120,6 +134,8 @@ class CudaBackend final : public Backend {
   CuFunction fn_gemm_f32_ = nullptr, fn_gemm_bf16_ = nullptr, fn_gemm_f16_ = nullptr;
   CuFunction fn_gemm_aq8_ = nullptr, fn_gemm_aq4_ = nullptr;
   CuFunction fn_gemm_q4k_ = nullptr, fn_gemm_q6k_ = nullptr;
+  CuFunction fn_rope_partial_ = nullptr, fn_split_q_gate_ = nullptr, fn_mul_sigmoid_ = nullptr;
+  CuFunction fn_conv1d_silu_ = nullptr, fn_gated_delta_ = nullptr, fn_rmsnorm_silu_ = nullptr;
 };
 
 // GPU-resident transformer execution runner keeping weights, KV cache, RoPE table, and scratch
@@ -149,6 +165,13 @@ class CudaModelRunner {
 
   Status forward_token(int32_t token_id, int32_t pos, std::span<float> logits_out,
                        const std::atomic<bool>* cancel_flag = nullptr);
+  Status forward_token_pos(int32_t token_id, int32_t kv_pos, int32_t pos_t, int32_t pos_h,
+                           int32_t pos_w, std::span<float> logits_out, bool compute_logits = true,
+                           const std::atomic<bool>* cancel_flag = nullptr);
+  Status forward_embedding(std::span<const float> embedding, int32_t kv_pos, int32_t pos_t,
+                           int32_t pos_h, int32_t pos_w, std::span<float> logits_out,
+                           bool compute_logits = true,
+                           const std::atomic<bool>* cancel_flag = nullptr);
   Status forward_sequence(std::span<const int32_t> tokens, std::span<float> final_logits_out,
                           const std::atomic<bool>* cancel_flag = nullptr);
 
@@ -166,19 +189,36 @@ class CudaModelRunner {
     bool is_gguf_quant = false;
   };
   struct GpuLayer {
+    bool is_delta_net = false;
+    bool is_gated_attn = false;
     GpuTensor in_ln, q_proj, k_proj, v_proj, o_proj;
     GpuTensor q_bias, k_bias, v_bias, o_bias;
     GpuTensor q_norm, k_norm;
+    GpuTensor qkv_proj, z_proj, alpha_proj, beta_proj, ssm_out;
+    GpuTensor conv1d_w, ssm_a, dt_bias, ssm_norm;
     GpuTensor post_ln, gate_proj, up_proj, down_proj;
     CuDevicePtr k_cache = 0;
     CuDevicePtr v_cache = 0;
+    CuDevicePtr delta_s = 0;
+    size_t delta_s_bytes = 0;
+    CuDevicePtr conv_state = 0;
+    size_t conv_state_bytes = 0;
   };
 
   Result<GpuTensor> upload_tensor(SafetensorsArchive& archive, const std::string& name, bool required,
                                   const QuantManifest* quant_manifest = nullptr);
   Result<GpuTensor> upload_gguf_tensor(const GgufFile& gguf, const std::string& name, bool required);
+  Result<GpuTensor> upload_gguf_tensor_f32(const GgufFile& gguf, const std::string& name, bool required);
   Status allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg, int32_t max_seq_len,
                                   uint64_t vram_budget_bytes);
+  Status forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                          std::span<float> logits_out, bool compute_logits,
+                          const std::atomic<bool>* cancel_flag);
+  Status forward_token_impl(int32_t token_id, int32_t pos, std::span<float> logits_out,
+                            bool compute_logits, const std::atomic<bool>* cancel_flag);
+  Status forward_token_pos_impl(int32_t token_id, int32_t kv_pos, int32_t pos_t, int32_t pos_h,
+                                int32_t pos_w, std::span<float> logits_out, bool compute_logits,
+                                const std::atomic<bool>* cancel_flag);
   Status forward_prefill_batch(std::span<const int32_t> tokens, int32_t base_pos,
                                std::span<float> logits_out, bool compute_logits,
                                const std::atomic<bool>* cancel_flag);
@@ -186,6 +226,13 @@ class CudaModelRunner {
 
   CudaBackend* backend_ = nullptr;
   ModelConfig cfg_{};
+  bool is_qwen35_hybrid_ = false;
+  int32_t delta_kh_ = 0;
+  int32_t delta_vh_ = 0;
+  int32_t delta_hd_ = 0;
+  int32_t delta_conv_k_ = 0;
+  int32_t delta_conv_dim_ = 0;
+  std::vector<double> rope_inv_freq_;
   const QuantManifest* quant_manifest_ = nullptr;
   TensorView host_embed_view_{};
   QuantFormat host_embed_qfmt_ = QuantFormat::None;
@@ -201,9 +248,10 @@ class CudaModelRunner {
   bool tied_lm_head_ = false;
   std::vector<GpuLayer> layers_;
 
-  CuDevicePtr d_rope_cs_ = 0;
+  CuDevicePtr d_rope_cs_ = 0, d_mrope_cs_ = 0;
   CuDevicePtr d_x_ = 0, d_xb_ = 0, d_q_ = 0, d_k_ = 0, d_v_ = 0;
   CuDevicePtr d_attn_out_ = 0, d_proj_out_ = 0, d_gate_ = 0, d_up_ = 0, d_swi_ = 0;
+  CuDevicePtr d_qkv_ = 0, d_z_ = 0, d_alpha_ = 0, d_beta_ = 0, d_q_gate_ = 0, d_attn_gate_ = 0;
   CuDevicePtr d_logits_ = 0, d_scores_ = 0;
   std::vector<CuDevicePtr> owned_allocs_;
 };

@@ -14,12 +14,12 @@ Its primary goal is high-quality local inference of large models—including spa
 | :--- | :--- | :--- |
 | **Phase 0** | Mana audit, `Qwen4-35B-A3B` & prior-art research, architecture design | **Implemented** |
 | **Phase 1** | CPU reference engine (`CpuBackend`, Safetensors + single-file `.gguf` execution, `BpeTokenizer`, `Sampler`, PyTorch parity) | **Implemented & Measured** |
-| **Phase 2** | CUDA Driver API + PTX 7.5 JIT (Blackwell `sm_120`, zero `nvcc`, 8-token batched prefill GEMM, direct GGUF `Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`, Q8 KV cache) | **Implemented & Measured** *(RTX 5080, see `BENCHMARKS.md`)* |
-| **Phase 3** | MoE auto-detection + top-k/shared routing, Gated DeltaNet, Qwen Sparse Attention (QSA), PLE, lossless speculative decoding (`--speculative`) | **Implemented & CPU-Tested** |
+| **Phase 2** | CUDA Driver API + PTX 7.5 JIT (Blackwell `sm_120`, zero `nvcc`, 8-token batched prefill GEMM, direct GGUF `Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`, Q8 KV cache, `qwen35` Gated DeltaNet kernels) | **Implemented & Measured** *(RTX 5080, see `BENCHMARKS.md`)* |
+| **Phase 3** | MoE auto-detection + top-k/shared routing, native `qwen35` hybrid GGUF (3:1 Gated DeltaNet + gated GQA + partial/3D M-RoPE, CPU & CUDA), Qwen Sparse Attention (QSA), PLE, lossless speculative decoding (`--speculative`) | **Implemented & Measured** |
 | **Phase 4** | 3-tier VRAM / System RAM / NVMe `ThreeTierPagedTable`, `OsDirectIoReader`, dynamic budgets, zero weight duplication (`duplicate_weight_bytes == 0`) | **Implemented & CPU-Tested** |
 | **Phase 5** | Static, LRU, Cost-Aware, LFU-Decay & Predictive Co-Activation expert schedulers (`--scheduler`, `eval-schedulers`) | **Implemented & Tested** |
 | **Phase 6** | `AQ8_0`..`AQ2_0` quantization, sparse outlier overlay, FWHT + Trellis 2-bit, GGUF dequant (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`), quantized KV caches (`--kv-quant`) | **Implemented & Measured** |
-| **Phase 7** | Native WinSock2/POSIX HTTP/1.1 + SSE server (`aether-cli serve`), clean-room vision encoder (`/aether/vision`, `image_url`), `GET /props` `model_path`, opt-in Mana backend | **Implemented & CPU-Tested** |
+| **Phase 7** | Native WinSock2/POSIX HTTP/1.1 + SSE server (`aether-cli serve`), clean-room ViT + `qwen3vl_merger` `mmproj` vision encoder (`/aether/vision`, `image_url`, `--vision-model`/`--image`), `GET /props` `model_path`, opt-in Mana backend | **Implemented & Measured** |
 | **Phase 8** | Unified device factory (`aether-cli devices`), Apple Metal (`.mm`/`.metal` BF16/F16/AQ8/AQ4), AMD HIP (`amdhip64`), Vulkan SPIR-V 1.0 compute shaders | **Implemented** *(Vulkan `add_inplace`+`swiglu` measured on RTX 5080, see `BENCHMARKS.md`; Metal/HIP `[PENDING HARDWARE]`)* |
 | **Phase 9** | Reliability/fuzz suite (`test_reliability`), vision & GGUF suites, CMake/CPack v1.0.0 packaging, deferred GPU validation kit (`scripts/run_gpu_validation_1_0.ps1`) | **Implemented & Verified** |
 
@@ -72,10 +72,11 @@ Compile a Safetensors checkpoint into Aether quantized weights (`aq8_0`, `aq6_0`
 aether-cli quantize --model /path/to/model --out /path/to/model-aq4 --format aq4_0 --json
 ```
 
-Run inference (`cpu`, `cuda`, `metal`, `hip`, `vulkan`, or `auto`) on Safetensors directories or single-file `.gguf` models:
+Run inference (`cpu`, `cuda`, `metal`, `hip`, `vulkan`, or `auto`) on Safetensors directories or single-file `.gguf` models (including `qwen35` hybrid and multimodal `--vision-model` `mmproj` GGUFs):
 ```bash
 aether-cli forward --model /path/to/model --tokens 1,2,3 --dump-layer-stats --logits-out logits.f32 --device cpu
 aether-cli generate --model /path/to/model.gguf --prompt "Hello" --max-tokens 64 --temp 0.0 --ctx 2048 --kv-quant aq8_0 --speculative --scheduler predictive
+aether-cli generate --model /path/to/Qwen3.5-4B-Q4_K_M.gguf --vision-model /path/to/mmproj-Qwen3.5-4B-BF16.gguf --image image.png --prompt "Describe this image briefly." --max-tokens 32 --temp 0.0 --ctx 256 --device cuda
 ```
 
 Start the localhost OpenAI-compatible HTTP/SSE server (for Mana or general clients):

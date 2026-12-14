@@ -55,6 +55,7 @@ struct GgufMetadataValue {
   size_t array_len = 0;
   std::vector<std::string> str_array;
   std::vector<int64_t> int_array;
+  std::vector<double> float_array;
 };
 
 struct GgufTensorInfo {
@@ -93,6 +94,7 @@ class GgufFile {
   Result<double> get_double(std::string_view key) const;
   Result<std::vector<std::string>> get_string_array(std::string_view key) const;
   Result<std::vector<int64_t>> get_int_array(std::string_view key) const;
+  Result<std::vector<double>> get_float_array(std::string_view key) const;
 
   Result<TensorView> tensor_view(std::string_view name) const;
   Result<std::span<const std::byte>> tensor_bytes(std::string_view name) const;

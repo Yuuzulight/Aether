@@ -2,9 +2,13 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "aether/format/gguf.hpp"
 #include "aether/vision/vision_encoder.hpp"
 
 namespace {
@@ -158,6 +162,152 @@ TEST(VisionTest, DecodesCompressedPngJpegGifAndWebpAndEnforcesMaxDim) {
   EXPECT_NEAR(png_img.value().rgb_hwc[0], 1.0f, 1e-4f);
   EXPECT_NEAR(png_img.value().rgb_hwc[1], 0.0f, 1e-4f);
   EXPECT_NEAR(png_img.value().rgb_hwc[2], 0.0f, 1e-4f);
+}
+
+TEST(VisionTest, Qwen3VlSyntheticMmprojVitAndMergerForward) {
+  const auto path = std::filesystem::temp_directory_path() / "aether_synth_mmproj.gguf";
+  std::filesystem::remove(path);
+
+  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+  };
+  auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+  };
+  auto push_f32 = [&](std::vector<uint8_t>& b, float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    push_u32(b, u);
+  };
+  auto push_str = [&](std::vector<uint8_t>& b, std::string_view s) {
+    push_u64(b, s.size());
+    b.insert(b.end(), s.begin(), s.end());
+  };
+  auto push_kv_str = [&](std::vector<uint8_t>& b, std::string_view k, std::string_view v) {
+    push_str(b, k);
+    push_u32(b, 8);
+    push_str(b, v);
+  };
+  auto push_kv_u32 = [&](std::vector<uint8_t>& b, std::string_view k, uint32_t v) {
+    push_str(b, k);
+    push_u32(b, 4);
+    push_u32(b, v);
+  };
+
+  constexpr int64_t P = 4, M = 2, D = 16, H = 2, F = 32, PROJ = 12, SIDE = 4;
+  constexpr int64_t MERGED_D = D * M * M;  // 64
+
+  struct Spec {
+    std::string name;
+    std::vector<uint64_t> dims;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<Spec> specs;
+  auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, float base, float step) {
+    uint64_t n = 1;
+    for (uint64_t d : dims) n *= d;
+    std::vector<uint8_t> d;
+    d.reserve(static_cast<size_t>(n) * 4);
+    for (uint64_t i = 0; i < n; ++i) {
+      push_f32(d, base + step * static_cast<float>(static_cast<int64_t>(i % 11) - 5));
+    }
+    specs.push_back({name, std::move(dims), std::move(d)});
+  };
+
+  add_f32("v.patch_embd.weight", {P, P, 3, D}, 0.01f, 0.005f);
+  add_f32("v.patch_embd.weight.1", {P, P, 3, D}, 0.01f, 0.005f);
+  add_f32("v.patch_embd.bias", {D}, 0.0f, 0.01f);
+  add_f32("v.position_embd.weight", {D, SIDE * SIDE}, 0.0f, 0.01f);
+  add_f32("v.blk.0.ln1.weight", {D}, 1.0f, 0.0f);
+  add_f32("v.blk.0.ln1.bias", {D}, 0.0f, 0.0f);
+  add_f32("v.blk.0.ln2.weight", {D}, 1.0f, 0.0f);
+  add_f32("v.blk.0.ln2.bias", {D}, 0.0f, 0.0f);
+  add_f32("v.blk.0.attn_qkv.weight", {D, 3 * D}, 0.02f, 0.004f);
+  add_f32("v.blk.0.attn_qkv.bias", {3 * D}, 0.0f, 0.01f);
+  add_f32("v.blk.0.attn_out.weight", {D, D}, 0.02f, 0.004f);
+  add_f32("v.blk.0.attn_out.bias", {D}, 0.0f, 0.0f);
+  add_f32("v.blk.0.ffn_up.weight", {D, F}, 0.02f, 0.003f);
+  add_f32("v.blk.0.ffn_up.bias", {F}, 0.0f, 0.0f);
+  add_f32("v.blk.0.ffn_down.weight", {F, D}, 0.02f, 0.003f);
+  add_f32("v.blk.0.ffn_down.bias", {D}, 0.0f, 0.0f);
+  add_f32("v.post_ln.weight", {D}, 1.0f, 0.0f);
+  add_f32("v.post_ln.bias", {D}, 0.0f, 0.0f);
+  add_f32("mm.0.weight", {MERGED_D, MERGED_D}, 0.02f, 0.002f);
+  add_f32("mm.0.bias", {MERGED_D}, 0.0f, 0.01f);
+  add_f32("mm.2.weight", {MERGED_D, PROJ}, 0.02f, 0.003f);
+  add_f32("mm.2.bias", {PROJ}, 0.0f, 0.01f);
+
+  std::vector<uint8_t> buf;
+  push_u32(buf, aether::GgufFile::kMagic);
+  push_u32(buf, 3);
+  push_u64(buf, specs.size());
+  push_u64(buf, 10);
+
+  push_kv_str(buf, "general.architecture", "clip");
+  push_kv_str(buf, "clip.projector_type", "qwen3vl_merger");
+  push_kv_u32(buf, "clip.vision.image_size", 16);
+  push_kv_u32(buf, "clip.vision.patch_size", P);
+  push_kv_u32(buf, "clip.vision.embedding_length", D);
+  push_kv_u32(buf, "clip.vision.feed_forward_length", F);
+  push_kv_u32(buf, "clip.vision.block_count", 1);
+  push_kv_u32(buf, "clip.vision.attention.head_count", H);
+  push_kv_u32(buf, "clip.vision.spatial_merge_size", M);
+  push_kv_u32(buf, "clip.vision.projection_dim", PROJ);
+
+  uint64_t data_off = 0;
+  for (const auto& sp : specs) {
+    push_str(buf, sp.name);
+    push_u32(buf, static_cast<uint32_t>(sp.dims.size()));
+    for (uint64_t d : sp.dims) push_u64(buf, d);
+    push_u32(buf, 0);
+    push_u64(buf, data_off);
+    data_off += sp.bytes.size();
+  }
+  while ((buf.size() % 32) != 0) buf.push_back(0);
+  for (const auto& sp : specs) buf.insert(buf.end(), sp.bytes.begin(), sp.bytes.end());
+
+  {
+    std::ofstream out(path, std::ios::binary);
+    ASSERT_TRUE(out.good());
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+  }
+
+  auto enc = aether::VisionEncoder::load(path);
+  ASSERT_TRUE(enc.is_ok()) << enc.status().message;
+  EXPECT_TRUE(enc.value().is_full_vit());
+  EXPECT_EQ(enc.value().projection_dim(), PROJ);
+
+  aether::DecodedImage red;
+  red.width = 16;
+  red.height = 16;
+  red.channels = 3;
+  red.rgb_hwc.resize(16 * 16 * 3, 0.0f);
+  for (int i = 0; i < 16 * 16; ++i) red.rgb_hwc[static_cast<size_t>(i) * 3] = 0.9f;
+
+  aether::DecodedImage blue = red;
+  for (int i = 0; i < 16 * 16; ++i) {
+    blue.rgb_hwc[static_cast<size_t>(i) * 3] = 0.1f;
+    blue.rgb_hwc[static_cast<size_t>(i) * 3 + 2] = 0.9f;
+  }
+
+  auto rf = enc.value().encode_image(red);
+  auto bf = enc.value().encode_image(blue);
+  ASSERT_TRUE(rf.is_ok()) << rf.status().message;
+  ASSERT_TRUE(bf.is_ok()) << bf.status().message;
+  EXPECT_EQ(rf.value().merged_h, 2);
+  EXPECT_EQ(rf.value().merged_w, 2);
+  EXPECT_EQ(rf.value().num_patches, 4);
+  EXPECT_EQ(rf.value().embed_dim, PROJ);
+  EXPECT_EQ(rf.value().patch_embeddings.size(), static_cast<size_t>(4 * PROJ));
+
+  float diff = 0.0f;
+  for (size_t i = 0; i < rf.value().patch_embeddings.size(); ++i) {
+    EXPECT_TRUE(std::isfinite(rf.value().patch_embeddings[i]));
+    diff += std::fabs(rf.value().patch_embeddings[i] - bf.value().patch_embeddings[i]);
+  }
+  EXPECT_GT(diff, 1e-4f);
+
+  std::filesystem::remove(path);
 }
 
 }  // namespace

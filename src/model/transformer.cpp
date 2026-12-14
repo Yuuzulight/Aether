@@ -51,6 +51,48 @@ Result<LinearWeight> load_linear_2d(SafetensorsArchive& archive, const std::stri
   return LinearWeight{tv.value(), QuantFormat::None, rows, cols, 0, false};
 }
 
+Result<TensorView> load_required_1d(SafetensorsArchive& archive, const std::string& name,
+                                    int64_t len) {
+  auto tv = archive.tensor(name);
+  if (!tv) return tv.status();
+  Status st = require_shape(tv.value(), {len}, name);
+  if (!st) return st;
+  return tv.value();
+}
+
+Result<std::optional<TensorView>> load_optional_1d(SafetensorsArchive& archive,
+                                                   const std::string& name, int64_t len) {
+  if (!archive.contains(name)) return std::optional<TensorView>{std::nullopt};
+  auto tv = archive.tensor(name);
+  if (!tv) return tv.status();
+  Status st = require_shape(tv.value(), {len}, name);
+  if (!st) return st;
+  return std::optional<TensorView>{tv.value()};
+}
+
+LayerStats compute_stats(int32_t layer_idx, std::span<const float> vec) {
+  LayerStats stats;
+  stats.layer_index = layer_idx;
+  if (vec.empty()) return stats;
+  double sum = 0.0;
+  double sum_sq = 0.0;
+  float min_v = std::numeric_limits<float>::infinity();
+  float max_v = -std::numeric_limits<float>::infinity();
+  for (float v : vec) {
+    sum += static_cast<double>(v);
+    sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    if (v < min_v) min_v = v;
+    if (v > max_v) max_v = v;
+  }
+  stats.l2_norm = static_cast<float>(std::sqrt(sum_sq));
+  stats.min_val = min_v;
+  stats.max_val = max_v;
+  stats.mean_val = static_cast<float>(sum / static_cast<double>(vec.size()));
+  return stats;
+}
+
+}  // namespace
+
 Result<LinearWeight> load_gguf_linear_2d(const GgufFile& gguf, const std::string& name,
                                          int64_t rows, int64_t cols) {
   const GgufTensorInfo* info = gguf.find_tensor(name);
@@ -89,27 +131,8 @@ Result<std::optional<TensorView>> load_gguf_optional_1d(const GgufFile& gguf,
   return std::optional<TensorView>{tv.value()};
 }
 
-Result<TensorView> load_required_1d(SafetensorsArchive& archive, const std::string& name,
-                                    int64_t len) {
-  auto tv = archive.tensor(name);
-  if (!tv) return tv.status();
-  Status st = require_shape(tv.value(), {len}, name);
-  if (!st) return st;
-  return tv.value();
-}
-
-Result<std::optional<TensorView>> load_optional_1d(SafetensorsArchive& archive,
-                                                   const std::string& name, int64_t len) {
-  if (!archive.contains(name)) return std::optional<TensorView>{std::nullopt};
-  auto tv = archive.tensor(name);
-  if (!tv) return tv.status();
-  Status st = require_shape(tv.value(), {len}, name);
-  if (!st) return st;
-  return std::optional<TensorView>{tv.value()};
-}
-
-Status eval_linear(Backend& backend, std::span<float> out, const LinearWeight& w,
-                   std::span<const float> x) {
+Status eval_linear_weight(Backend& backend, std::span<float> out, const LinearWeight& w,
+                          std::span<const float> x) {
   if (w.qfmt == QuantFormat::None && !w.is_gguf_quant) {
     return backend.matvec(out, w.view, x);
   }
@@ -125,8 +148,8 @@ Status eval_linear(Backend& backend, std::span<float> out, const LinearWeight& w
                               w.qfmt, w.rows, w.cols, x, nullptr, pool);
 }
 
-Status eval_embed(Backend& backend, std::span<float> out, const LinearWeight& emb,
-                  int32_t token_id) {
+Status eval_embed_weight(Backend& backend, std::span<float> out, const LinearWeight& emb,
+                         int32_t token_id) {
   if (emb.qfmt == QuantFormat::None && !emb.is_gguf_quant) {
     return backend.embed_lookup(out, emb.view, token_id);
   }
@@ -145,27 +168,15 @@ Status eval_embed(Backend& backend, std::span<float> out, const LinearWeight& em
   return dequantize_row(emb.qfmt, std::span<const std::byte>(emb.view.data + off, rb.value()), out);
 }
 
-LayerStats compute_stats(int32_t layer_idx, std::span<const float> vec) {
-  LayerStats stats;
-  stats.layer_index = layer_idx;
-  if (vec.empty()) return stats;
-  double sum = 0.0;
-  double sum_sq = 0.0;
-  float min_v = std::numeric_limits<float>::infinity();
-  float max_v = -std::numeric_limits<float>::infinity();
-  for (float v : vec) {
-    sum += static_cast<double>(v);
-    sum_sq += static_cast<double>(v) * static_cast<double>(v);
-    if (v < min_v) min_v = v;
-    if (v > max_v) max_v = v;
-  }
-  stats.l2_norm = static_cast<float>(std::sqrt(sum_sq));
-  stats.min_val = min_v;
-  stats.max_val = max_v;
-  stats.mean_val = static_cast<float>(sum / static_cast<double>(vec.size()));
-  return stats;
+namespace {
+Status eval_linear(Backend& backend, std::span<float> out, const LinearWeight& w,
+                   std::span<const float> x) {
+  return eval_linear_weight(backend, out, w, x);
 }
-
+Status eval_embed(Backend& backend, std::span<float> out, const LinearWeight& emb,
+                  int32_t token_id) {
+  return eval_embed_weight(backend, out, emb, token_id);
+}
 }  // namespace
 
 Result<DenseTransformerModel> DenseTransformerModel::load(const ModelConfig& cfg,
@@ -402,15 +413,19 @@ Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, 
   return forward_token_impl(backend, token_id, pos, state, logits_out, true, cancel_flag, stats_cb);
 }
 
-Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token_id, int32_t pos,
-                                                 SequenceState& state, std::span<float> logits_out,
-                                                 bool compute_logits,
-                                                 const std::atomic<bool>* cancel_flag,
-                                                 const LayerStatsCallback& stats_cb) const {
+Status DenseTransformerModel::forward_embedding(Backend& backend,
+                                                std::span<const float> embedding, int32_t pos,
+                                                SequenceState& state, std::span<float> logits_out,
+                                                bool compute_logits,
+                                                const std::atomic<bool>* cancel_flag,
+                                                const LayerStatsCallback& stats_cb) const {
   if (pos < 0 || pos >= state.max_seq_len()) {
     return Status::err(ErrorCode::BoundsError, "Sequence position exceeds allocated KV context limit");
   }
-  if (static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
+  if (static_cast<int32_t>(embedding.size()) != cfg_.hidden_size) {
+    return Status::err(ErrorCode::BoundsError, "Embedding size mismatch with hidden_size");
+  }
+  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
     return Status::err(ErrorCode::BoundsError, "logits_out size mismatch with vocab_size");
   }
   if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -418,12 +433,13 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
   }
 
   ensure_scratch();
-  Status st = eval_embed(backend, scratch_.x, embed_tokens_, token_id);
-  if (!st) return st;
+  std::copy(embedding.begin(), embedding.end(), scratch_.x.begin());
   if (stats_cb) stats_cb(compute_stats(-1, scratch_.x));
 
   const int32_t seq_len = pos + 1;
   const size_t hd = static_cast<size_t>(cfg_.head_dim);
+  const int32_t rdim = effective_rope_dim(cfg_);
+  Status st;
 
   for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -475,17 +491,17 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
       }
     }
 
-    if (pos >= static_cast<int32_t>(rope_cs_table_.size() / static_cast<size_t>(cfg_.head_dim))) {
+    if (pos >= static_cast<int32_t>(rope_cs_table_.size() / static_cast<size_t>(rdim))) {
       const int32_t build_to =
           std::max({pos + 1, state.capacity(), std::min(cfg_.max_position_embeddings, 4096)});
       rope_cs_table_ = build_rope_cos_sin_table(cfg_, build_to);
     }
     const std::span<const float> cs_row(
-        rope_cs_table_.data() + static_cast<size_t>(pos) * static_cast<size_t>(cfg_.head_dim),
-        static_cast<size_t>(cfg_.head_dim));
-    st = backend.rope_inplace_cs(scratch_.q, cfg_.num_attention_heads, cfg_.head_dim, cs_row);
+        rope_cs_table_.data() + static_cast<size_t>(pos) * static_cast<size_t>(rdim),
+        static_cast<size_t>(rdim));
+    st = apply_partial_rope_inplace_cs(scratch_.q, cfg_.num_attention_heads, cfg_.head_dim, rdim, cs_row);
     if (!st) return st;
-    st = backend.rope_inplace_cs(scratch_.k, cfg_.num_key_value_heads, cfg_.head_dim, cs_row);
+    st = apply_partial_rope_inplace_cs(scratch_.k, cfg_.num_key_value_heads, cfg_.head_dim, rdim, cs_row);
     if (!st) return st;
 
     if (kv) {
@@ -543,6 +559,23 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
 
   state.set_seq_len(seq_len);
   return backend.synchronize();
+}
+
+Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token_id, int32_t pos,
+                                                 SequenceState& state, std::span<float> logits_out,
+                                                 bool compute_logits,
+                                                 const std::atomic<bool>* cancel_flag,
+                                                 const LayerStatsCallback& stats_cb) const {
+  if (pos < 0 || pos >= state.max_seq_len()) {
+    return Status::err(ErrorCode::BoundsError, "Sequence position exceeds allocated KV context limit");
+  }
+  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
+    return Status::err(ErrorCode::BoundsError, "logits_out size mismatch with vocab_size");
+  }
+  std::vector<float> emb(static_cast<size_t>(cfg_.hidden_size), 0.0f);
+  Status st = eval_embed(backend, emb, embed_tokens_, token_id);
+  if (!st) return st;
+  return forward_embedding(backend, emb, pos, state, logits_out, compute_logits, cancel_flag, stats_cb);
 }
 
 Status DenseTransformerModel::forward_sequence(Backend& backend, std::span<const int32_t> tokens,

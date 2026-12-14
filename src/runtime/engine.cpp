@@ -59,12 +59,18 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     if (!gf_res) return gf_res.status();
     auto cfg_res = ModelConfig::load_from_gguf(*gf_res.value());
     if (!cfg_res) return cfg_res.status();
-    auto model_res = DenseTransformerModel::load_from_gguf(cfg_res.value(), *gf_res.value());
-    if (!model_res) return model_res.status();
+    if (cfg_res.value().is_qwen35_hybrid()) {
+      auto q35_res = HybridTransformerModel::load_qwen35_gguf(cfg_res.value(), *gf_res.value());
+      if (!q35_res) return q35_res.status();
+      engine->hybrid_model_ = std::move(q35_res.value());
+    } else {
+      auto model_res = DenseTransformerModel::load_from_gguf(cfg_res.value(), *gf_res.value());
+      if (!model_res) return model_res.status();
+      engine->model_ = std::move(model_res.value());
+    }
 
     engine->gguf_ = std::move(gf_res.value());
     engine->config_ = std::move(cfg_res.value());
-    engine->model_ = std::move(model_res.value());
     if (auto tok_res = BpeTokenizer::load_from_gguf(*engine->gguf_); tok_res) {
       engine->tokenizer_ = std::move(tok_res.value());
     }
@@ -138,7 +144,9 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
   const bool kv_q8 = (options.kv_quant == QuantFormat::AQ8_0);
   const bool want_cuda =
       (options.device == DeviceSelection::Cuda) || (options.device == DeviceSelection::Auto);
-  if (want_cuda && !engine->hybrid_model_ && (engine->archive_ || engine->gguf_)) {
+  const bool allow_cuda =
+      !engine->hybrid_model_ || engine->config_.is_qwen35_hybrid();
+  if (want_cuda && allow_cuda && (engine->archive_ || engine->gguf_)) {
     auto cb = CudaBackend::create(0);
     if (cb) {
       auto runner = engine->archive_
@@ -189,7 +197,7 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
   if (cpu_kv_state_) cpu_kv_state_->set_seq_len(0);
 
   std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
-  if (cuda_runner_ && !layer_stats_out && !hybrid_model_) {
+  if (cuda_runner_ && !layer_stats_out) {
     if (static_cast<int32_t>(prompt_tokens.size()) > cuda_runner_->max_seq_len()) {
       return Status::err(ErrorCode::BoundsError, "Prompt exceeds CUDA runner context_limit");
     }
@@ -238,7 +246,9 @@ Result<GenerationResult> InferenceEngine::generate(
 
   const int32_t total_needed =
       static_cast<int32_t>(prompt_tokens.size()) + std::max(1, max_new_tokens);
-  const bool use_cuda = !hybrid_model_ && cuda_runner_ && total_needed <= cuda_runner_->max_seq_len();
+  const bool is_hybrid_q35 = config_.is_qwen35_hybrid();
+  const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35) &&
+                        total_needed <= cuda_runner_->max_seq_len();
   const int32_t ctx_cap = use_cuda ? cuda_runner_->max_seq_len()
                                    : std::max(options_.context_limit, total_needed);
 
@@ -255,7 +265,7 @@ Result<GenerationResult> InferenceEngine::generate(
       cpu_kv_state_->kv_quant() == options_.kv_quant;
 
   int32_t lcp = 0;
-  if (!hybrid_model_ && options_.enable_prefix_cache && !kv_tokens_.empty() &&
+  if (!hybrid_model_ && !is_hybrid_q35 && options_.enable_prefix_cache && !kv_tokens_.empty() &&
       prompt_tokens.size() > 1) {
     const int32_t cached_len =
         use_cuda ? cuda_runner_->seq_len() : (can_reuse_cpu_state ? cpu_kv_state_->seq_len() : 0);
@@ -314,25 +324,187 @@ Result<GenerationResult> InferenceEngine::generate(
   const auto t_prefill_done = std::chrono::steady_clock::now();
   res.prefill_ms =
       std::chrono::duration<double, std::milli>(t_prefill_done - t_start).count();
+  res.ttft_ms = res.prefill_ms;
   res.prefill_tok_per_sec =
       res.prefill_ms > 0.0 ? (static_cast<double>(prompt_tail.size()) / (res.prefill_ms / 1000.0)) : 0.0;
 
   std::vector<int32_t> history(prompt_tokens.begin(), prompt_tokens.end());
+  auto out_res = run_decode_loop(
+      std::move(res), std::move(history), std::move(logits), max_new_tokens, /*mrope_delta=*/0,
+      ctx_cap, use_cuda, active_cpu_state, sampling, on_token, cancel_flag, constraint);
+  if (!out_res) return out_res.status();
+
+  if (!hybrid_model_ && !is_hybrid_q35 && options_.enable_prefix_cache) {
+    const int32_t final_len = use_cuda ? cuda_runner_->seq_len() : active_cpu_state->seq_len();
+    std::vector<int32_t> full_hist = out_res.value().prompt_tokens;
+    full_hist.insert(full_hist.end(), out_res.value().generated_tokens.begin(),
+                     out_res.value().generated_tokens.end());
+    const size_t keep = std::min<size_t>(full_hist.size(),
+                                         static_cast<size_t>(std::max(0, final_len)));
+    full_hist.resize(keep);
+    kv_tokens_ = std::move(full_hist);
+  } else {
+    kv_tokens_.clear();
+  }
+  cache_guard.committed = true;
+  return out_res;
+}
+
+Result<GenerationResult> InferenceEngine::generate_multimodal(
+    const MultimodalInput& input, int32_t max_new_tokens, SamplingParams sampling,
+    const std::function<void(int32_t, std::string_view)>& on_token,
+    const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+  if (input.tokens.empty()) {
+    return Status::err(ErrorCode::InvalidArgument, "generate_multimodal requires non-empty tokens");
+  }
+  if (max_new_tokens < 0) {
+    return Status::err(ErrorCode::InvalidArgument, "max_new_tokens must be >= 0");
+  }
+
+  const size_t N = input.tokens.size();
+  const size_t H = static_cast<size_t>(config_.hidden_size);
+  std::vector<int32_t> span_at_tok(N, -1);
+  for (size_t si = 0; si < input.images.size(); ++si) {
+    const auto& sp = input.images[si];
+    if (sp.num_tokens <= 0 || sp.merged_h <= 0 || sp.merged_w <= 0 ||
+        sp.merged_h * sp.merged_w != sp.num_tokens ||
+        sp.token_offset + static_cast<size_t>(sp.num_tokens) > N ||
+        sp.embeddings.size() != static_cast<size_t>(sp.num_tokens) * H) {
+      return Status::err(ErrorCode::InvalidArgument, "Invalid MultimodalImageSpan dimensions");
+    }
+    for (int32_t k = 0; k < sp.num_tokens; ++k) {
+      if (span_at_tok[sp.token_offset + static_cast<size_t>(k)] >= 0) {
+        return Status::err(ErrorCode::InvalidArgument, "Overlapping MultimodalImageSpan");
+      }
+      span_at_tok[sp.token_offset + static_cast<size_t>(k)] = static_cast<int32_t>(si);
+    }
+  }
+
+  const int32_t total_needed = static_cast<int32_t>(N) + std::max(1, max_new_tokens);
+  const bool is_hybrid_q35 = config_.is_qwen35_hybrid();
+  const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35) &&
+                        total_needed <= cuda_runner_->max_seq_len();
+  const int32_t ctx_cap = use_cuda ? cuda_runner_->max_seq_len()
+                                   : std::max(options_.context_limit, total_needed);
+
+  kv_tokens_.clear();
+  std::unique_ptr<SequenceState> owned_state;
+  SequenceState* active_cpu_state = nullptr;
+  if (use_cuda) {
+    cuda_runner_->reset_kv();
+  } else if (hybrid_model_) {
+    auto state_res = hybrid_model_->create_state(ctx_cap);
+    if (!state_res) return state_res.status();
+    owned_state = std::make_unique<SequenceState>(std::move(state_res.value()));
+    active_cpu_state = owned_state.get();
+    memory_manager_.record_ram_state(active_cpu_state->total_byte_size());
+  } else {
+    auto state_res = SequenceState::create_kv(config_, ctx_cap, options_.kv_quant);
+    if (!state_res) return state_res.status();
+    cpu_kv_state_ = std::make_unique<SequenceState>(std::move(state_res.value()));
+    active_cpu_state = cpu_kv_state_.get();
+    memory_manager_.record_ram_state(active_cpu_state->total_byte_size());
+  }
+
+  GenerationResult res;
+  res.prompt_tokens = input.tokens;
+  res.device_name = use_cuda ? cuda_backend_->device_info().name : backend_->device_info().name;
+  std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
+
+  const auto t_start = std::chrono::steady_clock::now();
+  int32_t cur_mrope = 0;
+  size_t tok_i = 0;
+  while (tok_i < N) {
+    const int32_t sidx = span_at_tok[tok_i];
+    if (sidx >= 0) {
+      const auto& sp = input.images[static_cast<size_t>(sidx)];
+      for (int32_t r = 0; r < sp.merged_h; ++r) {
+        for (int32_t c = 0; c < sp.merged_w; ++c) {
+          const int32_t patch_idx = r * sp.merged_w + c;
+          const int32_t kv_pos = static_cast<int32_t>(sp.token_offset) + patch_idx;
+          const bool is_last = (static_cast<size_t>(kv_pos) + 1 == N);
+          std::span<const float> emb(sp.embeddings.data() + static_cast<size_t>(patch_idx) * H, H);
+          const int32_t pt = cur_mrope;
+          const int32_t ph = cur_mrope + r;
+          const int32_t pw = cur_mrope + c;
+          Status st;
+          if (use_cuda) {
+            st = cuda_runner_->forward_embedding(emb, kv_pos, pt, ph, pw, logits, is_last, cancel_flag);
+          } else if (hybrid_model_) {
+            st = hybrid_model_->forward_embedding(*backend_, emb, kv_pos, pt, ph, pw,
+                                                  *active_cpu_state, logits, is_last,
+                                                  scheduler_.get(), cancel_flag);
+          } else {
+            st = model_.forward_embedding(*backend_, emb, kv_pos, *active_cpu_state, logits,
+                                          is_last, cancel_flag);
+          }
+          if (!st) return st;
+        }
+      }
+      cur_mrope += std::max(sp.merged_h, sp.merged_w);
+      tok_i += static_cast<size_t>(sp.num_tokens);
+    } else {
+      const int32_t kv_pos = static_cast<int32_t>(tok_i);
+      const bool is_last = (tok_i + 1 == N);
+      Status st;
+      if (use_cuda) {
+        st = cuda_runner_->forward_token_pos(input.tokens[tok_i], kv_pos, cur_mrope, cur_mrope,
+                                             cur_mrope, logits, is_last, cancel_flag);
+      } else if (hybrid_model_) {
+        st = hybrid_model_->forward_token_pos(*backend_, input.tokens[tok_i], kv_pos, cur_mrope,
+                                              cur_mrope, cur_mrope, *active_cpu_state, logits,
+                                              is_last, scheduler_.get(), cancel_flag);
+      } else {
+        st = model_.forward_token(*backend_, input.tokens[tok_i], kv_pos, *active_cpu_state, logits,
+                                  cancel_flag);
+      }
+      if (!st) return st;
+      ++cur_mrope;
+      ++tok_i;
+    }
+  }
+
+  const auto t_prefill_done = std::chrono::steady_clock::now();
+  res.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_done - t_start).count();
+  res.ttft_ms = res.prefill_ms;
+  res.prefill_tok_per_sec =
+      res.prefill_ms > 0.0 ? (static_cast<double>(N) / (res.prefill_ms / 1000.0)) : 0.0;
+
+  const int32_t mrope_delta = cur_mrope - static_cast<int32_t>(N);
+  std::vector<int32_t> history = input.tokens;
+  return run_decode_loop(std::move(res), std::move(history), std::move(logits), max_new_tokens,
+                         mrope_delta, ctx_cap, use_cuda, active_cpu_state, sampling, on_token,
+                         cancel_flag, constraint);
+}
+
+Result<GenerationResult> InferenceEngine::run_decode_loop(
+    GenerationResult res, std::vector<int32_t> history, std::vector<float> logits,
+    int32_t max_new_tokens, int32_t mrope_delta, int32_t ctx_cap, bool use_cuda,
+    SequenceState* active_cpu_state, SamplingParams sampling,
+    const std::function<void(int32_t, std::string_view)>& on_token,
+    const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+  Sampler sampler(sampling);
   const auto t_decode_start = std::chrono::steady_clock::now();
 
-  auto forward_one = [&](int32_t tok, int32_t pos, std::span<float> out) -> Status {
-    if (use_cuda) return cuda_runner_->forward_token(tok, pos, out, cancel_flag);
-    if (hybrid_model_) {
-      return hybrid_model_->forward_token(*backend_, tok, pos, *active_cpu_state, out,
-                                          scheduler_.get(), cancel_flag);
+  auto forward_one = [&](int32_t tok, int32_t kv_pos, std::span<float> out) -> Status {
+    const int32_t mp = kv_pos + mrope_delta;
+    if (use_cuda) {
+      return cuda_runner_->forward_token_pos(tok, kv_pos, mp, mp, mp, out, true, cancel_flag);
     }
-    return model_.forward_token(*backend_, tok, pos, *active_cpu_state, out, cancel_flag);
+    if (hybrid_model_) {
+      return hybrid_model_->forward_token_pos(*backend_, tok, kv_pos, mp, mp, mp,
+                                              *active_cpu_state, out, true, scheduler_.get(),
+                                              cancel_flag);
+    }
+    return model_.forward_token(*backend_, tok, kv_pos, *active_cpu_state, out, cancel_flag);
   };
 
   auto emit_token = [&](int32_t tok) -> bool {
     if (res.generated_tokens.empty()) {
       const auto t_first = std::chrono::steady_clock::now();
-      res.ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
+      res.ttft_ms =
+          res.prefill_ms +
+          std::chrono::duration<double, std::milli>(t_first - t_decode_start).count();
     }
     res.generated_tokens.push_back(tok);
     history.push_back(tok);
@@ -347,9 +519,9 @@ Result<GenerationResult> InferenceEngine::generate(
   };
 
   int32_t generated_count = 0;
-  const bool spec_greedy = options_.enable_speculative && !hybrid_model_ &&
-                           constraint == nullptr && sampling.temperature <= 0.0f &&
-                           sampling.repeat_penalty == 1.0f;
+  const bool spec_greedy = (mrope_delta == 0) && options_.enable_speculative && !hybrid_model_ &&
+                           !config_.is_qwen35_hybrid() && constraint == nullptr &&
+                           sampling.temperature <= 0.0f && sampling.repeat_penalty == 1.0f;
 
   while (generated_count < max_new_tokens) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -370,7 +542,7 @@ Result<GenerationResult> InferenceEngine::generate(
           target_logits.push_back(logits);
           for (size_t di = 0; di < draft.size(); ++di) {
             std::vector<float> step_logits(static_cast<size_t>(config_.vocab_size), 0.0f);
-            st = forward_one(draft[di], cur_seq + static_cast<int32_t>(di), step_logits);
+            Status st = forward_one(draft[di], cur_seq + static_cast<int32_t>(di), step_logits);
             if (!st) return st;
             target_logits.push_back(std::move(step_logits));
           }
@@ -392,7 +564,7 @@ Result<GenerationResult> InferenceEngine::generate(
             }
           }
           if (hit_eos || generated_count >= max_new_tokens) break;
-          st = forward_one(ver.accepted_tokens.back(), rollback_len, logits);
+          Status st = forward_one(ver.accepted_tokens.back(), rollback_len, logits);
           if (!st) return st;
           continue;
         }
@@ -414,7 +586,7 @@ Result<GenerationResult> InferenceEngine::generate(
     }
 
     if (generated_count < max_new_tokens) {
-      st = forward_one(next_tok, cur_seq, logits);
+      Status st = forward_one(next_tok, cur_seq, logits);
       if (!st) return st;
     }
   }
@@ -422,7 +594,6 @@ Result<GenerationResult> InferenceEngine::generate(
   const auto t_decode_end = std::chrono::steady_clock::now();
   res.decode_ms =
       std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
-  if (res.ttft_ms == 0.0) res.ttft_ms = res.prefill_ms;
   res.decode_tok_per_sec =
       (res.decode_ms > 0.0 && !res.generated_tokens.empty())
           ? (static_cast<double>(res.generated_tokens.size()) / (res.decode_ms / 1000.0))
@@ -432,14 +603,6 @@ Result<GenerationResult> InferenceEngine::generate(
     auto dec = tokenizer_->decode(res.generated_tokens, true);
     if (dec) res.generated_text = std::move(dec.value());
   }
-  if (!hybrid_model_ && options_.enable_prefix_cache) {
-    const int32_t final_len = use_cuda ? cuda_runner_->seq_len() : active_cpu_state->seq_len();
-    const size_t keep = std::min<size_t>(history.size(), static_cast<size_t>(std::max(0, final_len)));
-    kv_tokens_.assign(history.begin(), history.begin() + static_cast<std::ptrdiff_t>(keep));
-  } else {
-    kv_tokens_.clear();
-  }
-  cache_guard.committed = true;
 
   res.memory_stats = memory_manager_.stats();
   if (scheduler_) res.scheduler_telemetry = scheduler_->telemetry();

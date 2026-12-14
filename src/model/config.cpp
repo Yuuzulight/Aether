@@ -20,6 +20,9 @@ Status ModelConfig::validate() const {
   if (head_dim <= 0 || (head_dim % 2) != 0) {
     return Status::err(ErrorCode::InvalidArgument, "head_dim must be positive and even");
   }
+  if (rope_dim < 0 || (rope_dim > 0 && (rope_dim > head_dim || (rope_dim % 2) != 0))) {
+    return Status::err(ErrorCode::InvalidArgument, "rope_dim must be 0 or even <= head_dim");
+  }
   if (rms_norm_eps <= 0.0 || rope_theta <= 0.0 || rope_scaling_factor <= 0.0) {
     return Status::err(ErrorCode::InvalidArgument,
                        "rms_norm_eps, rope_theta, and rope_scaling_factor must be positive");
@@ -197,6 +200,16 @@ Result<ModelConfig> ModelConfig::load_from_gguf(const GgufFile& gguf) {
   if (st) st = req_i("attention.head_count", cfg.num_attention_heads);
   if (!st) return st;
 
+  if (auto nextn = gguf.get_int(arch + ".nextn_predict_layers");
+      nextn && nextn.value() > 0 && nextn.value() < cfg.num_hidden_layers) {
+    cfg.num_hidden_layers -= static_cast<int32_t>(nextn.value());
+  }
+  while (cfg.num_hidden_layers > 1 &&
+         gguf.find_tensor("blk." + std::to_string(cfg.num_hidden_layers - 1) + ".attn_norm.weight") ==
+             nullptr) {
+    --cfg.num_hidden_layers;
+  }
+
   if (auto kvh = gguf.get_int(arch + ".attention.head_count_kv"); kvh) {
     cfg.num_key_value_heads = static_cast<int32_t>(kvh.value());
   } else {
@@ -269,6 +282,33 @@ Result<ModelConfig> ModelConfig::load_from_gguf(const GgufFile& gguf) {
   }
   cfg.tie_word_embeddings = (gguf.find_tensor("output.weight") == nullptr);
   cfg.attention_bias = (gguf.find_tensor("blk.0.attn_q.bias") != nullptr);
+
+  if (auto rd = gguf.get_int(arch + ".rope.dimension_count"); rd && rd.value() > 0) {
+    cfg.rope_dim = static_cast<int32_t>(rd.value());
+  }
+  if (auto secs = gguf.get_int_array(arch + ".rope.dimension_sections"); secs && !secs.value().empty()) {
+    for (size_t i = 0; i < std::min<size_t>(3, secs.value().size()); ++i) {
+      cfg.mrope_section.push_back(static_cast<int32_t>(secs.value()[i]));
+    }
+  }
+  if (auto fai = gguf.get_int(arch + ".full_attention_interval"); fai && fai.value() > 0) {
+    cfg.full_attention_interval = static_cast<int32_t>(fai.value());
+  }
+  if (auto ck = gguf.get_int(arch + ".ssm.conv_kernel"); ck && ck.value() > 0) {
+    cfg.ssm_conv_kernel = static_cast<int32_t>(ck.value());
+  }
+  if (auto ss = gguf.get_int(arch + ".ssm.state_size"); ss && ss.value() > 0) {
+    cfg.ssm_state_size = static_cast<int32_t>(ss.value());
+  }
+  if (auto gc = gguf.get_int(arch + ".ssm.group_count"); gc && gc.value() > 0) {
+    cfg.ssm_group_count = static_cast<int32_t>(gc.value());
+  }
+  if (auto tr = gguf.get_int(arch + ".ssm.time_step_rank"); tr && tr.value() > 0) {
+    cfg.ssm_time_step_rank = static_cast<int32_t>(tr.value());
+  }
+  if (auto isz = gguf.get_int(arch + ".ssm.inner_size"); isz && isz.value() > 0) {
+    cfg.ssm_inner_size = static_cast<int32_t>(isz.value());
+  }
 
   st = cfg.validate();
   if (!st) return st;

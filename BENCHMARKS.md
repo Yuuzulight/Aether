@@ -25,8 +25,8 @@
 
 | Suite | Command | Latest Result |
 | :--- | :--- | :--- |
-| C++ Unit, Format, CUDA, MoE, Memory, Scheduler, Quant, Backends, Vision & Reliability | `ctest --test-dir build -C Release --output-on-failure` | **39 / 39 passed** (`2.18 s`) |
-| Python Parity, Real Qwen3, GGUF Inspect, Prefix Cache & HTTP/SSE Server API | `pytest tests/python/ -v` | **9 / 9 passed** (`42.60 s`) |
+| C++ Unit, Format, CUDA, MoE, Memory, Scheduler, Quant, Backends, Vision & Reliability | `ctest --test-dir build -C Release --output-on-failure` | **49 / 49 passed** (`2.69 s`) |
+| Python Parity, Real Qwen3 / Qwen3.5 / mmproj, GGUF Inspect, Prefix Cache & HTTP/SSE Server API | `pytest tests/python/ -v` | **25 / 25 passed** (`183.91 s`, env-gated real-model tests included) |
 
 ---
 
@@ -123,6 +123,16 @@ Reproducible command: `powershell -ExecutionPolicy Bypass -File scripts/run_gpu_
 | `IQ4_XS` | `token_embd.weight` (`IQ4_XS`) | `7.45e-09` | `43.52` | **Exact match** |
 
 - **Constrained JSON / Schema / Tool-Call Decoding (`Qwen3-1.7B-Q4_K_M.gguf`, `151,936` vocab on RTX 5080 CUDA):** Unconstrained baseline `17.58 ms/tok` vs `response_format={"type":"json_schema"}` `17.60 ms/tok` = **`0.03 ms/tok` overhead**; valid `json_object`, typed `json_schema` (`{'city': 'Tokyo', 'days': 3, 'units': 'celsius'}`), and required `tool_choice` (`get_weather({'city': 'Osaka', 'unit': 'celsius'})`).
+
+### 4. Native `qwen35` Hybrid Architecture & Full `mmproj` Vision Execution (RTX 5080) `[MEASURED]`
+
+Clean-room CPU + CUDA PTX 7.5 JIT (`sm_120`) execution of `qwen35` hybrid GGUFs (3:1 Gated DeltaNet + gated GQA + partial RoPE / 3D M-RoPE) and GGUF CLIP/ViT + `qwen3vl_merger` multimodal projection, benchmarked offline against `llama.cpp` (`-ngl 99`, `--ctx 512`, `--temp 0`):
+
+| Model / Workload | Prompt / Gen Tokens | Aether Prefill (`tok/s`) | Aether TTFT (`ms`) | Aether Decode (`tok/s`) | Aether VRAM (`bytes`) | Reference `llama.cpp` (`prefill` / `decode tok/s`) | Greedy Parity |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `qwen3.5-2b.Q4_K_M.gguf` | `5` / `64` | `119.14` | `42.18` | `108.38` | `1,298,482,816` | `138.50` / `247.75` | **64 / 64 exact match** |
+| `Qwen3.5-4B-Q4_K_M.gguf` | `5` / `64` | `76.45` | `65.63` | `71.35` | `2,974,478,848` | `158.27` / `137.25` | **64 / 64 exact match** |
+| `Qwen3.5-4B-Q4_K_M.gguf` + `mmproj-Qwen3.5-4B-BF16.gguf` (`256x256` PNG -> `64` vision tokens) | `89` / `32` max (`--ctx 256`) | `78.96` | `1,127.55` *(ViT + prefill)* | `73.44` | `2,957,505,024` | `llama-mtmd-cli` output match | **Exact (`" red square"`)** |
 
 ---
 

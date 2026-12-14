@@ -92,7 +92,9 @@ void send_json_error(SOCKET sock, int status_code, std::string_view reason,
 }
 
 Result<std::string> extract_message_text_multimodal(const JsonValue& msg,
-                                                   const std::optional<VisionEncoder>& vision) {
+                                                   const std::optional<VisionEncoder>& vision,
+                                                   bool embed_vision_tokens = false,
+                                                   std::vector<VisionFeatures>* out_visions = nullptr) {
   const JsonValue* content = msg.get("content");
   if (!content) return std::string{};
   if (content->is_string()) return content->as_string();
@@ -104,7 +106,7 @@ Result<std::string> extract_message_text_multimodal(const JsonValue& msg,
       if (!type || !type->is_string()) continue;
       if (type->as_string() == "text") {
         if (const JsonValue* text = part.get("text"); text && text->is_string()) {
-          if (!combined.empty()) combined.push_back('\n');
+          if (!combined.empty() && combined.back() != '>') combined.push_back('\n');
           combined += text->as_string();
         }
       } else if (type->as_string() == "image_url") {
@@ -119,8 +121,17 @@ Result<std::string> extract_message_text_multimodal(const JsonValue& msg,
           if (vision) {
             auto f = vision->encode_image_url(url);
             if (!f) return f.status();
-            if (!combined.empty()) combined.push_back('\n');
-            combined += f.value().prompt_tag;
+            if (embed_vision_tokens && out_visions && f.value().num_patches > 0) {
+              combined += "<|vision_start|>";
+              for (int32_t p = 0; p < f.value().num_patches; ++p) {
+                combined += "<|image_pad|>";
+              }
+              combined += "<|vision_end|>";
+              out_visions->push_back(std::move(f.value()));
+            } else {
+              if (!combined.empty()) combined.push_back('\n');
+              combined += f.value().prompt_tag;
+            }
           } else {
             if (!combined.empty()) combined.push_back('\n');
             combined += "[vision: image attached without projector]";
@@ -1054,6 +1065,15 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     }
 
     // Build model-aware chat prompt (evaluating any attached multimodal image_url payloads cleanly).
+    const int32_t image_pad_id = engine_->tokenizer().find_token_id("<|image_pad|>");
+    const int32_t vision_start_id = engine_->tokenizer().find_token_id("<|vision_start|>");
+    const int32_t vision_end_id = engine_->tokenizer().find_token_id("<|vision_end|>");
+    const bool use_vit_embeds =
+        vision_ && vision_->is_full_vit() &&
+        vision_->projection_dim() == engine_->config().hidden_size &&
+        image_pad_id >= 0 && vision_start_id >= 0 && vision_end_id >= 0;
+
+    std::vector<VisionFeatures> attached_visions;
     std::vector<ChatMessage> chat_msgs;
     if (!extra_system.empty()) {
       chat_msgs.push_back(ChatMessage{"system", extra_system});
@@ -1062,7 +1082,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       if (!m.is_object()) continue;
       const auto* rv = m.get("role");
       const std::string role = (rv && rv->is_string()) ? rv->as_string() : "user";
-      auto cres = extract_message_text_multimodal(m, vision_);
+      auto cres = extract_message_text_multimodal(m, vision_, use_vit_embeds, &attached_visions);
       if (!cres) {
         send_json_error(sock, 400, "Bad Request", "invalid_request_error", cres.status().message);
         close_guard();
@@ -1080,6 +1100,28 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     }
     std::vector<int32_t> prompt_tokens = std::move(enc_res.value());
     if (prompt_tokens.empty()) prompt_tokens.push_back(0);
+
+    std::optional<MultimodalInput> mm_input;
+    if (!attached_visions.empty()) {
+      MultimodalInput mmi;
+      mmi.tokens = prompt_tokens;
+      size_t cursor = 0;
+      for (auto& vf : attached_visions) {
+        while (cursor < prompt_tokens.size() && prompt_tokens[cursor] != image_pad_id) {
+          ++cursor;
+        }
+        if (cursor + static_cast<size_t>(vf.num_patches) > prompt_tokens.size()) {
+          send_json_error(sock, 500, "Internal Server Error", "vision_error",
+                          "Failed to align image_pad tokens with encoded ViT features");
+          close_guard();
+          return;
+        }
+        mmi.images.push_back(MultimodalImageSpan{
+            cursor, vf.num_patches, vf.merged_h, vf.merged_w, std::move(vf.patch_embeddings)});
+        cursor += static_cast<size_t>(vf.num_patches);
+      }
+      mm_input = std::move(mmi);
+    }
 
     std::atomic<bool> cancel_flag{false};
     {
@@ -1164,8 +1206,12 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         }
       };
 
-      auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
-                                       active_constraint.get());
+      auto gen_res =
+          mm_input
+              ? engine_->generate_multimodal(*mm_input, max_tokens, sp, on_tok, &cancel_flag,
+                                             active_constraint.get())
+              : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
+                                  active_constraint.get());
       clear_cancel();
 
       if (disconnected) {
@@ -1235,8 +1281,12 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       }
     };
 
-    auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
-                                     active_constraint.get());
+    auto gen_res =
+        mm_input
+            ? engine_->generate_multimodal(*mm_input, max_tokens, sp, on_tok, &cancel_flag,
+                                           active_constraint.get())
+            : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
+                                active_constraint.get());
     clear_cancel();
 
     if (!gen_res && !(stop_hit && gen_res.status().code == ErrorCode::Cancelled)) {

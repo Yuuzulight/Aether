@@ -1,4 +1,5 @@
 #include "aether/model/hybrid_model.hpp"
+#include "aether/model/rope.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -46,10 +47,25 @@ HybridTransformerModel::HybridTransformerModel(HybridModelConfig cfg, TensorView
                                                TensorView final_norm, TensorView lm_head,
                                                std::vector<HybridLayerWeights> layers)
     : cfg_(std::move(cfg)),
+      embed_tokens_{embed_tokens, QuantFormat::None,
+                    embed_tokens.shape.size() >= 2 ? embed_tokens.shape[0] : 0,
+                    embed_tokens.shape.size() >= 2 ? embed_tokens.shape[1] : 0, 0, false},
+      final_norm_(std::move(final_norm)),
+      lm_head_{lm_head, QuantFormat::None,
+               lm_head.shape.size() >= 2 ? lm_head.shape[0] : 0,
+               lm_head.shape.size() >= 2 ? lm_head.shape[1] : 0, 0, false},
+      layers_(std::move(layers)),
+      rope_inv_freq_(compute_rope_inv_freq(cfg_.base)) {}
+
+HybridTransformerModel::HybridTransformerModel(HybridModelConfig cfg, LinearWeight embed_tokens,
+                                               TensorView final_norm, LinearWeight lm_head,
+                                               std::vector<HybridLayerWeights> layers)
+    : cfg_(std::move(cfg)),
       embed_tokens_(std::move(embed_tokens)),
       final_norm_(std::move(final_norm)),
       lm_head_(std::move(lm_head)),
-      layers_(std::move(layers)) {}
+      layers_(std::move(layers)),
+      rope_inv_freq_(compute_rope_inv_freq(cfg_.base)) {}
 
 Result<SequenceState> HybridTransformerModel::create_state(int32_t max_seq_len) const {
   if (max_seq_len <= 0) {
@@ -65,7 +81,8 @@ Result<SequenceState> HybridTransformerModel::create_state(int32_t max_seq_len) 
         break;
       case LayerAttentionKind::GatedDeltaNet:
         states.push_back(std::make_unique<RecurrentDeltaLayerState>(
-            cfg_.delta_num_heads, cfg_.delta_key_dim, cfg_.delta_val_dim));
+            cfg_.delta_num_heads, cfg_.delta_key_dim, cfg_.delta_val_dim,
+            cfg_.delta_conv_dim, cfg_.delta_conv_kernel));
         break;
       case LayerAttentionKind::QwenSparseAttention:
         states.push_back(std::make_unique<SparseIndexLayerState>(
@@ -80,23 +97,50 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
                                              SequenceState& state, std::span<float> logits_out,
                                              ExpertScheduler* scheduler,
                                              const std::atomic<bool>* cancel_flag) const {
-  if (pos < 0 || pos >= state.max_seq_len()) {
+  return forward_token_pos(backend, token_id, pos, pos, pos, pos, state, logits_out, true,
+                           scheduler, cancel_flag);
+}
+
+Status HybridTransformerModel::forward_token_pos(Backend& backend, int32_t token_id, int32_t kv_pos,
+                                                 int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                                                 SequenceState& state, std::span<float> logits_out,
+                                                 bool compute_logits, ExpertScheduler* scheduler,
+                                                 const std::atomic<bool>* cancel_flag) const {
+  std::vector<float> emb(static_cast<size_t>(cfg_.base.hidden_size));
+  Status st = eval_embed_weight(backend, emb, embed_tokens_, token_id);
+  if (!st) return st;
+  return forward_embedding(backend, emb, kv_pos, pos_t, pos_h, pos_w, state, logits_out,
+                           compute_logits, scheduler, cancel_flag);
+}
+
+Status HybridTransformerModel::forward_embedding(Backend& backend,
+                                                 std::span<const float> embedding, int32_t kv_pos,
+                                                 int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                                                 SequenceState& state, std::span<float> logits_out,
+                                                 bool compute_logits,
+                                                 ExpertScheduler* scheduler,
+                                                 const std::atomic<bool>* cancel_flag) const {
+  if (kv_pos < 0 || kv_pos >= state.max_seq_len()) {
     return Status::err(ErrorCode::BoundsError, "HybridTransformerModel pos out of bounds");
   }
-  if (static_cast<int32_t>(logits_out.size()) != cfg_.base.vocab_size) {
+  if (static_cast<int32_t>(embedding.size()) != cfg_.base.hidden_size) {
+    return Status::err(ErrorCode::BoundsError, "HybridTransformerModel embedding size mismatch");
+  }
+  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.base.vocab_size) {
     return Status::err(ErrorCode::BoundsError, "logits_out size mismatch");
   }
 
   const size_t H = static_cast<size_t>(cfg_.base.hidden_size);
-  std::vector<float> x(H), xb(H), attn_out(H), ffn_out(H);
-
-  Status st = backend.embed_lookup(x, embed_tokens_, token_id);
-  if (!st) return st;
+  std::vector<float> x(embedding.begin(), embedding.end()), xb(H), attn_out(H), ffn_out(H);
 
   const size_t hd = static_cast<size_t>(cfg_.base.head_dim);
   const size_t q_dim = static_cast<size_t>(cfg_.base.num_attention_heads) * hd;
   const size_t kv_dim = static_cast<size_t>(cfg_.base.num_key_value_heads) * hd;
   const size_t inter = static_cast<size_t>(cfg_.base.intermediate_size);
+  const int32_t rdim = effective_rope_dim(cfg_.base);
+  std::vector<float> cs_row(static_cast<size_t>(rdim));
+  build_mrope_cos_sin_row(cfg_.base, rope_inv_freq_, pos_t, pos_h, pos_w, cs_row);
+  Status st;
 
   for (size_t l = 0; l < layers_.size(); ++l) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -109,28 +153,72 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
     if (lw.attn_kind == LayerAttentionKind::GqaSoftmax) {
       KvCacheLayerState* kv = state.kv_layer(l);
       if (!kv) return Status::err(ErrorCode::InternalError, "Missing KvCacheLayerState");
-      std::vector<float> q(q_dim), k(kv_dim), v(kv_dim), a(q_dim);
-      if (st) st = backend.matvec(q, lw.gqa.q_proj.view, xb);
-      if (st) st = backend.matvec(k, lw.gqa.k_proj.view, xb);
-      if (st) st = backend.matvec(v, lw.gqa.v_proj.view, xb);
-      if (st) st = backend.rope_inplace(q, cfg_.base.num_attention_heads, cfg_.base.head_dim, pos, cfg_.base.rope_theta);
-      if (st) st = backend.rope_inplace(k, cfg_.base.num_key_value_heads, cfg_.base.head_dim, pos, cfg_.base.rope_theta);
+      std::vector<float> q(q_dim), k(kv_dim), v(kv_dim), a(q_dim), gate;
+      if (lw.is_qwen35_gated_attn) {
+        std::vector<float> q_gate(q_dim * 2);
+        st = eval_linear_weight(backend, q_gate, lw.gqa.q_proj, xb);
+        if (!st) return st;
+        gate.resize(q_dim);
+        for (int32_t h = 0; h < cfg_.base.num_attention_heads; ++h) {
+          const size_t src = static_cast<size_t>(h) * 2u * hd;
+          const size_t dst = static_cast<size_t>(h) * hd;
+          std::copy_n(q_gate.data() + src, hd, q.data() + dst);
+          std::copy_n(q_gate.data() + src + hd, hd, gate.data() + dst);
+        }
+      } else {
+        st = eval_linear_weight(backend, q, lw.gqa.q_proj, xb);
+      }
+      if (st) st = eval_linear_weight(backend, k, lw.gqa.k_proj, xb);
+      if (st) st = eval_linear_weight(backend, v, lw.gqa.v_proj, xb);
+      if (st && lw.gqa.q_norm) {
+        for (int32_t h = 0; h < cfg_.base.num_attention_heads; ++h) {
+          std::span<float> qh(q.data() + static_cast<size_t>(h) * hd, hd);
+          st = backend.rms_norm(qh, qh, *lw.gqa.q_norm, cfg_.base.rms_norm_eps);
+          if (!st) break;
+        }
+      }
+      if (st && lw.gqa.k_norm) {
+        for (int32_t h = 0; h < cfg_.base.num_key_value_heads; ++h) {
+          std::span<float> kh(k.data() + static_cast<size_t>(h) * hd, hd);
+          st = backend.rms_norm(kh, kh, *lw.gqa.k_norm, cfg_.base.rms_norm_eps);
+          if (!st) break;
+        }
+      }
+      if (st) {
+        st = apply_partial_rope_inplace_cs(q, cfg_.base.num_attention_heads, cfg_.base.head_dim,
+                                           rdim, cs_row);
+      }
+      if (st) {
+        st = apply_partial_rope_inplace_cs(k, cfg_.base.num_key_value_heads, cfg_.base.head_dim,
+                                           rdim, cs_row);
+      }
       if (!st) return st;
-      std::copy(k.begin(), k.end(), kv->k_at(pos));
-      std::copy(v.begin(), v.end(), kv->v_at(pos));
-      st = backend.gqa_attention(a, q, kv->k_span(pos + 1), kv->v_span(pos + 1),
+      std::copy(k.begin(), k.end(), kv->k_at(kv_pos));
+      std::copy(v.begin(), v.end(), kv->v_at(kv_pos));
+      st = backend.gqa_attention(a, q, kv->k_span(kv_pos + 1), kv->v_span(kv_pos + 1),
                                  cfg_.base.num_attention_heads, cfg_.base.num_key_value_heads,
-                                 cfg_.base.head_dim, pos + 1);
-      if (st) st = backend.matvec(attn_out, lw.gqa.o_proj.view, a);
+                                 cfg_.base.head_dim, kv_pos + 1);
+      if (st && lw.is_qwen35_gated_attn) {
+        for (size_t i = 0; i < q_dim; ++i) {
+          a[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+        }
+      }
+      if (st) st = eval_linear_weight(backend, attn_out, lw.gqa.o_proj, a);
     } else if (lw.attn_kind == LayerAttentionKind::GatedDeltaNet) {
       RecurrentDeltaLayerState* ds = state.delta_layer(l);
       if (!ds) return Status::err(ErrorCode::InternalError, "Missing RecurrentDeltaLayerState");
-      st = GatedDeltaNetBlock::forward(backend, lw.delta_net, *ds, xb, attn_out, cfg_.base.rms_norm_eps);
+      if (lw.qwen35_delta) {
+        st = Qwen35DeltaNetBlock::forward(backend, *lw.qwen35_delta, *ds, xb, attn_out,
+                                          cfg_.base.rms_norm_eps);
+      } else {
+        st = GatedDeltaNetBlock::forward(backend, lw.delta_net, *ds, xb, attn_out,
+                                         cfg_.base.rms_norm_eps);
+      }
     } else {
       SparseIndexLayerState* ss = state.sparse_layer(l);
       if (!ss) return Status::err(ErrorCode::InternalError, "Missing SparseIndexLayerState");
       st = QwenSparseAttentionBlock::forward(
-          backend, lw.qsa, *ss, xb, attn_out, pos, cfg_.base.num_attention_heads,
+          backend, lw.qsa, *ss, xb, attn_out, kv_pos, cfg_.base.num_attention_heads,
           cfg_.base.num_key_value_heads, cfg_.base.head_dim, cfg_.qsa_top_k_tokens,
           cfg_.qsa_local_window, cfg_.base.rope_theta);
     }
@@ -144,10 +232,10 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
 
     if (lw.ffn_kind == LayerFfnKind::DenseSwiGlu) {
       std::vector<float> gate(inter), up(inter), swi(inter);
-      st = backend.matvec(gate, lw.dense_ffn.gate_proj.view, xb);
-      if (st) st = backend.matvec(up, lw.dense_ffn.up_proj.view, xb);
+      st = eval_linear_weight(backend, gate, lw.dense_ffn.gate_proj, xb);
+      if (st) st = eval_linear_weight(backend, up, lw.dense_ffn.up_proj, xb);
       if (st) st = backend.swiglu(swi, gate, up);
-      if (st) st = backend.matvec(ffn_out, lw.dense_ffn.down_proj.view, swi);
+      if (st) st = eval_linear_weight(backend, ffn_out, lw.dense_ffn.down_proj, swi);
     } else {
       st = MoeLayer::forward(backend, static_cast<int32_t>(l), cfg_.moe, lw.moe_ffn,
                              xb, ffn_out, scheduler);
@@ -155,16 +243,13 @@ Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id,
     if (!st) return st;
     st = backend.add_inplace(x, ffn_out);
     if (!st) return st;
-
-    if (lw.ple) {
-      st = PerLayerEmbeddingBlock::apply(backend, *lw.ple, token_id, x);
-      if (!st) return st;
-    }
   }
 
-  st = backend.rms_norm(xb, x, final_norm_, cfg_.base.rms_norm_eps);
-  if (st) st = backend.matvec(logits_out, lm_head_, xb);
-  if (st) state.set_seq_len(pos + 1);
+  if (compute_logits) {
+    st = backend.rms_norm(xb, x, final_norm_, cfg_.base.rms_norm_eps);
+    if (st) st = eval_linear_weight(backend, logits_out, lm_head_, xb);
+  }
+  if (st) state.set_seq_len(kv_pos + 1);
   return st;
 }
 
@@ -177,9 +262,14 @@ Status HybridTransformerModel::forward_sequence(Backend& backend, std::span<cons
     return Status::err(ErrorCode::InvalidArgument, "Hybrid forward_sequence requires tokens");
   }
   const int32_t base_pos = state.seq_len();
+  std::vector<float> emb(static_cast<size_t>(cfg_.base.hidden_size));
   for (size_t i = 0; i < tokens.size(); ++i) {
-    Status st = forward_token(backend, tokens[i], base_pos + static_cast<int32_t>(i), state,
-                              final_logits_out, scheduler, cancel_flag);
+    const int32_t p = base_pos + static_cast<int32_t>(i);
+    const bool is_last = (i + 1 == tokens.size());
+    Status st = eval_embed_weight(backend, emb, embed_tokens_, tokens[i]);
+    if (!st) return st;
+    st = forward_embedding(backend, emb, p, p, p, p, state, final_logits_out, is_last,
+                           scheduler, cancel_flag);
     if (!st) return st;
   }
   return Status::ok();
@@ -284,6 +374,153 @@ Result<HybridTransformerModel> HybridTransformerModel::load_moe(const ModelConfi
     layers.push_back(std::move(lw));
   }
   return HybridTransformerModel(std::move(hcfg), emb.value(), fn.value(), head, std::move(layers));
+}
+
+Result<HybridTransformerModel> HybridTransformerModel::load_qwen35_gguf(const ModelConfig& cfg,
+                                                                        const GgufFile& gguf) {
+  Status cfg_ok = cfg.validate();
+  if (!cfg_ok) return cfg_ok;
+
+  auto emb_res = load_gguf_linear_2d(gguf, "token_embd.weight", cfg.vocab_size, cfg.hidden_size);
+  if (!emb_res) return emb_res.status();
+  auto fn_res = load_gguf_required_1d(gguf, "output_norm.weight", cfg.hidden_size);
+  if (!fn_res) return fn_res.status();
+
+  LinearWeight head;
+  if (gguf.find_tensor("output.weight")) {
+    auto hr = load_gguf_linear_2d(gguf, "output.weight", cfg.vocab_size, cfg.hidden_size);
+    if (!hr) return hr.status();
+    head = hr.value();
+  } else if (cfg.tie_word_embeddings) {
+    head = emb_res.value();
+  } else {
+    return Status::err(ErrorCode::BoundsError, "GGUF output.weight missing for untied qwen35 model");
+  }
+
+  const int32_t kh = cfg.ssm_group_count > 0 ? cfg.ssm_group_count : cfg.num_attention_heads;
+  const int32_t vh = cfg.ssm_time_step_rank > 0 ? cfg.ssm_time_step_rank : kh;
+  const int32_t dk = cfg.ssm_state_size > 0 ? cfg.ssm_state_size : 128;
+  const int32_t inner = cfg.ssm_inner_size > 0 ? cfg.ssm_inner_size : (vh * dk);
+  const int32_t dv = (vh > 0) ? (inner / vh) : dk;
+  const int32_t conv_k = cfg.ssm_conv_kernel > 0 ? cfg.ssm_conv_kernel : 4;
+  const int32_t key_dim = kh * dk;
+  const int32_t conv_dim = 2 * key_dim + inner;
+
+  if (kh <= 0 || vh <= 0 || dk <= 0 || dv <= 0 || (vh % kh) != 0 || (vh * dv) != inner) {
+    return Status::err(ErrorCode::InvalidArgument, "Invalid qwen35 SSM geometry in GGUF");
+  }
+
+  HybridModelConfig hcfg;
+  hcfg.base = cfg;
+  hcfg.delta_num_heads = vh;
+  hcfg.delta_num_k_heads = kh;
+  hcfg.delta_key_dim = dk;
+  hcfg.delta_val_dim = dv;
+  hcfg.delta_conv_kernel = conv_k;
+  hcfg.delta_conv_dim = conv_dim;
+
+  const int64_t q_dim = static_cast<int64_t>(cfg.num_attention_heads) * cfg.head_dim;
+  const int64_t kv_dim = static_cast<int64_t>(cfg.num_key_value_heads) * cfg.head_dim;
+
+  std::vector<HybridLayerWeights> layers;
+  layers.reserve(static_cast<size_t>(cfg.num_hidden_layers));
+  hcfg.layers.reserve(static_cast<size_t>(cfg.num_hidden_layers));
+
+  for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    HybridLayerWeights lw;
+
+    auto in_ln = load_gguf_required_1d(gguf, p + "attn_norm.weight", cfg.hidden_size);
+    if (!in_ln) return in_ln.status();
+    lw.input_layernorm = in_ln.value();
+
+    const std::string post_name =
+        gguf.find_tensor(p + "post_attention_norm.weight") ? (p + "post_attention_norm.weight")
+                                                           : (p + "ffn_norm.weight");
+    auto post_ln = load_gguf_required_1d(gguf, post_name, cfg.hidden_size);
+    if (!post_ln) return post_ln.status();
+    lw.post_attention_layernorm = post_ln.value();
+
+    if (gguf.find_tensor(p + "attn_qkv.weight") != nullptr) {
+      lw.attn_kind = LayerAttentionKind::GatedDeltaNet;
+      Qwen35DeltaNetWeights dw;
+      dw.num_k_heads = kh;
+      dw.num_v_heads = vh;
+      dw.head_k_dim = dk;
+      dw.head_v_dim = dv;
+      dw.conv_kernel = conv_k;
+
+      auto qkv_w = load_gguf_linear_2d(gguf, p + "attn_qkv.weight", conv_dim, cfg.hidden_size);
+      auto z_w = load_gguf_linear_2d(gguf, p + "attn_gate.weight", inner, cfg.hidden_size);
+      auto a_w = load_gguf_linear_2d(gguf, p + "ssm_alpha.weight", vh, cfg.hidden_size);
+      auto b_w = load_gguf_linear_2d(gguf, p + "ssm_beta.weight", vh, cfg.hidden_size);
+      auto out_w = load_gguf_linear_2d(gguf, p + "ssm_out.weight", cfg.hidden_size, inner);
+      auto conv_w = gguf.tensor_view(p + "ssm_conv1d.weight");
+      auto ssm_a = load_gguf_required_1d(gguf, p + "ssm_a", vh);
+      auto dt_b = load_gguf_required_1d(gguf, p + "ssm_dt.bias", vh);
+      auto sn = load_gguf_required_1d(gguf, p + "ssm_norm.weight", dv);
+      if (!qkv_w) return qkv_w.status();
+      if (!z_w) return z_w.status();
+      if (!a_w) return a_w.status();
+      if (!b_w) return b_w.status();
+      if (!out_w) return out_w.status();
+      if (!conv_w) return conv_w.status();
+      if (conv_w.value().shape.size() != 2 || conv_w.value().shape[0] != conv_dim ||
+          conv_w.value().shape[1] != conv_k) {
+        return Status::err(ErrorCode::BoundsError, "ssm_conv1d.weight shape mismatch in layer " + std::to_string(l));
+      }
+      if (!ssm_a) return ssm_a.status();
+      if (!dt_b) return dt_b.status();
+      if (!sn) return sn.status();
+      dw.qkv_proj = qkv_w.value();
+      dw.z_proj = z_w.value();
+      dw.alpha_proj = a_w.value();
+      dw.beta_proj = b_w.value();
+      dw.out_proj = out_w.value();
+      dw.conv1d_weight = conv_w.value();
+      dw.ssm_a = ssm_a.value();
+      dw.dt_bias = dt_b.value();
+      dw.out_norm = sn.value();
+      lw.qwen35_delta = std::move(dw);
+    } else {
+      lw.attn_kind = LayerAttentionKind::GqaSoftmax;
+      lw.is_qwen35_gated_attn = true;
+      auto qp = load_gguf_linear_2d(gguf, p + "attn_q.weight", q_dim * 2, cfg.hidden_size);
+      auto kp = load_gguf_linear_2d(gguf, p + "attn_k.weight", kv_dim, cfg.hidden_size);
+      auto vp = load_gguf_linear_2d(gguf, p + "attn_v.weight", kv_dim, cfg.hidden_size);
+      auto op = load_gguf_linear_2d(gguf, p + "attn_output.weight", cfg.hidden_size, q_dim);
+      auto qn = load_gguf_optional_1d(gguf, p + "attn_q_norm.weight", cfg.head_dim);
+      auto kn = load_gguf_optional_1d(gguf, p + "attn_k_norm.weight", cfg.head_dim);
+      if (!qp) return qp.status();
+      if (!kp) return kp.status();
+      if (!vp) return vp.status();
+      if (!op) return op.status();
+      if (!qn) return qn.status();
+      if (!kn) return kn.status();
+      lw.gqa.q_proj = qp.value();
+      lw.gqa.k_proj = kp.value();
+      lw.gqa.v_proj = vp.value();
+      lw.gqa.o_proj = op.value();
+      lw.gqa.q_norm = qn.value();
+      lw.gqa.k_norm = kn.value();
+    }
+
+    lw.ffn_kind = LayerFfnKind::DenseSwiGlu;
+    auto gp = load_gguf_linear_2d(gguf, p + "ffn_gate.weight", cfg.intermediate_size, cfg.hidden_size);
+    auto up = load_gguf_linear_2d(gguf, p + "ffn_up.weight", cfg.intermediate_size, cfg.hidden_size);
+    auto dp = load_gguf_linear_2d(gguf, p + "ffn_down.weight", cfg.hidden_size, cfg.intermediate_size);
+    if (!gp) return gp.status();
+    if (!up) return up.status();
+    if (!dp) return dp.status();
+    lw.dense_ffn.gate_proj = gp.value();
+    lw.dense_ffn.up_proj = up.value();
+    lw.dense_ffn.down_proj = dp.value();
+
+    hcfg.layers.push_back(HybridLayerSpec{lw.attn_kind, lw.ffn_kind, false});
+    layers.push_back(std::move(lw));
+  }
+
+  return HybridTransformerModel(std::move(hcfg), emb_res.value(), fn_res.value(), head, std::move(layers));
 }
 
 }  // namespace aether

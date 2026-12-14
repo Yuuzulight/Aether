@@ -8,6 +8,7 @@
 #include "aether/core/status.hpp"
 #include "aether/core/tensor.hpp"
 #include "aether/model/sequence_state.hpp"
+#include "aether/model/transformer.hpp"
 
 namespace aether {
 
@@ -26,6 +27,31 @@ struct GatedDeltaNetWeights {
 class GatedDeltaNetBlock {
  public:
   static Status forward(Backend& backend, const GatedDeltaNetWeights& w,
+                        RecurrentDeltaLayerState& state, std::span<const float> x,
+                        std::span<float> out, double rms_norm_eps = 1e-6);
+};
+
+// Qwen3.5 Gated DeltaNet weights matching GGUF quantized projections + Conv1D/SSM tensors.
+struct Qwen35DeltaNetWeights {
+  LinearWeight qkv_proj;    // [conv_dim, hidden_size]
+  LinearWeight z_proj;      // [v_dim, hidden_size]
+  LinearWeight alpha_proj;  // [num_v_heads, hidden_size]
+  LinearWeight beta_proj;   // [num_v_heads, hidden_size]
+  LinearWeight out_proj;    // [hidden_size, v_dim]
+  TensorView conv1d_weight; // [conv_dim, conv_kernel]
+  TensorView ssm_a;         // [num_v_heads] (-exp(A_log))
+  TensorView dt_bias;       // [num_v_heads]
+  TensorView out_norm;      // [head_v_dim]
+  int32_t num_k_heads = 0;
+  int32_t num_v_heads = 0;
+  int32_t head_k_dim = 0;
+  int32_t head_v_dim = 0;
+  int32_t conv_kernel = 4;
+};
+
+class Qwen35DeltaNetBlock {
+ public:
+  static Status forward(Backend& backend, const Qwen35DeltaNetWeights& w,
                         RecurrentDeltaLayerState& state, std::span<const float> x,
                         std::span<float> out, double rms_norm_eps = 1e-6);
 };

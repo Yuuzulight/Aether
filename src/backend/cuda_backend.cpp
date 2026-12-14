@@ -12,6 +12,7 @@
 
 #include "aether/backend/cuda_ptx.hpp"
 #include "aether/backend/cuda_ptx_batch.hpp"
+#include "aether/backend/cuda_ptx_hybrid.hpp"
 #include "aether/core/dtype.hpp"
 #include "aether/quant/formats.hpp"
 
@@ -63,6 +64,10 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (!batch_res) return batch_res.status();
   backend->batch_mod_ = batch_res.value();
 
+  auto hybrid_res = drv.load_ptx(kAetherCudaHybridPtx);
+  if (!hybrid_res) return hybrid_res.status();
+  backend->hybrid_mod_ = hybrid_res.value();
+
   auto load_fn = [&](CuFunction& dst, const char* name) -> Status {
     auto f = drv.get_function(backend->mod_, name);
     if (!f) return f.status();
@@ -71,6 +76,12 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   };
   auto load_batch_fn = [&](CuFunction& dst, const char* name) -> Status {
     auto f = drv.get_function(backend->batch_mod_, name);
+    if (!f) return f.status();
+    dst = f.value();
+    return Status::ok();
+  };
+  auto load_hybrid_fn = [&](CuFunction& dst, const char* name) -> Status {
+    auto f = drv.get_function(backend->hybrid_mod_, name);
     if (!f) return f.status();
     dst = f.value();
     return Status::ok();
@@ -110,6 +121,12 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_batch_fn(backend->fn_gemm_aq4_, "gemm_aq4_0_b8");
   if (st) st = load_batch_fn(backend->fn_gemm_q4k_, "gemm_gguf_q4_k_b8");
   if (st) st = load_batch_fn(backend->fn_gemm_q6k_, "gemm_gguf_q6_k_b8");
+  if (st) st = load_hybrid_fn(backend->fn_rope_partial_, "rope_partial_f32");
+  if (st) st = load_hybrid_fn(backend->fn_split_q_gate_, "split_q_gate_f32");
+  if (st) st = load_hybrid_fn(backend->fn_mul_sigmoid_, "mul_sigmoid_inplace_f32");
+  if (st) st = load_hybrid_fn(backend->fn_conv1d_silu_, "conv1d_silu_step_f32");
+  if (st) st = load_hybrid_fn(backend->fn_gated_delta_, "gated_delta_step_f32");
+  if (st) st = load_hybrid_fn(backend->fn_rmsnorm_silu_, "rmsnorm_silu_gate_f32");
   if (!st) return st;
 
   return backend;
@@ -118,6 +135,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
 CudaBackend::~CudaBackend() {
   auto& drv = CudaDriver::instance();
   if (ctx_) drv.set_current_context(ctx_);
+  if (hybrid_mod_) drv.unload_module(hybrid_mod_);
   if (batch_mod_) drv.unload_module(batch_mod_);
   if (mod_) drv.unload_module(mod_);
   if (stream_) drv.destroy_stream(stream_);
@@ -340,6 +358,50 @@ Status CudaBackend::launch_gqa_attention(CuDevicePtr d_out, CuDevicePtr d_q, CuD
                     &num_q_heads, &num_kv_heads, &head_dim, &seq_len, &scale};
   return CudaDriver::instance().launch_kernel(
       fn_gqa_f32_, num_q_heads, 1, 1, 128, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_rope_partial(CuDevicePtr d_vec, CuDevicePtr d_cs_row, uint32_t num_heads,
+                                        uint32_t head_dim, uint32_t rotary_dim) {
+  const uint32_t pairs = num_heads * (rotary_dim / 2);
+  void* params[] = {&d_vec, &d_cs_row, &num_heads, &head_dim, &rotary_dim};
+  return CudaDriver::instance().launch_kernel(
+      fn_rope_partial_, ceil_div(pairs, 256), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_split_q_gate(CuDevicePtr d_q, CuDevicePtr d_gate, CuDevicePtr d_q_gate,
+                                        uint32_t num_heads, uint32_t head_dim) {
+  const uint32_t total = num_heads * head_dim;
+  void* params[] = {&d_q, &d_gate, &d_q_gate, &num_heads, &head_dim};
+  return CudaDriver::instance().launch_kernel(
+      fn_split_q_gate_, ceil_div(total, 256), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_mul_sigmoid_inplace(CuDevicePtr d_dst, CuDevicePtr d_gate, uint32_t n) {
+  void* params[] = {&d_dst, &d_gate, &n};
+  return CudaDriver::instance().launch_kernel(
+      fn_mul_sigmoid_, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_conv1d_silu_step(CuDevicePtr d_qkv, CuDevicePtr d_state, CuDevicePtr d_w,
+                                            uint32_t conv_dim, uint32_t conv_kernel) {
+  void* params[] = {&d_qkv, &d_state, &d_w, &conv_dim, &conv_kernel};
+  return CudaDriver::instance().launch_kernel(
+      fn_conv1d_silu_, ceil_div(conv_dim, 256), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_gated_delta_step(CuDevicePtr d_out, CuDevicePtr d_s, CuDevicePtr d_qkv,
+                                            CuDevicePtr d_alpha, CuDevicePtr d_beta, CuDevicePtr d_ssma,
+                                            CuDevicePtr d_dt, uint32_t kh, uint32_t vh, uint32_t hd) {
+  void* params[] = {&d_out, &d_s, &d_qkv, &d_alpha, &d_beta, &d_ssma, &d_dt, &kh, &vh, &hd};
+  return CudaDriver::instance().launch_kernel(
+      fn_gated_delta_, vh, 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z, CuDevicePtr d_w,
+                                             uint32_t num_heads, uint32_t head_dim, double eps) {
+  void* params[] = {&d_out, &d_z, &d_w, &head_dim, &eps};
+  return CudaDriver::instance().launch_kernel(
+      fn_rmsnorm_silu_, num_heads, 1, 1, 256, 1, 1, 0, stream_, params);
 }
 
 Status CudaBackend::rms_norm(std::span<float> out, std::span<const float> x,
@@ -777,10 +839,44 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
   return GpuTensor{ptr_res.value(), dtype, qfmt, rows, cols, upload_bytes, out_ggml_type, is_gguf_quant};
 }
 
+Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor_f32(
+    const GgufFile& gguf, const std::string& name, bool required) {
+  const GgufTensorInfo* info = gguf.find_tensor(name);
+  if (!info) {
+    if (required) {
+      return Status::err(ErrorCode::BoundsError, "Missing GGUF tensor for CUDA F32 upload: " + name);
+    }
+    return GpuTensor{};
+  }
+  if (info->type == static_cast<uint32_t>(GgmlType::F32)) {
+    return upload_gguf_tensor(gguf, name, required);
+  }
+  auto tv = gguf.tensor_view(name);
+  if (!tv) return tv.status();
+  auto n_res = tv.value().numel();
+  if (!n_res) return n_res.status();
+  const size_t n = static_cast<size_t>(n_res.value());
+  std::vector<float> buf(n);
+  for (size_t i = 0; i < n; ++i) {
+    auto v = tv.value().at_f32(i);
+    if (!v) return v.status();
+    buf[i] = v.value();
+  }
+  const size_t bytes = n * sizeof(float);
+  auto ptr_res = backend_->upload_bytes(buf.data(), bytes);
+  if (!ptr_res) return ptr_res.status();
+  owned_allocs_.push_back(ptr_res.value());
+  total_vram_bytes_ += bytes;
+  const int64_t rows = info->dims.size() >= 2 ? info->dims[1] : (info->dims.size() == 1 ? info->dims[0] : 0);
+  const int64_t cols = info->dims.size() >= 2 ? info->dims[0] : 0;
+  return GpuTensor{ptr_res.value(), DType::F32, QuantFormat::None, rows, cols, bytes, 0, false};
+}
+
 Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg,
                                                  int32_t max_seq_len, uint64_t vram_budget_bytes) {
   auto& drv = CudaDriver::instance();
   auto alloc_tracked = [&](size_t bytes, CuDevicePtr& dst) -> Status {
+    if (bytes == 0) return Status::ok();
     if (vram_budget_bytes > 0 && total_vram_bytes_ + bytes > vram_budget_bytes) {
       return Status::err(ErrorCode::OutOfMemory, "VRAM budget exceeded during CudaModelRunner setup");
     }
@@ -791,6 +887,9 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
     total_vram_bytes_ += bytes;
     return Status::ok();
   };
+
+  rope_inv_freq_ = compute_rope_inv_freq(cfg);
+  const int32_t rdim = effective_rope_dim(cfg);
 
   // Precompute RoPE cos/sin table on host in double for exact parity (supports RoPE scaling + mscale)
   std::vector<float> rope_cs = build_rope_cos_sin_table(cfg, max_seq_len);
@@ -815,18 +914,34 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   const size_t scores_bytes =
       B * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(max_seq_len) * sizeof(float);
 
+  const size_t inner_bytes = static_cast<size_t>(delta_vh_) * static_cast<size_t>(delta_hd_) * sizeof(float);
+  const size_t attn_out_bytes = std::max(q_bytes, inner_bytes);
+
   Status st = alloc_tracked(h_bytes, d_x_);
   if (st) st = alloc_tracked(h_bytes, d_xb_);
   if (st) st = alloc_tracked(q_bytes, d_q_);
   if (st) st = alloc_tracked(kv_bytes, d_k_);
   if (st) st = alloc_tracked(kv_bytes, d_v_);
-  if (st) st = alloc_tracked(q_bytes, d_attn_out_);
+  if (st) st = alloc_tracked(attn_out_bytes, d_attn_out_);
   if (st) st = alloc_tracked(h_bytes, d_proj_out_);
   if (st) st = alloc_tracked(inter_bytes, d_gate_);
   if (st) st = alloc_tracked(inter_bytes, d_up_);
   if (st) st = alloc_tracked(inter_bytes, d_swi_);
   if (st) st = alloc_tracked(logits_bytes, d_logits_);
   if (st) st = alloc_tracked(scores_bytes, d_scores_);
+  if (st) st = alloc_tracked(static_cast<size_t>(rdim) * sizeof(float), d_mrope_cs_);
+
+  if (st && is_qwen35_hybrid_) {
+    const size_t qkv_b = static_cast<size_t>(delta_conv_dim_) * sizeof(float);
+    const size_t vh_b = static_cast<size_t>(delta_vh_) * sizeof(float);
+    const size_t q1_b = static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(float);
+    st = alloc_tracked(qkv_b, d_qkv_);
+    if (st) st = alloc_tracked(inner_bytes, d_z_);
+    if (st) st = alloc_tracked(vh_b, d_alpha_);
+    if (st) st = alloc_tracked(vh_b, d_beta_);
+    if (st) st = alloc_tracked(2u * q1_b, d_q_gate_);
+    if (st) st = alloc_tracked(q1_b, d_attn_gate_);
+  }
   return st;
 }
 
@@ -1002,53 +1117,116 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
       kv_quant_q8 ? (static_cast<size_t>(max_seq_len) * (kv_stride / 32) * 34)
                   : (static_cast<size_t>(max_seq_len) * kv_stride * sizeof(float));
 
+  runner->is_qwen35_hybrid_ = cfg.is_qwen35_hybrid();
+  if (runner->is_qwen35_hybrid_) {
+    const int32_t kh = cfg.ssm_group_count > 0 ? cfg.ssm_group_count : cfg.num_attention_heads;
+    const int32_t vh = cfg.ssm_time_step_rank > 0 ? cfg.ssm_time_step_rank : kh;
+    const int32_t dk = cfg.ssm_state_size > 0 ? cfg.ssm_state_size : 128;
+    const int32_t inner = cfg.ssm_inner_size > 0 ? cfg.ssm_inner_size : (vh * dk);
+    const int32_t dv = (vh > 0) ? (inner / vh) : dk;
+    const int32_t conv_k = cfg.ssm_conv_kernel > 0 ? cfg.ssm_conv_kernel : 4;
+    if (kh <= 0 || vh <= 0 || dk <= 0 || dk != dv || dk > 256 || (vh % kh) != 0 ||
+        (vh * dv) != inner) {
+      return Status::err(ErrorCode::InvalidArgument,
+                         "Unsupported qwen35 SSM geometry for CUDA runner");
+    }
+    runner->delta_kh_ = kh;
+    runner->delta_vh_ = vh;
+    runner->delta_hd_ = dk;
+    runner->delta_conv_k_ = conv_k;
+    runner->delta_conv_dim_ = 2 * kh * dk + inner;
+  }
+
   runner->layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
   for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     auto& gl = runner->layers_[static_cast<size_t>(l)];
     if (st) st = check_and_upload(p + "attn_norm.weight", true, gl.in_ln);
-    if (st) st = check_and_upload(p + "attn_q.weight", true, gl.q_proj);
-    if (st) st = check_and_upload(p + "attn_k.weight", true, gl.k_proj);
-    if (st) st = check_and_upload(p + "attn_v.weight", true, gl.v_proj);
-    if (st) st = check_and_upload(p + "attn_output.weight", true, gl.o_proj);
-    if (st) st = check_and_upload(p + "attn_q.bias", false, gl.q_bias);
-    if (st) st = check_and_upload(p + "attn_k.bias", false, gl.k_bias);
-    if (st) st = check_and_upload(p + "attn_v.bias", false, gl.v_bias);
-    if (st) st = check_and_upload(p + "attn_output.bias", false, gl.o_bias);
-    if (st) st = check_and_upload(p + "attn_q_norm.weight", false, gl.q_norm);
-    if (st) st = check_and_upload(p + "attn_k_norm.weight", false, gl.k_norm);
-    if (st) st = check_and_upload(p + "ffn_norm.weight", true, gl.post_ln);
+    const std::string post_name =
+        gguf.find_tensor(p + "post_attention_norm.weight") ? (p + "post_attention_norm.weight")
+                                                           : (p + "ffn_norm.weight");
+
+    if (runner->is_qwen35_hybrid_ && gguf.find_tensor(p + "attn_qkv.weight") != nullptr) {
+      gl.is_delta_net = true;
+      auto up_f32 = [&](const std::string& tname, GpuTensor& dst) -> Status {
+        auto r = runner->upload_gguf_tensor_f32(gguf, tname, true);
+        if (!r) return r.status();
+        dst = r.value();
+        return Status::ok();
+      };
+      if (st) st = check_and_upload(p + "attn_qkv.weight", true, gl.qkv_proj);
+      if (st) st = check_and_upload(p + "attn_gate.weight", true, gl.z_proj);
+      if (st) st = check_and_upload(p + "ssm_alpha.weight", true, gl.alpha_proj);
+      if (st) st = check_and_upload(p + "ssm_beta.weight", true, gl.beta_proj);
+      if (st) st = check_and_upload(p + "ssm_out.weight", true, gl.ssm_out);
+      if (st) st = up_f32(p + "ssm_conv1d.weight", gl.conv1d_w);
+      if (st) st = up_f32(p + "ssm_a", gl.ssm_a);
+      if (st) st = up_f32(p + "ssm_dt.bias", gl.dt_bias);
+      if (st) st = up_f32(p + "ssm_norm.weight", gl.ssm_norm);
+
+      gl.delta_s_bytes = static_cast<size_t>(runner->delta_vh_) *
+                         static_cast<size_t>(runner->delta_hd_) *
+                         static_cast<size_t>(runner->delta_hd_) * sizeof(float);
+      gl.conv_state_bytes = static_cast<size_t>(runner->delta_conv_dim_) *
+                            static_cast<size_t>(std::max(0, runner->delta_conv_k_ - 1)) *
+                            sizeof(float);
+      if (st) st = alloc_tracked(gl.delta_s_bytes, gl.delta_s);
+      if (st && gl.conv_state_bytes > 0) st = alloc_tracked(gl.conv_state_bytes, gl.conv_state);
+    } else {
+      gl.is_gated_attn = runner->is_qwen35_hybrid_;
+      if (st) st = check_and_upload(p + "attn_q.weight", true, gl.q_proj);
+      if (st) st = check_and_upload(p + "attn_k.weight", true, gl.k_proj);
+      if (st) st = check_and_upload(p + "attn_v.weight", true, gl.v_proj);
+      if (st) st = check_and_upload(p + "attn_output.weight", true, gl.o_proj);
+      if (st) st = check_and_upload(p + "attn_q.bias", false, gl.q_bias);
+      if (st) st = check_and_upload(p + "attn_k.bias", false, gl.k_bias);
+      if (st) st = check_and_upload(p + "attn_v.bias", false, gl.v_bias);
+      if (st) st = check_and_upload(p + "attn_output.bias", false, gl.o_bias);
+      if (st) st = check_and_upload(p + "attn_q_norm.weight", false, gl.q_norm);
+      if (st) st = check_and_upload(p + "attn_k_norm.weight", false, gl.k_norm);
+      if (st) st = alloc_tracked(kv_layer_bytes, gl.k_cache);
+      if (st) st = alloc_tracked(kv_layer_bytes, gl.v_cache);
+      if (st) runner->kv_bytes_ += 2ull * kv_layer_bytes;
+    }
+    if (st) st = check_and_upload(post_name, true, gl.post_ln);
     if (st) st = check_and_upload(p + "ffn_gate.weight", true, gl.gate_proj);
     if (st) st = check_and_upload(p + "ffn_up.weight", true, gl.up_proj);
     if (st) st = check_and_upload(p + "ffn_down.weight", true, gl.down_proj);
-    if (st) st = alloc_tracked(kv_layer_bytes, gl.k_cache);
-    if (st) st = alloc_tracked(kv_layer_bytes, gl.v_cache);
     if (!st) return st;
-    runner->kv_bytes_ += 2ull * kv_layer_bytes;
   }
 
   st = runner->allocate_runtime_buffers(backend, cfg, max_seq_len, vram_budget_bytes);
   if (!st) return st;
+  if (runner->is_qwen35_hybrid_) runner->reset_kv();
   return runner;
 }
 
-void CudaModelRunner::reset_kv() { seq_len_ = 0; }
+void CudaModelRunner::reset_kv() {
+  seq_len_ = 0;
+  if (!is_qwen35_hybrid_ || !backend_) return;
+  auto& drv = CudaDriver::instance();
+  drv.set_current_context(backend_->context());
+  drv.stream_synchronize(backend_->stream());
+  size_t max_bytes = 0;
+  for (const auto& gl : layers_) {
+    max_bytes = std::max(max_bytes, std::max(gl.delta_s_bytes, gl.conv_state_bytes));
+  }
+  if (max_bytes == 0) return;
+  std::vector<std::byte> zeros(max_bytes, std::byte{0});
+  for (const auto& gl : layers_) {
+    if (gl.delta_s && gl.delta_s_bytes > 0) {
+      drv.memcpy_htod(gl.delta_s, zeros.data(), gl.delta_s_bytes);
+    }
+    if (gl.conv_state && gl.conv_state_bytes > 0) {
+      drv.memcpy_htod(gl.conv_state, zeros.data(), gl.conv_state_bytes);
+    }
+  }
+}
 
-Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<float> logits_out,
-                                      const std::atomic<bool>* cancel_flag) {
-  if (pos < 0 || pos >= max_seq_len_) {
-    return Status::err(ErrorCode::BoundsError, "CUDA sequence position exceeds context limit");
-  }
-  if (token_id < 0 || token_id >= cfg_.vocab_size) {
-    return Status::err(ErrorCode::BoundsError, "Token ID out of range");
-  }
-  if (static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
-    return Status::err(ErrorCode::BoundsError, "logits_out size mismatch");
-  }
-  if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-    return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
-  }
-
+Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t pos_h,
+                                         int32_t pos_w, std::span<float> logits_out,
+                                         bool compute_logits,
+                                         const std::atomic<bool>* cancel_flag) {
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
 
@@ -1056,16 +1234,27 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
   const uint32_t QH = static_cast<uint32_t>(cfg_.num_attention_heads);
   const uint32_t KVH = static_cast<uint32_t>(cfg_.num_key_value_heads);
   const uint32_t HD = static_cast<uint32_t>(cfg_.head_dim);
+  const uint32_t RDIM = static_cast<uint32_t>(effective_rope_dim(cfg_));
   const uint32_t Q_DIM = QH * HD;
   const uint32_t KV_DIM = KVH * HD;
   const uint32_t INTER = static_cast<uint32_t>(cfg_.intermediate_size);
   const uint32_t VOCAB = static_cast<uint32_t>(cfg_.vocab_size);
-  const uint32_t seq_len = static_cast<uint32_t>(pos + 1);
+  const uint32_t seq_len = static_cast<uint32_t>(kv_pos + 1);
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
-  const CuDevicePtr cs_row =
-      d_rope_cs_ + static_cast<uint64_t>(pos) * static_cast<uint64_t>(HD) * sizeof(float);
   const uint64_t kv_pos_off =
-      static_cast<uint64_t>(pos) * static_cast<uint64_t>(KV_DIM) * sizeof(float);
+      static_cast<uint64_t>(kv_pos) * static_cast<uint64_t>(KV_DIM) * sizeof(float);
+
+  CuDevicePtr cs_row = 0;
+  if (pos_t == pos_h && pos_t == pos_w && pos_t >= 0 && pos_t < max_seq_len_) {
+    cs_row = d_rope_cs_ + static_cast<uint64_t>(pos_t) * static_cast<uint64_t>(RDIM) * sizeof(float);
+  } else {
+    std::vector<float> mrope_host(RDIM);
+    build_mrope_cos_sin_row(cfg_, rope_inv_freq_, pos_t, pos_h, pos_w, mrope_host);
+    Status mst = drv.stream_synchronize(backend_->stream());
+    if (mst) mst = drv.memcpy_htod(d_mrope_cs_, mrope_host.data(), mrope_host.size() * sizeof(float));
+    if (!mst) return mst;
+    cs_row = d_mrope_cs_;
+  }
 
   auto launch_linear = [&](CuDevicePtr dst, const GpuTensor& w, CuDevicePtr x_ptr,
                            uint32_t out_d, uint32_t in_d) -> Status {
@@ -1079,16 +1268,176 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
     return backend_->launch_matvec(dst, w.ptr, w.dtype, x_ptr, out_d, in_d);
   };
 
+  Status st = Status::ok();
+  const uint32_t inner_dim = static_cast<uint32_t>(delta_vh_ * delta_hd_);
+
+  for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
+    }
+    const auto& gl = layers_[static_cast<size_t>(l)];
+
+    st = backend_->launch_rms_norm(d_xb_, d_x_, gl.in_ln.ptr, gl.in_ln.dtype, 1, H, cfg_.rms_norm_eps);
+    if (!st) return st;
+
+    if (gl.is_delta_net) {
+      st = launch_linear(d_qkv_, gl.qkv_proj, d_xb_, static_cast<uint32_t>(delta_conv_dim_), H);
+      if (st) st = launch_linear(d_z_, gl.z_proj, d_xb_, inner_dim, H);
+      if (st) st = launch_linear(d_alpha_, gl.alpha_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
+      if (st) st = launch_linear(d_beta_, gl.beta_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
+      if (st) {
+        st = backend_->launch_conv1d_silu_step(d_qkv_, gl.conv_state, gl.conv1d_w.ptr,
+                                               static_cast<uint32_t>(delta_conv_dim_),
+                                               static_cast<uint32_t>(delta_conv_k_));
+      }
+      if (st) {
+        st = backend_->launch_gated_delta_step(
+            d_attn_out_, gl.delta_s, d_qkv_, d_alpha_, d_beta_, gl.ssm_a.ptr, gl.dt_bias.ptr,
+            static_cast<uint32_t>(delta_kh_), static_cast<uint32_t>(delta_vh_),
+            static_cast<uint32_t>(delta_hd_));
+      }
+      if (st) {
+        st = backend_->launch_rmsnorm_silu_gate(d_attn_out_, d_z_, gl.ssm_norm.ptr,
+                                                static_cast<uint32_t>(delta_vh_),
+                                                static_cast<uint32_t>(delta_hd_), cfg_.rms_norm_eps);
+      }
+      if (st) st = launch_linear(d_proj_out_, gl.ssm_out, d_attn_out_, H, inner_dim);
+    } else {
+      if (gl.is_gated_attn) {
+        st = launch_linear(d_q_gate_, gl.q_proj, d_xb_, Q_DIM * 2, H);
+        if (st) st = backend_->launch_split_q_gate(d_q_, d_attn_gate_, d_q_gate_, QH, HD);
+      } else {
+        st = launch_linear(d_q_, gl.q_proj, d_xb_, Q_DIM, H);
+      }
+      if (st) st = launch_linear(d_k_, gl.k_proj, d_xb_, KV_DIM, H);
+      if (st) st = launch_linear(d_v_, gl.v_proj, d_xb_, KV_DIM, H);
+      if (st && gl.q_bias.ptr && !gl.is_gated_attn) {
+        st = backend_->launch_add_bias_inplace(d_q_, gl.q_bias.ptr, gl.q_bias.dtype, Q_DIM);
+      }
+      if (st && gl.k_bias.ptr) st = backend_->launch_add_bias_inplace(d_k_, gl.k_bias.ptr, gl.k_bias.dtype, KV_DIM);
+      if (st && gl.v_bias.ptr) st = backend_->launch_add_bias_inplace(d_v_, gl.v_bias.ptr, gl.v_bias.dtype, KV_DIM);
+
+      if (st && gl.q_norm.ptr) {
+        st = backend_->launch_rms_norm(d_q_, d_q_, gl.q_norm.ptr, gl.q_norm.dtype, QH, HD, cfg_.rms_norm_eps);
+      }
+      if (st && gl.k_norm.ptr) {
+        st = backend_->launch_rms_norm(d_k_, d_k_, gl.k_norm.ptr, gl.k_norm.dtype, KVH, HD, cfg_.rms_norm_eps);
+      }
+
+      if (st) st = backend_->launch_rope_partial(d_q_, cs_row, QH, HD, RDIM);
+      if (st) st = backend_->launch_rope_partial(d_k_, cs_row, KVH, HD, RDIM);
+
+      if (kv_quant_q8_) {
+        if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(kv_pos), 1, KV_DIM, true);
+        if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, static_cast<uint32_t>(kv_pos), 1, KV_DIM, true);
+        if (st) {
+          st = backend_->launch_gqa_prefill(
+              d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
+              static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(kv_pos), 1,
+              QH, KVH, HD, scale, true);
+        }
+      } else {
+        if (st) st = drv.memcpy_dtod_async(gl.k_cache + kv_pos_off, d_k_, KV_DIM * sizeof(float), backend_->stream());
+        if (st) st = drv.memcpy_dtod_async(gl.v_cache + kv_pos_off, d_v_, KV_DIM * sizeof(float), backend_->stream());
+        if (st) {
+          st = backend_->launch_gqa_attention(
+              d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
+              static_cast<uint32_t>(max_seq_len_), QH, KVH, HD, seq_len, scale);
+        }
+      }
+      if (st && gl.is_gated_attn) {
+        st = backend_->launch_mul_sigmoid_inplace(d_attn_out_, d_attn_gate_, Q_DIM);
+      }
+      if (st) st = launch_linear(d_proj_out_, gl.o_proj, d_attn_out_, H, Q_DIM);
+      if (st && gl.o_bias.ptr) st = backend_->launch_add_bias_inplace(d_proj_out_, gl.o_bias.ptr, gl.o_bias.dtype, H);
+    }
+    if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
+
+    if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
+    if (st) st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
+    if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
+    if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, INTER);
+    if (st) st = launch_linear(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
+    if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
+    if (!st) return st;
+  }
+
+  if (compute_logits) {
+    st = backend_->launch_rms_norm(d_xb_, d_x_, final_norm_.ptr, final_norm_.dtype, 1, H, cfg_.rms_norm_eps);
+    if (st) st = launch_linear(d_logits_, lm_head_, d_xb_, VOCAB, H);
+    if (st) st = drv.stream_synchronize(backend_->stream());
+    if (st) st = drv.memcpy_dtoh(logits_out.data(), d_logits_, logits_out.size_bytes());
+  }
+  if (st) seq_len_ = kv_pos + 1;
+  return st;
+}
+
+Status CudaModelRunner::forward_embedding(std::span<const float> embedding, int32_t kv_pos,
+                                          int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                                          std::span<float> logits_out, bool compute_logits,
+                                          const std::atomic<bool>* cancel_flag) {
+  if (kv_pos < 0 || kv_pos >= max_seq_len_) {
+    return Status::err(ErrorCode::BoundsError, "CUDA sequence position exceeds context limit");
+  }
+  if (static_cast<int32_t>(embedding.size()) != cfg_.hidden_size) {
+    return Status::err(ErrorCode::BoundsError, "CUDA embedding size mismatch");
+  }
+  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
+    return Status::err(ErrorCode::BoundsError, "logits_out size mismatch");
+  }
+  if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+    return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
+  }
+  auto& drv = CudaDriver::instance();
+  drv.set_current_context(backend_->context());
+  Status st = drv.stream_synchronize(backend_->stream());
+  if (st) st = drv.memcpy_htod(d_x_, embedding.data(), embedding.size_bytes());
+  if (!st) return st;
+  return forward_x_device(kv_pos, pos_t, pos_h, pos_w, logits_out, compute_logits, cancel_flag);
+}
+
+Status CudaModelRunner::forward_token_impl(int32_t token_id, int32_t pos,
+                                           std::span<float> logits_out, bool compute_logits,
+                                           const std::atomic<bool>* cancel_flag) {
+  return forward_token_pos_impl(token_id, pos, pos, pos, pos, logits_out, compute_logits, cancel_flag);
+}
+
+Status CudaModelRunner::forward_token_pos(int32_t token_id, int32_t kv_pos, int32_t pos_t,
+                                          int32_t pos_h, int32_t pos_w,
+                                          std::span<float> logits_out, bool compute_logits,
+                                          const std::atomic<bool>* cancel_flag) {
+  return forward_token_pos_impl(token_id, kv_pos, pos_t, pos_h, pos_w, logits_out, compute_logits,
+                                cancel_flag);
+}
+
+Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos, int32_t pos_t,
+                                               int32_t pos_h, int32_t pos_w,
+                                               std::span<float> logits_out, bool compute_logits,
+                                               const std::atomic<bool>* cancel_flag) {
+  if (kv_pos < 0 || kv_pos >= max_seq_len_) {
+    return Status::err(ErrorCode::BoundsError, "CUDA sequence position exceeds context limit");
+  }
+  if (token_id < 0 || token_id >= cfg_.vocab_size) {
+    return Status::err(ErrorCode::BoundsError, "Token ID out of range");
+  }
+  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
+    return Status::err(ErrorCode::BoundsError, "logits_out size mismatch");
+  }
+  if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+    return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
+  }
+
+  auto& drv = CudaDriver::instance();
+  drv.set_current_context(backend_->context());
+  const uint32_t H = static_cast<uint32_t>(cfg_.hidden_size);
   Status st;
   if (host_embed_is_gguf_quant_) {
-    const size_t row_bytes =
-        host_embed_view_.byte_size / static_cast<size_t>(cfg_.vocab_size);
+    const size_t row_bytes = host_embed_view_.byte_size / static_cast<size_t>(cfg_.vocab_size);
     std::vector<float> emb_row(H);
     const size_t off = static_cast<size_t>(token_id) * row_bytes;
     st = gguf_dequantize_row(
         host_embed_ggml_type_,
         std::span<const std::byte>(host_embed_view_.data + off, row_bytes), emb_row);
-    // Sync non-blocking compute stream before legacy default-stream HtoD into shared d_x_
     if (st) st = drv.stream_synchronize(backend_->stream());
     if (st) st = drv.memcpy_htod(d_x_, emb_row.data(), H * sizeof(float));
   } else if (host_embed_qfmt_ != QuantFormat::None) {
@@ -1106,68 +1455,12 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
         d_x_, embed_tokens_.ptr, embed_tokens_.dtype, static_cast<uint32_t>(token_id), H);
   }
   if (!st) return st;
+  return forward_x_device(kv_pos, pos_t, pos_h, pos_w, logits_out, compute_logits, cancel_flag);
+}
 
-  for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
-    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-      return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
-    }
-    const auto& gl = layers_[static_cast<size_t>(l)];
-
-    st = backend_->launch_rms_norm(d_xb_, d_x_, gl.in_ln.ptr, gl.in_ln.dtype, 1, H, cfg_.rms_norm_eps);
-    if (st) st = launch_linear(d_q_, gl.q_proj, d_xb_, Q_DIM, H);
-    if (st) st = launch_linear(d_k_, gl.k_proj, d_xb_, KV_DIM, H);
-    if (st) st = launch_linear(d_v_, gl.v_proj, d_xb_, KV_DIM, H);
-    if (st && gl.q_bias.ptr) st = backend_->launch_add_bias_inplace(d_q_, gl.q_bias.ptr, gl.q_bias.dtype, Q_DIM);
-    if (st && gl.k_bias.ptr) st = backend_->launch_add_bias_inplace(d_k_, gl.k_bias.ptr, gl.k_bias.dtype, KV_DIM);
-    if (st && gl.v_bias.ptr) st = backend_->launch_add_bias_inplace(d_v_, gl.v_bias.ptr, gl.v_bias.dtype, KV_DIM);
-
-    if (st && gl.q_norm.ptr) {
-      st = backend_->launch_rms_norm(d_q_, d_q_, gl.q_norm.ptr, gl.q_norm.dtype, QH, HD, cfg_.rms_norm_eps);
-    }
-    if (st && gl.k_norm.ptr) {
-      st = backend_->launch_rms_norm(d_k_, d_k_, gl.k_norm.ptr, gl.k_norm.dtype, KVH, HD, cfg_.rms_norm_eps);
-    }
-
-    if (st) st = backend_->launch_rope_inplace(d_q_, cs_row, QH, HD);
-    if (st) st = backend_->launch_rope_inplace(d_k_, cs_row, KVH, HD);
-
-    if (kv_quant_q8_) {
-      if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(pos), 1, KV_DIM, true);
-      if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, static_cast<uint32_t>(pos), 1, KV_DIM, true);
-      if (st) {
-        st = backend_->launch_gqa_prefill(
-            d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
-            static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(pos), 1,
-            QH, KVH, HD, scale, true);
-      }
-    } else {
-      if (st) st = drv.memcpy_dtod_async(gl.k_cache + kv_pos_off, d_k_, KV_DIM * sizeof(float), backend_->stream());
-      if (st) st = drv.memcpy_dtod_async(gl.v_cache + kv_pos_off, d_v_, KV_DIM * sizeof(float), backend_->stream());
-      if (st) {
-        st = backend_->launch_gqa_attention(
-            d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
-            static_cast<uint32_t>(max_seq_len_), QH, KVH, HD, seq_len, scale);
-      }
-    }
-    if (st) st = launch_linear(d_proj_out_, gl.o_proj, d_attn_out_, H, Q_DIM);
-    if (st && gl.o_bias.ptr) st = backend_->launch_add_bias_inplace(d_proj_out_, gl.o_bias.ptr, gl.o_bias.dtype, H);
-    if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
-
-    if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
-    if (st) st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
-    if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
-    if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, INTER);
-    if (st) st = launch_linear(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
-    if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
-    if (!st) return st;
-  }
-
-  st = backend_->launch_rms_norm(d_xb_, d_x_, final_norm_.ptr, final_norm_.dtype, 1, H, cfg_.rms_norm_eps);
-  if (st) st = launch_linear(d_logits_, lm_head_, d_xb_, VOCAB, H);
-  if (st) st = drv.stream_synchronize(backend_->stream());
-  if (st) st = drv.memcpy_dtoh(logits_out.data(), d_logits_, logits_out.size_bytes());
-  if (st) seq_len_ = pos + 1;
-  return st;
+Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<float> logits_out,
+                                      const std::atomic<bool>* cancel_flag) {
+  return forward_token_impl(token_id, pos, logits_out, true, cancel_flag);
 }
 
 Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, int32_t base_pos,
@@ -1322,6 +1615,16 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
   if (tokens.empty()) return Status::err(ErrorCode::InvalidArgument, "Empty token span");
   if (tokens.size() == 1) {
     return forward_token(tokens[0], seq_len_, final_logits_out, cancel_flag);
+  }
+  if (is_qwen35_hybrid_) {
+    const int32_t base_pos = seq_len_;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const bool is_last = (i + 1 == tokens.size());
+      Status st = forward_token_impl(tokens[i], base_pos + static_cast<int32_t>(i),
+                                     final_logits_out, is_last, cancel_flag);
+      if (!st) return st;
+    }
+    return Status::ok();
   }
   size_t offset = 0;
   while (offset < tokens.size()) {

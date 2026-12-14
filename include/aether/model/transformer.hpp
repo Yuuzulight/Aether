@@ -56,6 +56,17 @@ struct FfnBlockWeights {
   LinearWeight down_proj;
 };
 
+// Shared quantized/dense linear and embedding evaluation helpers for dense and hybrid models.
+Status eval_linear_weight(Backend& backend, std::span<float> out, const LinearWeight& w,
+                          std::span<const float> x);
+Status eval_embed_weight(Backend& backend, std::span<float> out, const LinearWeight& emb,
+                         int32_t token_id);
+Result<LinearWeight> load_gguf_linear_2d(const GgufFile& gguf, const std::string& name,
+                                         int64_t rows, int64_t cols);
+Result<TensorView> load_gguf_required_1d(const GgufFile& gguf, const std::string& name, int64_t len);
+Result<std::optional<TensorView>> load_gguf_optional_1d(const GgufFile& gguf,
+                                                        const std::string& name, int64_t len);
+
 struct TransformerLayerWeights {
   TensorView input_layernorm;
   AttentionBlockWeights attn;
@@ -75,6 +86,12 @@ class DenseTransformerModel {
                        std::span<float> logits_out,
                        const std::atomic<bool>* cancel_flag = nullptr,
                        const LayerStatsCallback& stats_cb = nullptr) const;
+
+  Status forward_embedding(Backend& backend, std::span<const float> embedding, int32_t pos,
+                           SequenceState& state, std::span<float> logits_out,
+                           bool compute_logits = true,
+                           const std::atomic<bool>* cancel_flag = nullptr,
+                           const LayerStatsCallback& stats_cb = nullptr) const;
 
   Status forward_sequence(Backend& backend, std::span<const int32_t> tokens, SequenceState& state,
                           std::span<float> final_logits_out,

@@ -23,7 +23,9 @@
 #include "aether/quant/compiler.hpp"
 #include "aether/runtime/engine.hpp"
 #include "aether/scheduler/schedulers.hpp"
+#include "aether/server/chat_template.hpp"
 #include "aether/server/http_server.hpp"
+#include "aether/vision/vision_encoder.hpp"
 
 namespace {
 
@@ -66,7 +68,7 @@ void print_usage() {
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
                "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
                "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
-               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--no-prefix-cache] [--json]\n";
+               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--speculative] [--speculative-draft 4] [--no-prefix-cache] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -535,6 +537,8 @@ int main(int argc, char** argv) {
   bool enable_speculative = false;
   int32_t speculative_draft_tokens = 4;
   bool enable_prefix_cache = true;
+  std::filesystem::path vision_model_path;
+  std::filesystem::path image_path;
 
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -565,6 +569,8 @@ int main(int argc, char** argv) {
     else if (arg == "--nvme-budget-mb") nvme_budget_mb = std::stoull(next_val("--nvme-budget-mb"));
     else if (arg == "--scheduler") scheduler_policy = next_val("--scheduler");
     else if (arg == "--kv-quant") kv_quant_str = next_val("--kv-quant");
+    else if (arg == "--vision-model") vision_model_path = next_val("--vision-model");
+    else if (arg == "--image") image_path = next_val("--image");
     else if (arg == "--speculative") enable_speculative = true;
     else if (arg == "--speculative-draft") speculative_draft_tokens = std::stoi(next_val("--speculative-draft"));
     else if (arg == "--no-prefix-cache") enable_prefix_cache = false;
@@ -625,6 +631,74 @@ int main(int argc, char** argv) {
   } else {
     std::cerr << "Either --prompt or --tokens must be provided\n";
     return 1;
+  }
+
+  std::optional<aether::VisionEncoder> cli_vision;
+  std::optional<aether::MultimodalInput> cli_mm_input;
+  if (!vision_model_path.empty() || !image_path.empty()) {
+    if (vision_model_path.empty() || image_path.empty()) {
+      std::cerr << "Both --vision-model and --image are required for multimodal generation\n";
+      return 1;
+    }
+    auto vres = aether::VisionEncoder::load(vision_model_path);
+    if (!vres) {
+      std::cerr << vres.status().to_string() << "\n";
+      return 1;
+    }
+    cli_vision = std::move(vres.value());
+    std::ifstream imf(image_path, std::ios::binary | std::ios::ate);
+    if (!imf) {
+      std::cerr << "Failed to open image: " << image_path.string() << "\n";
+      return 1;
+    }
+    const auto sz = imf.tellg();
+    imf.seekg(0, std::ios::beg);
+    std::vector<uint8_t> raw_img(static_cast<size_t>(sz));
+    if (sz > 0 && !imf.read(reinterpret_cast<char*>(raw_img.data()), sz)) {
+      std::cerr << "Failed to read image bytes\n";
+      return 1;
+    }
+    auto dec_res = aether::decode_image_bytes(raw_img);
+    if (!dec_res) {
+      std::cerr << dec_res.status().to_string() << "\n";
+      return 1;
+    }
+    auto feat_res = cli_vision->encode_image(dec_res.value());
+    if (!feat_res) {
+      std::cerr << feat_res.status().to_string() << "\n";
+      return 1;
+    }
+    auto& vf = feat_res.value();
+    const int32_t pad_id = engine.has_tokenizer() ? engine.tokenizer().find_token_id("<|image_pad|>") : -1;
+    if (engine.has_tokenizer() && cli_vision->is_full_vit() &&
+        cli_vision->projection_dim() == engine.config().hidden_size && pad_id >= 0) {
+      std::string user_text = "<|vision_start|>";
+      for (int32_t p = 0; p < vf.num_patches; ++p) user_text += "<|image_pad|>";
+      user_text += "<|vision_end|>";
+      user_text += prompt;
+      const auto family = aether::detect_chat_template(
+          engine.chat_template_raw(), engine.config().model_type);
+      const std::string formatted = aether::format_chat_prompt(
+          family, {aether::ChatMessage{"user", user_text}}, true);
+      auto enc = engine.tokenizer().encode(formatted);
+      if (!enc) {
+        std::cerr << enc.status().to_string() << "\n";
+        return 1;
+      }
+      input_tokens = std::move(enc.value());
+      auto it = std::find(input_tokens.begin(), input_tokens.end(), pad_id);
+      if (it == input_tokens.end() ||
+          std::distance(it, input_tokens.end()) < vf.num_patches) {
+        std::cerr << "Failed to locate image_pad token span in formatted prompt\n";
+        return 1;
+      }
+      aether::MultimodalInput mmi;
+      mmi.tokens = input_tokens;
+      mmi.images.push_back(aether::MultimodalImageSpan{
+          static_cast<size_t>(std::distance(input_tokens.begin(), it)),
+          vf.num_patches, vf.merged_h, vf.merged_w, std::move(vf.patch_embeddings)});
+      cli_mm_input = std::move(mmi);
+    }
   }
 
   if (cmd == "forward") {
@@ -697,13 +771,16 @@ int main(int argc, char** argv) {
     sp.repeat_penalty = repeat_penalty;
     sp.seed = seed;
 
-    auto gen_res = engine.generate(input_tokens, max_tokens, sp,
-                                   as_json ? nullptr
-                                           : std::function<void(int32_t, std::string_view)>(
-                                                 [](int32_t id, std::string_view piece) {
-                                                   if (!piece.empty()) std::cout << piece << std::flush;
-                                                   else std::cout << "[" << id << "]" << std::flush;
-                                                 }));
+    auto on_tok_cb = as_json ? nullptr
+                             : std::function<void(int32_t, std::string_view)>(
+                                   [](int32_t id, std::string_view piece) {
+                                     if (!piece.empty()) std::cout << piece << std::flush;
+                                     else std::cout << "[" << id << "]" << std::flush;
+                                   });
+    auto gen_res =
+        cli_mm_input
+            ? engine.generate_multimodal(*cli_mm_input, max_tokens, sp, on_tok_cb)
+            : engine.generate(input_tokens, max_tokens, sp, on_tok_cb);
     if (!gen_res) {
       std::cerr << gen_res.status().to_string() << "\n";
       return 1;

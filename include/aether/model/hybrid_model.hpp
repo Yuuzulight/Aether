@@ -42,8 +42,11 @@ struct HybridModelConfig {
   MoeConfig moe;
   // Gated DeltaNet geometry
   int32_t delta_num_heads = 8;
+  int32_t delta_num_k_heads = 0;
   int32_t delta_key_dim = 64;
   int32_t delta_val_dim = 64;
+  int32_t delta_conv_kernel = 4;
+  int32_t delta_conv_dim = 0;
   // Qwen Sparse Attention (QSA) geometry
   int32_t qsa_index_dim = 32;
   int32_t qsa_top_k_tokens = 64;
@@ -60,8 +63,10 @@ struct HybridLayerWeights {
   TensorView post_attention_layernorm;
 
   LayerAttentionKind attn_kind = LayerAttentionKind::GqaSoftmax;
+  bool is_qwen35_gated_attn = false;
   AttentionBlockWeights gqa;
   GatedDeltaNetWeights delta_net;
+  std::optional<Qwen35DeltaNetWeights> qwen35_delta;
   QwenSparseAttentionWeights qsa;
 
   LayerFfnKind ffn_kind = LayerFfnKind::DenseSwiGlu;
@@ -75,15 +80,29 @@ class HybridTransformerModel {
  public:
   HybridTransformerModel(HybridModelConfig cfg, TensorView embed_tokens, TensorView final_norm,
                          TensorView lm_head, std::vector<HybridLayerWeights> layers);
+  HybridTransformerModel(HybridModelConfig cfg, LinearWeight embed_tokens, TensorView final_norm,
+                         LinearWeight lm_head, std::vector<HybridLayerWeights> layers);
 
   static Result<HybridTransformerModel> load_moe(const ModelConfig& cfg,
                                                  SafetensorsArchive& archive);
+  static Result<HybridTransformerModel> load_qwen35_gguf(const ModelConfig& cfg,
+                                                         const GgufFile& gguf);
 
   Result<SequenceState> create_state(int32_t max_seq_len) const;
 
   Status forward_token(Backend& backend, int32_t token_id, int32_t pos, SequenceState& state,
                        std::span<float> logits_out, ExpertScheduler* scheduler = nullptr,
                        const std::atomic<bool>* cancel_flag = nullptr) const;
+  Status forward_token_pos(Backend& backend, int32_t token_id, int32_t kv_pos, int32_t pos_t,
+                           int32_t pos_h, int32_t pos_w, SequenceState& state,
+                           std::span<float> logits_out, bool compute_logits = true,
+                           ExpertScheduler* scheduler = nullptr,
+                           const std::atomic<bool>* cancel_flag = nullptr) const;
+  Status forward_embedding(Backend& backend, std::span<const float> embedding, int32_t kv_pos,
+                           int32_t pos_t, int32_t pos_h, int32_t pos_w, SequenceState& state,
+                           std::span<float> logits_out, bool compute_logits = true,
+                           ExpertScheduler* scheduler = nullptr,
+                           const std::atomic<bool>* cancel_flag = nullptr) const;
   Status forward_sequence(Backend& backend, std::span<const int32_t> tokens, SequenceState& state,
                           std::span<float> final_logits_out, ExpertScheduler* scheduler = nullptr,
                           const std::atomic<bool>* cancel_flag = nullptr) const;
@@ -92,10 +111,11 @@ class HybridTransformerModel {
 
  private:
   HybridModelConfig cfg_;
-  TensorView embed_tokens_;
+  LinearWeight embed_tokens_;
   TensorView final_norm_;
-  TensorView lm_head_;
+  LinearWeight lm_head_;
   std::vector<HybridLayerWeights> layers_;
+  std::vector<double> rope_inv_freq_;
 };
 
 }  // namespace aether

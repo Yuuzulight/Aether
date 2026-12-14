@@ -32,6 +32,10 @@ class BpeTokenizer {
 
   size_t vocab_size() const { return id_to_token_.size(); }
   int32_t unk_token_id() const { return unk_id_; }
+  int32_t find_token_id(std::string_view token) const {
+    const auto it = vocab_.find(std::string(token));
+    return it != vocab_.end() ? it->second : -1;
+  }
 
  private:
   void init_byte_tables();

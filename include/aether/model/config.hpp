@@ -45,7 +45,20 @@ struct ModelConfig {
   int32_t num_experts_per_tok = 0;
   int32_t moe_intermediate_size = 0;
 
+  // Hybrid / partial-RoPE / M-RoPE / Gated DeltaNet metadata (e.g. qwen35)
+  int32_t rope_dim = 0;  // 0 = full head_dim
+  std::vector<int32_t> mrope_section;
+  int32_t full_attention_interval = 0;
+  int32_t ssm_conv_kernel = 0;
+  int32_t ssm_state_size = 0;
+  int32_t ssm_group_count = 0;
+  int32_t ssm_time_step_rank = 0;
+  int32_t ssm_inner_size = 0;
+
   bool is_moe() const { return num_local_experts > 1; }
+  bool is_qwen35_hybrid() const {
+    return model_type == "qwen35" || (ssm_state_size > 0 && full_attention_interval > 0);
+  }
   Status validate() const;
   bool is_eos(int32_t token_id) const;
 

@@ -155,6 +155,8 @@ Status skip_or_read_gguf_value(ByteCursor& cur, uint32_t type_id, GgufMetadataVa
             out->int_array.push_back(std::get<int64_t>(elem.scalar));
           } else if (std::holds_alternative<uint64_t>(elem.scalar)) {
             out->int_array.push_back(static_cast<int64_t>(std::get<uint64_t>(elem.scalar)));
+          } else if (std::holds_alternative<double>(elem.scalar)) {
+            out->float_array.push_back(std::get<double>(elem.scalar));
           }
         }
       }
@@ -419,6 +421,12 @@ Result<std::vector<int64_t>> GgufFile::get_int_array(std::string_view key) const
   const auto* m = find_meta(key);
   if (!m) return Status::err(ErrorCode::ParseError, "Missing int array GGUF key: " + std::string(key));
   return m->int_array;
+}
+
+Result<std::vector<double>> GgufFile::get_float_array(std::string_view key) const {
+  const auto* m = find_meta(key);
+  if (!m) return Status::err(ErrorCode::ParseError, "Missing float array GGUF key: " + std::string(key));
+  return m->float_array;
 }
 
 Result<std::span<const std::byte>> GgufFile::tensor_bytes(std::string_view name) const {

@@ -51,6 +51,19 @@ struct EngineOptions {
   bool enable_prefix_cache = true;
 };
 
+struct MultimodalImageSpan {
+  size_t token_offset = 0;
+  int32_t num_tokens = 0;
+  int32_t merged_h = 0;
+  int32_t merged_w = 0;
+  std::vector<float> embeddings;  // [num_tokens * hidden_size]
+};
+
+struct MultimodalInput {
+  std::vector<int32_t> tokens;
+  std::vector<MultimodalImageSpan> images;
+};
+
 struct GenerationResult {
   std::vector<int32_t> prompt_tokens;
   std::vector<int32_t> generated_tokens;
@@ -104,7 +117,20 @@ class InferenceEngine {
       const std::atomic<bool>* cancel_flag = nullptr,
       TokenConstraint* constraint = nullptr);
 
+  Result<GenerationResult> generate_multimodal(
+      const MultimodalInput& input, int32_t max_new_tokens,
+      SamplingParams sampling = {},
+      const std::function<void(int32_t, std::string_view)>& on_token = nullptr,
+      const std::atomic<bool>* cancel_flag = nullptr,
+      TokenConstraint* constraint = nullptr);
+
  private:
+  Result<GenerationResult> run_decode_loop(
+      GenerationResult res, std::vector<int32_t> history, std::vector<float> logits,
+      int32_t max_new_tokens, int32_t mrope_delta, int32_t ctx_cap, bool use_cuda,
+      SequenceState* active_cpu_state, SamplingParams sampling,
+      const std::function<void(int32_t, std::string_view)>& on_token,
+      const std::atomic<bool>* cancel_flag, TokenConstraint* constraint);
   EngineOptions options_;
   ModelConfig config_;
   std::unique_ptr<SafetensorsArchive> archive_;
