@@ -133,6 +133,40 @@ Result<std::string> extract_message_text_multimodal(const JsonValue& msg,
   return std::string{};
 }
 
+std::string serialize_json_compact(const JsonValue& v) {
+  if (v.is_null()) return "null";
+  if (v.is_bool()) return v.as_bool() ? "true" : "false";
+  if (v.is_int()) return std::to_string(v.as_int());
+  if (v.is_double()) {
+    std::ostringstream oss;
+    oss << v.as_double();
+    return oss.str();
+  }
+  if (v.is_string()) return json_escape(v.as_string());
+  if (v.is_array()) {
+    std::string out = "[";
+    const auto& arr = v.as_array();
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (i > 0) out += ",";
+      out += serialize_json_compact(arr[i]);
+    }
+    out += "]";
+    return out;
+  }
+  if (v.is_object()) {
+    std::string out = "{";
+    bool first = true;
+    for (const auto& [k, val] : v.as_object()) {
+      if (!first) out += ",";
+      first = false;
+      out += json_escape(k) + ":" + serialize_json_compact(val);
+    }
+    out += "}";
+    return out;
+  }
+  return "null";
+}
+
 std::string format_tools_instruction(const JsonArray& tools) {
   if (tools.empty()) return {};
   std::ostringstream oss;
@@ -912,15 +946,48 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     }
 
     std::string extra_system;
-    if (const auto* tools_v = j.get("tools"); tools_v && tools_v->is_array()) {
-      extra_system += format_tools_instruction(tools_v->as_array());
+    const JsonValue* tools_v = j.get("tools");
+    const bool has_tools_array = (tools_v && tools_v->is_array() && !tools_v->as_array().empty());
+    bool tool_required = false;
+    std::string forced_tool_name;
+    if (has_tools_array) {
+      if (const auto* tc_v = j.get("tool_choice")) {
+        if (tc_v->is_string() && tc_v->as_string() == "required") {
+          tool_required = true;
+        } else if (tc_v->is_object()) {
+          const auto* fn_v = tc_v->get("function");
+          const auto* nm_v = fn_v ? fn_v->get("name") : nullptr;
+          if (nm_v && nm_v->is_string() && !nm_v->as_string().empty()) {
+            tool_required = true;
+            forced_tool_name = nm_v->as_string();
+          }
+        }
+      }
+      if (tool_required) {
+        extra_system += "You must call one of the following tools by replying strictly with a single JSON object matching "
+                        "{\"name\":\"<tool_name>\",\"arguments\":{...}}:\n";
+        for (const auto& t : tools_v->as_array()) {
+          extra_system += "- " + serialize_json_compact(t) + "\n";
+        }
+      } else {
+        extra_system += format_tools_instruction(tools_v->as_array());
+      }
     }
     bool json_mode = false;
+    bool json_schema_mode = false;
+    const JsonValue* schema_v = nullptr;
     if (const auto* rf = j.get("response_format"); rf && rf->is_object()) {
       const auto* rft = rf->get("type");
       if (rft && rft->is_string() &&
           (rft->as_string() == "json_object" || rft->as_string() == "json_schema")) {
         json_mode = true;
+        if (rft->as_string() == "json_schema") {
+          json_schema_mode = true;
+          if (const auto* js_obj = rf->get("json_schema"); js_obj && js_obj->is_object()) {
+            schema_v = js_obj->get("schema");
+          }
+          if (!schema_v) schema_v = rf->get("schema");
+        }
         extra_system += "Respond strictly with a single valid JSON object and no surrounding markdown.";
       }
     }
@@ -931,6 +998,59 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
                       "No model/tokenizer loaded");
       close_guard();
       return;
+    }
+
+    std::unique_ptr<JsonConstraint> active_constraint;
+    std::optional<JsonValue> synthesized_tool_schema;
+    if (json_schema_mode && schema_v && schema_v->is_object()) {
+      auto cres = JsonConstraint::from_json_schema(engine_->tokenizer(), *schema_v);
+      if (!cres) {
+        send_json_error(sock, 400, "Bad Request", "invalid_request_error", cres.status().message);
+        close_guard();
+        return;
+      }
+      active_constraint = std::move(cres.value());
+    } else if (json_mode) {
+      auto cres = JsonConstraint::from_json_object(engine_->tokenizer());
+      if (!cres) {
+        send_json_error(sock, 400, "Bad Request", "invalid_request_error", cres.status().message);
+        close_guard();
+        return;
+      }
+      active_constraint = std::move(cres.value());
+    } else if (tool_required && has_tools_array) {
+      std::vector<std::string> allowed_names;
+      std::string matched_params_json = "{\"type\":\"object\"}";
+      for (const auto& t : tools_v->as_array()) {
+        if (!t.is_object()) continue;
+        const auto* fn = t.get("function");
+        const JsonValue& fobj = (fn && fn->is_object()) ? *fn : t;
+        const auto* nm = fobj.get("name");
+        if (!nm || !nm->is_string()) continue;
+        if (!forced_tool_name.empty() && nm->as_string() != forced_tool_name) continue;
+        allowed_names.push_back(nm->as_string());
+        if (const auto* params = fobj.get("parameters"); params && params->is_object()) {
+          if (allowed_names.size() == 1) matched_params_json = serialize_json_compact(*params);
+          else matched_params_json = "{\"type\":\"object\"}";
+        }
+      }
+      if (!allowed_names.empty()) {
+        std::ostringstream ss;
+        ss << "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"enum\":[";
+        for (size_t i = 0; i < allowed_names.size(); ++i) {
+          if (i > 0) ss << ",";
+          ss << json_escape(allowed_names[i]);
+        }
+        ss << "]},\"arguments\":" << matched_params_json
+           << "},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false}";
+        auto parsed_schema = parse_json(ss.str());
+        if (parsed_schema) {
+          synthesized_tool_schema = std::move(parsed_schema.value());
+          auto cres =
+              JsonConstraint::from_json_schema(engine_->tokenizer(), *synthesized_tool_schema);
+          if (cres) active_constraint = std::move(cres.value());
+        }
+      }
     }
 
     // Build model-aware chat prompt (evaluating any attached multimodal image_url payloads cleanly).
@@ -1044,7 +1164,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         }
       };
 
-      auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag);
+      auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
+                                       active_constraint.get());
       clear_cancel();
 
       if (disconnected) {
@@ -1114,7 +1235,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       }
     };
 
-    auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag);
+    auto gen_res = engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
+                                     active_constraint.get());
     clear_cancel();
 
     if (!gen_res && !(stop_hit && gen_res.status().code == ErrorCode::Cancelled)) {
@@ -1130,10 +1252,28 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       if (cut != std::string::npos) raw_output.resize(cut);
     }
 
-    const ParsedAssistantOutput parsed = parse_assistant_output(raw_output);
+    ParsedAssistantOutput parsed = parse_assistant_output(raw_output);
+    if (tool_required && parsed.tool_calls.empty()) {
+      auto pj = parse_json(trim_ascii(raw_output));
+      if (pj && pj.value().is_object()) {
+        const JsonValue* nm = pj.value().get("name");
+        const JsonValue* args = pj.value().get("arguments");
+        if (nm && nm->is_string()) {
+          ParsedAssistantOutput::ToolCall tc;
+          tc.id = "call_aether_0";
+          tc.name = nm->as_string();
+          if (args && args->is_string()) tc.arguments_json = args->as_string();
+          else if (args) tc.arguments_json = serialize_json_compact(*args);
+          else tc.arguments_json = "{}";
+          parsed.tool_calls.push_back(std::move(tc));
+          parsed.content.clear();
+        }
+      }
+    }
     const bool has_tools = !parsed.tool_calls.empty();
     const char* finish_reason = has_tools ? "tool_calls" : "stop";
-    if (!has_tools && gen_res && !gen_res.value().generated_tokens.empty() &&
+    const bool constraint_closed = (active_constraint != nullptr && active_constraint->is_closed());
+    if (!has_tools && !constraint_closed && gen_res && !gen_res.value().generated_tokens.empty() &&
         static_cast<int32_t>(gen_res.value().generated_tokens.size()) >= max_tokens &&
         !engine_->config().is_eos(gen_res.value().generated_tokens.back()) && !stop_hit) {
       finish_reason = "length";

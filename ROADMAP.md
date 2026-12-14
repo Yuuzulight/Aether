@@ -67,5 +67,5 @@ This roadmap tracks every development milestone for Project Aether under Mashiro
 - [x] M2: KV prefix caching for multi-turn prompt reuse
 - [x] M3: RoPE scaling (`linear`/`yarn`/`llama3` + GGUF `rope_freqs.weight`) and model-aware chat templates
 - [x] M4: Broader GGUF quantization support (`Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_NL`, `IQ4_XS`)
-- [ ] M5: Constrained decoding (`json_object`, `json_schema`, required `tool_calls`)
+- [x] M5: Constrained decoding (`json_object`, `json_schema`, required `tool_calls`)
 - [ ] M6: Native PNG / JPEG / GIF / WebP image decoding

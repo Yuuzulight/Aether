@@ -17,6 +17,7 @@
 #include "aether/format/safetensors.hpp"
 #include "aether/memory/memory_manager.hpp"
 #include "aether/model/config.hpp"
+#include "aether/model/constraint.hpp"
 #include "aether/model/hybrid_model.hpp"
 #include "aether/model/sampler.hpp"
 #include "aether/model/sequence_state.hpp"
@@ -100,7 +101,8 @@ class InferenceEngine {
       std::span<const int32_t> prompt_tokens, int32_t max_new_tokens,
       SamplingParams sampling = {},
       const std::function<void(int32_t, std::string_view)>& on_token = nullptr,
-      const std::atomic<bool>* cancel_flag = nullptr);
+      const std::atomic<bool>* cancel_flag = nullptr,
+      TokenConstraint* constraint = nullptr);
 
  private:
   EngineOptions options_;

@@ -356,6 +356,60 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         )
         assert bud["budget"]["vram_bytes"] == 4096 * 1024 * 1024
 
+        # Verify constrained JSON schema & required tool_calls on CPU server
+        _, c_schema = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={
+                "messages": [{"role": "user", "content": "hello"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "flag",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "max_tokens": 32,
+                "temperature": 0.0,
+            },
+            headers=auth,
+        )
+        parsed_c = json.loads(c_schema["choices"][0]["message"]["content"])
+        assert isinstance(parsed_c["ok"], bool)
+
+        _, c_tool = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"n": {"type": "boolean"}},
+                            "required": ["n"],
+                            "additionalProperties": False,
+                        },
+                    },
+                }],
+                "tool_choice": "required",
+                "max_tokens": 64,
+                "temperature": 0.0,
+            },
+            headers=auth,
+        )
+        assert c_tool["choices"][0]["finish_reason"] == "tool_calls"
+        tcs = c_tool["choices"][0]["message"]["tool_calls"]
+        assert len(tcs) >= 1 and tcs[0]["function"]["name"] == "ping"
+        assert isinstance(json.loads(tcs[0]["function"]["arguments"])["n"], bool)
+
         _, unl = _http_json(f"{base}/aether/unload", method="POST", body={}, headers=auth)
         assert unl["status"] == "unloaded"
 

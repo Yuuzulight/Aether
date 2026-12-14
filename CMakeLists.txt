@@ -42,6 +42,7 @@ add_library(aether_core STATIC
   src/quant/trellis.cpp
   src/quant/compiler.cpp
   src/model/config.cpp
+  src/model/json_constraint.cpp
   src/model/rope.cpp
   src/model/sequence_state.cpp
   src/model/transformer.cpp
@@ -142,6 +143,7 @@ if(AETHER_BUILD_TESTS)
     test_quant
     test_moe_hybrid
     test_transformer
+    test_constraint
     test_chat_template
     test_tokenizer
     test_vision

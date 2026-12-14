@@ -122,6 +122,8 @@ Reproducible command: `powershell -ExecutionPolicy Bypass -File scripts/run_gpu_
 | `IQ4_NL` | `token_embd.weight` (`IQ4_NL`) | `7.45e-09` | `43.47` | **Exact match** |
 | `IQ4_XS` | `token_embd.weight` (`IQ4_XS`) | `7.45e-09` | `43.52` | **Exact match** |
 
+- **Constrained JSON / Schema / Tool-Call Decoding (`Qwen3-1.7B-Q4_K_M.gguf`, `151,936` vocab on RTX 5080 CUDA):** Unconstrained baseline `17.58 ms/tok` vs `response_format={"type":"json_schema"}` `17.60 ms/tok` = **`0.03 ms/tok` overhead**; valid `json_object`, typed `json_schema` (`{'city': 'Tokyo', 'days': 3, 'units': 'celsius'}`), and required `tool_choice` (`get_weather({'city': 'Osaka', 'unit': 'celsius'})`).
+
 ---
 
 ## MoE Expert Scheduler Trace Evaluation (`eval-schedulers`) `[SIMULATED TRACE]`

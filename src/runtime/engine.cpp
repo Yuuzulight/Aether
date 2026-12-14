@@ -228,7 +228,7 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
 Result<GenerationResult> InferenceEngine::generate(
     std::span<const int32_t> prompt_tokens, int32_t max_new_tokens, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
-    const std::atomic<bool>* cancel_flag) {
+    const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
   if (prompt_tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "generate requires non-empty prompt_tokens");
   }
@@ -348,7 +348,8 @@ Result<GenerationResult> InferenceEngine::generate(
 
   int32_t generated_count = 0;
   const bool spec_greedy = options_.enable_speculative && !hybrid_model_ &&
-                           sampling.temperature <= 0.0f && sampling.repeat_penalty == 1.0f;
+                           constraint == nullptr && sampling.temperature <= 0.0f &&
+                           sampling.repeat_penalty == 1.0f;
 
   while (generated_count < max_new_tokens) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -398,11 +399,19 @@ Result<GenerationResult> InferenceEngine::generate(
       }
     }
 
+    if (constraint != nullptr) {
+      constraint->mask_logits(logits, config_.eos_token_ids);
+    }
     auto tok_res = sampler.sample(logits, history);
     if (!tok_res) return tok_res.status();
     const int32_t next_tok = tok_res.value();
     ++generated_count;
     if (emit_token(next_tok)) break;
+    if (constraint != nullptr) {
+      Status cst = constraint->accept_token(next_tok);
+      if (!cst) return cst;
+      if (constraint->is_closed()) break;
+    }
 
     if (generated_count < max_new_tokens) {
       st = forward_one(next_tok, cur_seq, logits);
