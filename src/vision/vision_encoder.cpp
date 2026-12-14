@@ -1,5 +1,11 @@
 #include "aether/vision/vision_encoder.hpp"
 
+#include <cstring>
+#include "stb_image.h"
+#ifdef AETHER_HAVE_WEBP
+#include "webp/decode.h"
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -134,16 +140,6 @@ Result<DecodedImage> decode_image_bytes(std::span<const uint8_t> raw, int32_t ma
     return Status::err(ErrorCode::ParseError, "Image payload too short");
   }
 
-  // Detect PNG / JPEG headers cleanly rather than faking decode.
-  if (raw.size() >= 8 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47) {
-    return Status::err(ErrorCode::Unimplemented,
-                       "Compressed PNG image decoding requires an external codec; supply uncompressed BMP or PPM/PGM");
-  }
-  if (raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF) {
-    return Status::err(ErrorCode::Unimplemented,
-                       "Compressed JPEG image decoding requires an external codec; supply uncompressed BMP or PPM/PGM");
-  }
-
   // 1. Uncompressed 24-bit or 32-bit BI_RGB BMP
   if (raw.size() >= 54 && raw[0] == 'B' && raw[1] == 'M') {
     const uint32_t pix_off = read_u32_le(raw.data() + 10);
@@ -227,8 +223,73 @@ Result<DecodedImage> decode_image_bytes(std::span<const uint8_t> raw, int32_t ma
     return img;
   }
 
+  // 3. WebP (RIFF....WEBP) via libwebp
+  if (raw.size() >= 12 && std::memcmp(raw.data(), "RIFF", 4) == 0 &&
+      std::memcmp(raw.data() + 8, "WEBP", 4) == 0) {
+#ifdef AETHER_HAVE_WEBP
+    int w = 0;
+    int h = 0;
+    if (!WebPGetInfo(raw.data(), raw.size(), &w, &h)) {
+      return Status::err(ErrorCode::ParseError, "Malformed WebP header");
+    }
+    if (w <= 0 || h <= 0 || w > max_dim || h > max_dim) {
+      return Status::err(ErrorCode::BoundsError, "WebP dimensions exceed max_dim");
+    }
+    uint8_t* rgb = WebPDecodeRGB(raw.data(), raw.size(), &w, &h);
+    if (!rgb) {
+      return Status::err(ErrorCode::ParseError, "Failed to decode WebP image payload");
+    }
+    DecodedImage img;
+    img.width = w;
+    img.height = h;
+    img.channels = 3;
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    img.rgb_hwc.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      img.rgb_hwc[i] = static_cast<float>(rgb[i]) / 255.0f;
+    }
+    WebPFree(rgb);
+    return img;
+#else
+    return Status::err(ErrorCode::Unimplemented,
+                       "WebP image decoding was disabled at configure time (AETHER_WITH_WEBP=OFF)");
+#endif
+  }
+
+  // 4. PNG, JPEG, and GIF via stb_image
+  const bool is_png = (raw.size() >= 8 && raw[0] == 0x89 && raw[1] == 0x50 &&
+                       raw[2] == 0x4E && raw[3] == 0x47);
+  const bool is_jpeg = (raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF);
+  const bool is_gif = (raw.size() >= 6 && std::memcmp(raw.data(), "GIF8", 4) == 0);
+  if (is_png || is_jpeg || is_gif) {
+    int w = 0;
+    int h = 0;
+    int comp = 0;
+    if (!stbi_info_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &comp)) {
+      return Status::err(ErrorCode::ParseError, "Malformed compressed PNG/JPEG/GIF header");
+    }
+    if (w <= 0 || h <= 0 || w > max_dim || h > max_dim) {
+      return Status::err(ErrorCode::BoundsError, "Image dimensions exceed max_dim");
+    }
+    uint8_t* pixels = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &comp, 3);
+    if (!pixels) {
+      return Status::err(ErrorCode::ParseError, "Failed to decode PNG/JPEG/GIF image payload");
+    }
+    DecodedImage img;
+    img.width = w;
+    img.height = h;
+    img.channels = 3;
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    img.rgb_hwc.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      img.rgb_hwc[i] = static_cast<float>(pixels[i]) / 255.0f;
+    }
+    stbi_image_free(pixels);
+    return img;
+  }
+
   return Status::err(ErrorCode::InvalidArgument,
-                     "Unrecognized image format (supported: uncompressed BMP, PPM P6, PGM P5)");
+                     "Unrecognized image format (supported: PNG, JPEG, GIF, WebP, uncompressed BMP, PPM P6, PGM P5)");
 }
 
 Result<DecodedImage> decode_image_data_uri(std::string_view url, size_t max_bytes) {

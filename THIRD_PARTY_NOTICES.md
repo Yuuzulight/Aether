@@ -1,8 +1,20 @@
 # Third-Party Notices
 
-Aether's core C++20 runtime (`aether_core`) and HTTP/SSE server (`aether-cli serve`) are independently implemented from scratch and contain **zero vendored or copied third-party source code**.
+Aether's core LLM C++20 runtime (`aether_core`) and HTTP/SSE server (`aether-cli serve`) are independently implemented from scratch without copying inference or quantization code from existing engines. Compressed multimodal image decoding (`src/vision/vision_encoder.cpp`) integrates the standalone third-party codecs listed below.
 
 All hardware driver/loader probes (`nvcuda.dll` / `libcuda.so.1`, `amdhip64.dll` / `libamdhip64.so`, `vulkan-1.dll` / `libvulkan.so.1`, WinSock2 `ws2_32`) bind purely to OS/driver system interfaces or minimal C ABI declarations at runtime.
+
+## Third-Party Runtime Image Codecs
+
+- **stb_image.h** (`third_party/stb/stb_image.h`)
+  - Repository: https://github.com/nothings/stb
+  - License: MIT / Public Domain (Unlicense)
+  - SHA-256: `DFC2AADDA6295F67F677587773F25E5BF8C8AD427ED0DB7C518525C91E72E020`
+  - Usage: In-memory PNG, JPEG, and GIF image decoding (`STBI_NO_STDIO`).
+- **libwebp** (`v1.4.0`, `webpdecoder`)
+  - Repository: https://chromium.googlesource.com/webm/libwebp
+  - License: BSD-3-Clause
+  - Usage: Native WebP header inspection (`WebPGetInfo`) and RGB decoding (`WebPDecodeRGB`), fetched via CMake `FetchContent` when `AETHER_WITH_WEBP=ON`.
 
 ## Build-Time System & Test Dependencies
 

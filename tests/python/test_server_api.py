@@ -340,6 +340,25 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         )
         assert mm_res["usage"]["prompt_tokens"] > 3
 
+        png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGP4z8DAAMPEgP///wMAkqEF+yQCrOYAAAAASUVORK5CYII="
+        _, mm_png = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hello"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                    ],
+                }],
+                "max_tokens": 3,
+                "temperature": 0.0,
+            },
+            headers=auth,
+        )
+        assert mm_png["usage"]["prompt_tokens"] > 3
+
         _, vdet = _http_json(
             f"{base}/aether/vision",
             method="POST",

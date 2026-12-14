@@ -9,7 +9,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(AETHER_BUILD_TESTS "Build Aether GoogleTest unit tests" ON)
 option(AETHER_BUILD_CLI "Build aether-cli executable" ON)
 option(AETHER_ENABLE_HIP "Enable optional ROCm HIP HSACO kernel compilation when hipcc is available" OFF)
+option(AETHER_WITH_WEBP "Enable native WebP image decoding via libwebp" ON)
 set(AETHER_GTEST_SOURCE_DIR "" CACHE PATH "Optional local path to GoogleTest source directory for offline builds")
+set(AETHER_LIBWEBP_SOURCE_DIR "" CACHE PATH "Optional local path to libwebp source directory for offline builds")
 
 if(MSVC)
   add_compile_options(/W4 /EHsc /bigobj /utf-8)
@@ -52,6 +54,7 @@ add_library(aether_core STATIC
   src/model/speculative.cpp
   src/model/sampler.cpp
   src/tokenizer/bpe_tokenizer.cpp
+  src/vision/stb_image_impl.cpp
   src/vision/vision_encoder.cpp
   src/runtime/engine.cpp
   src/server/chat_template.cpp
@@ -61,6 +64,47 @@ add_library(aether_core STATIC
 target_include_directories(aether_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_include_directories(aether_core PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+)
+
+if(AETHER_WITH_WEBP)
+  include(FetchContent)
+  set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+  set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
+  set(WEBP_LINK_STATIC ON CACHE BOOL "" FORCE)
+  if(AETHER_LIBWEBP_SOURCE_DIR AND EXISTS "${AETHER_LIBWEBP_SOURCE_DIR}/CMakeLists.txt")
+    FetchContent_Declare(libwebp SOURCE_DIR "${AETHER_LIBWEBP_SOURCE_DIR}")
+  else()
+    FetchContent_Declare(
+      libwebp
+      GIT_REPOSITORY https://chromium.googlesource.com/webm/libwebp
+      GIT_TAG v1.4.0
+      GIT_SHALLOW TRUE
+    )
+  endif()
+  FetchContent_MakeAvailable(libwebp)
+  target_link_libraries(aether_core PRIVATE webpdecoder)
+  target_compile_definitions(aether_core PRIVATE AETHER_HAVE_WEBP=1)
+  if(DEFINED libwebp_SOURCE_DIR)
+    target_include_directories(aether_core PRIVATE "${libwebp_SOURCE_DIR}/src")
+  endif()
+endif()
+
+if(MSVC)
+  set_source_files_properties(src/vision/stb_image_impl.cpp PROPERTIES COMPILE_OPTIONS "/W0")
+else()
+  set_source_files_properties(src/vision/stb_image_impl.cpp PROPERTIES COMPILE_OPTIONS "-Wno-unused-function;-Wno-sign-compare")
+endif()
 
 if(NOT MSVC)
   target_compile_options(aether_core PRIVATE -Wno-overlength-strings)
