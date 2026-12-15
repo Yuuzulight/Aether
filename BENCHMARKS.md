@@ -25,8 +25,9 @@
 
 | Suite | Command | Latest Result |
 | :--- | :--- | :--- |
-| C++ Unit, Format, CUDA, MoE, Memory, Scheduler, Quant, Backends, Vision & Reliability | `ctest --test-dir build -C Release --output-on-failure` | **49 / 49 passed** (`2.69 s`) |
-| Python Parity, Real Qwen3 / Qwen3.5 / mmproj, GGUF Inspect, Prefix Cache & HTTP/SSE Server API | `pytest tests/python/ -v` | **25 / 25 passed** (`183.91 s`, env-gated real-model tests included) |
+| C++ Unit, Format, CUDA, MoE Streaming, Engram, Memory, Scheduler, Quant, Backends, Vision & Reliability | `ctest --test-dir build -C Release --output-on-failure` | **56 / 56 passed** (`3.30 s`) |
+| Core Python Parity, Engram (`arXiv:2601.07372`), RoPE Scaling & HTTP/SSE Server API | `python -m pytest tests/python/ -v` *(no model env vars)* | **11 / 11 core passed** (`13.78 s`, `15` env-gated real-model tests skipped) |
+| Full Real-Model Python Parity (`Qwen3` / `Qwen3.5` / `mmproj` / `Prefix` / `Constrained`) | `pytest tests/python/ -v` *(v1.0.0 env-gated sweep)* | **25 / 25 passed** (`183.91 s`) |
 
 ---
 
@@ -133,6 +134,17 @@ Clean-room CPU + CUDA PTX 7.5 JIT (`sm_120`) execution of `qwen35` hybrid GGUFs 
 | `qwen3.5-2b.Q4_K_M.gguf` | `5` / `64` | `119.14` | `42.18` | `108.38` | `1,298,482,816` | `138.50` / `247.75` | **64 / 64 exact match** |
 | `Qwen3.5-4B-Q4_K_M.gguf` | `5` / `64` | `76.45` | `65.63` | `71.35` | `2,974,478,848` | `158.27` / `137.25` | **64 / 64 exact match** |
 | `Qwen3.5-4B-Q4_K_M.gguf` + `mmproj-Qwen3.5-4B-BF16.gguf` (`256x256` PNG -> `64` vision tokens) | `89` / `32` max (`--ctx 256`) | `78.96` | `1,127.55` *(ViT + prefill)* | `73.44` | `2,957,505,024` | `llama-mtmd-cli` output match | **Exact (`" red square"`)** |
+
+### 5. Standalone Engram (`arXiv:2601.07372`) & CUDA Dynamic MoE Expert Streaming (RTX 5080) `[MEASURED]`
+
+Verified on synthetic parity benchmarks on RTX 5080 (`sm_120`):
+
+- **Standalone Engram (`test_engram` + `test_engram_parity.py`):**
+  - **PyTorch Reference Parity (`Qwen3` 2-layer synthetic checkpoint + `ShortConv` + RMSNorm sqrt-gate):** Max absolute logit error **`< 1e-4`** on CPU (`CpuBackend`) and **`< 1e-3`** on RTX 5080 CUDA (`CudaBackend`).
+  - **Tiered Table Placement:** Static N-gram tables reside in `SystemRam` / NVMe via `ThreeTierPagedTable` background I/O worker (`table_vram_bytes == 0`), deterministically prefetched from input token IDs before Layer 0.
+- **CUDA Dynamic MoE Expert Streaming (`CudaMoeStreamingTest.TightVramBudgetStreamsExpertsMatchesCpuAndResizesLive`):**
+  - **Workload:** 2-layer, 8-expert (`top-2` + shared expert) MoE Safetensors checkpoint streamed under a tight `256 KiB` expert VRAM cap (`<= 2` of `16` experts resident simultaneously) and compacted mid-session down to `1` resident expert via live `resize_moe_budget`.
+  - **Correctness & Residency Invariants:** Max absolute logit diff vs CPU `HybridTransformerModel` **`< 1e-3`**, **`duplicate_weight_bytes == 0`**, active `h2d_transfers` & `d2h_evictions` verified under eviction pressure.
 
 ---
 

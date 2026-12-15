@@ -36,6 +36,14 @@ class BpeTokenizer {
     const auto it = vocab_.find(std::string(token));
     return it != vocab_.end() ? it->second : -1;
   }
+  std::string_view token_string(int32_t id) const {
+    const auto it = id_to_token_.find(id);
+    return it != id_to_token_.end() ? std::string_view(it->second) : std::string_view{};
+  }
+  bool is_special_token(int32_t id) const {
+    const auto it = special_ids_.find(id);
+    return it != special_ids_.end() && it->second;
+  }
 
  private:
   void init_byte_tables();

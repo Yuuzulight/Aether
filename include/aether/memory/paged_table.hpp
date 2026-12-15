@@ -1,12 +1,17 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "aether/backend/cuda_backend.hpp"
@@ -34,6 +39,9 @@ struct PagedTableStats {
   uint64_t nvme_reads = 0;
   uint64_t h2d_transfers = 0;
   uint64_t d2h_evictions = 0;
+  uint64_t prefetch_requests = 0;
+  uint64_t prefetch_completed = 0;
+  uint64_t pinned_pages = 0;
 };
 
 // Concrete 3-tier paged weight/embedding table (for MoE experts & Qwen4 PLE tables).
@@ -53,15 +61,20 @@ class ThreeTierPagedTable final : public PagedTensorTable {
   Status ensure_resident(uint64_t page_id, MemoryTier target_tier) override;
   Status evict_to(uint64_t page_id, MemoryTier target_tier) override;
 
-  // Asynchronous H2D / NVMe prefetch (overlaps with compute on CUDA transfer stream).
+  // Asynchronous H2D / NVMe prefetch (overlaps with compute on background I/O worker + transfer stream).
   Status prefetch_async(uint64_t page_id, MemoryTier target_tier);
   Status synchronize_prefetch();
+
+  // Pinning protects active resident pages from LRU eviction until unpinned.
+  Status pin_page(uint64_t page_id);
+  void unpin_page(uint64_t page_id);
 
   // Live co-residency control: shrinks or expands tier budgets without restarting the engine.
   Status resize_budget(uint64_t new_vram_budget_bytes, uint64_t new_ram_budget_bytes);
 
-  // Reads page data into caller span (from VRAM, RAM, or NVMe directly).
+  // Reads page data (or a slice within a page) into caller span (from VRAM, RAM, or NVMe directly).
   Status read_page_bytes(uint64_t page_id, std::span<std::byte> dst);
+  Status read_page_slice(uint64_t page_id, uint64_t offset_in_page, std::span<std::byte> dst);
   CuDevicePtr vram_ptr(uint64_t page_id) const;
 
   PagedTableStats stats() const;
@@ -72,11 +85,14 @@ class ThreeTierPagedTable final : public PagedTensorTable {
     CuDevicePtr vram_ptr = 0;
     void* host_ptr = nullptr;
     bool host_pinned = false;
+    uint32_t pin_count = 0;
     std::list<uint64_t>::iterator lru_it;
     bool in_lru = false;
   };
 
   ThreeTierPagedTable() = default;
+  MemoryTier normalize_tier(MemoryTier target_tier) const;
+  void io_worker_loop();
   Status evict_one_from_vram_locked();
   Status evict_one_from_ram_locked();
   void free_host_slot(PageEntry& pe);
@@ -97,6 +113,15 @@ class ThreeTierPagedTable final : public PagedTensorTable {
   uint64_t nvme_reads_ = 0;
   uint64_t h2d_transfers_ = 0;
   uint64_t d2h_evictions_ = 0;
+
+  mutable std::mutex prefetch_mu_;
+  std::condition_variable prefetch_cv_;
+  std::deque<std::pair<uint64_t, MemoryTier>> prefetch_queue_;
+  std::unordered_set<uint64_t> queued_or_inflight_;
+  uint64_t prefetch_requests_ = 0;
+  uint64_t prefetch_completed_ = 0;
+  bool stop_worker_ = false;
+  std::thread io_worker_;
 };
 
 }  // namespace aether

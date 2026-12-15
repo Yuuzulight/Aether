@@ -18,6 +18,7 @@
 #include "aether/format/gguf.hpp"
 #include "aether/format/json.hpp"
 #include "aether/format/safetensors.hpp"
+#include "aether/memory/engram.hpp"
 #include "aether/model/config.hpp"
 #include "aether/model/rope.hpp"
 #include "aether/quant/compiler.hpp"
@@ -55,20 +56,21 @@ aether::QuantFormat parse_kv_quant_flag(const std::string& val) {
 }
 
 void print_usage() {
-  std::cout << "Aether CLI (Mashiron Labs) — v1.0 Inference Engine\n"
+  std::cout << "Aether CLI (Mashiron Labs) — v1.1 Inference Engine\n"
             << "Usage:\n"
             << "  aether-cli inspect <model_dir_or_file> [--json]\n"
+            << "  aether-cli engram-inspect <engram_dir> [--json]\n"
             << "  aether-cli verify <model_dir_or_file> [--json]\n"
             << "  aether-cli devices [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
-            << "  aether-cli serve [--model <dir>] [--vision-model <path>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--no-prefix-cache]\n"
-            << "  aether-cli forward --model <dir> --tokens <csv> [--logits-out <file.f32>] "
+            << "  aether-cli serve [--model <dir>] [--vision-model <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--no-prefix-cache]\n"
+            << "  aether-cli forward --model <dir> --tokens <csv> [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--logits-out <file.f32>] "
                "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda|metal|hip|vulkan] [--kv-quant none|aq8_0|aq4_0] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
                "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
                "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
-               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--speculative] [--speculative-draft 4] [--no-prefix-cache] [--json]\n";
+               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--speculative] [--speculative-draft 4] [--no-prefix-cache] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -211,6 +213,50 @@ int main(int argc, char** argv) {
       return 1;
     }
     return cmd_inspect(std::filesystem::path(argv[2]), as_json);
+  }
+  if (cmd == "engram-inspect") {
+    if (argc < 3) {
+      print_usage();
+      return 1;
+    }
+    const std::filesystem::path dir(argv[2]);
+    auto cfg_res = aether::EngramConfig::load_from_file(dir / "engram_config.json");
+    if (!cfg_res) {
+      std::cerr << cfg_res.status().to_string() << "\n";
+      return 1;
+    }
+    const auto& ec = cfg_res.value();
+    auto map_res = aether::NgramHashMapping::create(
+        ec, aether::CompressedTokenizer::identity(0));
+    if (!map_res) {
+      std::cerr << map_res.status().to_string() << "\n";
+      return 1;
+    }
+    const uint64_t tbl_bytes = map_res.value().total_pages() * map_res.value().page_bytes();
+    if (as_json) {
+      std::cout << "{\"hidden_size\":" << ec.hidden_size
+                << ",\"min_ngram_size\":" << ec.min_ngram_size
+                << ",\"max_ngram_size\":" << ec.max_ngram_size
+                << ",\"num_heads_per_order\":" << ec.num_heads_per_order
+                << ",\"head_dim\":" << ec.head_dim
+                << ",\"engram_dim\":" << ec.engram_dim()
+                << ",\"conv_kernel_size\":" << ec.conv_kernel_size
+                << ",\"table_dtype\":" << aether::json_escape(aether::dtype_name(ec.table_dtype))
+                << ",\"layers\":" << ec.layer_ids.size()
+                << ",\"total_rows\":" << map_res.value().total_rows()
+                << ",\"total_pages\":" << map_res.value().total_pages()
+                << ",\"table_bytes\":" << tbl_bytes << "}\n";
+    } else {
+      std::cout << "Engram package: " << dir.string() << "\n"
+                << "Hidden=" << ec.hidden_size << ", N-gram=[" << ec.min_ngram_size << ".."
+                << ec.max_ngram_size << "], heads/order=" << ec.num_heads_per_order
+                << ", head_dim=" << ec.head_dim << ", engram_dim=" << ec.engram_dim() << "\n"
+                << "Layers=" << ec.layer_ids.size() << ", rows=" << map_res.value().total_rows()
+                << ", pages=" << map_res.value().total_pages()
+                << ", backing_bytes=" << tbl_bytes << " (" << aether::dtype_name(ec.table_dtype)
+                << ")\n";
+    }
+    return 0;
   }
   if (cmd == "verify") {
     if (argc < 3) {
@@ -463,6 +509,14 @@ int main(int argc, char** argv) {
       };
       if (arg == "--model") scfg.model_path = nv("--model");
       else if (arg == "--vision-model") scfg.vision_model_path = nv("--vision-model");
+      else if (arg == "--engram") scfg.engine_options.engram_path = nv("--engram");
+      else if (arg == "--engram-ram-mb") {
+        scfg.engine_options.engram_ram_budget_bytes =
+            std::stoull(nv("--engram-ram-mb")) * 1024ull * 1024ull;
+      } else if (arg == "--engram-vram-mb") {
+        scfg.engine_options.engram_vram_budget_bytes =
+            std::stoull(nv("--engram-vram-mb")) * 1024ull * 1024ull;
+      }
       else if (arg == "--models-dir") scfg.models_dir = nv("--models-dir");
       else if (arg == "--host") scfg.host = nv("--host");
       else if (arg == "--port") scfg.port = static_cast<uint16_t>(std::stoi(nv("--port")));
@@ -539,6 +593,9 @@ int main(int argc, char** argv) {
   bool enable_prefix_cache = true;
   std::filesystem::path vision_model_path;
   std::filesystem::path image_path;
+  std::filesystem::path engram_path;
+  uint64_t engram_ram_mb = 0;
+  uint64_t engram_vram_mb = 0;
 
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -571,6 +628,9 @@ int main(int argc, char** argv) {
     else if (arg == "--kv-quant") kv_quant_str = next_val("--kv-quant");
     else if (arg == "--vision-model") vision_model_path = next_val("--vision-model");
     else if (arg == "--image") image_path = next_val("--image");
+    else if (arg == "--engram") engram_path = next_val("--engram");
+    else if (arg == "--engram-ram-mb") engram_ram_mb = std::stoull(next_val("--engram-ram-mb"));
+    else if (arg == "--engram-vram-mb") engram_vram_mb = std::stoull(next_val("--engram-vram-mb"));
     else if (arg == "--speculative") enable_speculative = true;
     else if (arg == "--speculative-draft") speculative_draft_tokens = std::stoi(next_val("--speculative-draft"));
     else if (arg == "--no-prefix-cache") enable_prefix_cache = false;
@@ -597,6 +657,9 @@ int main(int argc, char** argv) {
   opts.enable_speculative = enable_speculative;
   opts.speculative_draft_tokens = std::max(1, speculative_draft_tokens);
   opts.enable_prefix_cache = enable_prefix_cache;
+  opts.engram_path = engram_path;
+  opts.engram_ram_budget_bytes = engram_ram_mb * 1024ull * 1024ull;
+  opts.engram_vram_budget_bytes = engram_vram_mb * 1024ull * 1024ull;
   if (device_str == "cpu") opts.device = aether::DeviceSelection::Cpu;
   else if (device_str == "cuda") opts.device = aether::DeviceSelection::Cuda;
   else if (device_str == "metal") opts.device = aether::DeviceSelection::Metal;
@@ -812,6 +875,11 @@ int main(int argc, char** argv) {
                 << ",\"speculative_drafted\":" << r.speculative_drafted
                 << ",\"speculative_accepted\":" << r.speculative_accepted
                 << ",\"prefix_cache_hit_tokens\":" << r.prefix_cache_hit_tokens
+                << ",\"engram_loaded\":" << (r.engram_stats.loaded ? "true" : "false")
+                << ",\"engram_lookups\":" << r.engram_stats.lookups
+                << ",\"engram_ram_bytes\":" << r.engram_stats.table_ram_bytes
+                << ",\"moe_streamer_active\":" << (r.moe_streamer_stats.active ? "true" : "false")
+                << ",\"moe_h2d_transfers\":" << r.moe_streamer_stats.h2d_transfers
                 << "}\n";
     } else {
       std::cout << "\n---\n"

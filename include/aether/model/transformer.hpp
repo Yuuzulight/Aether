@@ -18,6 +18,8 @@
 
 namespace aether {
 
+class StandaloneEngramRuntime;
+
 struct LayerStats {
   int32_t layer_index = 0;  // -1 = embedding, 0..N-1 = layers, N = final norm
   float l2_norm = 0.0f;
@@ -85,18 +87,23 @@ class DenseTransformerModel {
   Status forward_token(Backend& backend, int32_t token_id, int32_t pos, SequenceState& state,
                        std::span<float> logits_out,
                        const std::atomic<bool>* cancel_flag = nullptr,
-                       const LayerStatsCallback& stats_cb = nullptr) const;
+                       const LayerStatsCallback& stats_cb = nullptr,
+                       StandaloneEngramRuntime* engram = nullptr,
+                       std::span<const int32_t> token_history = {}) const;
 
   Status forward_embedding(Backend& backend, std::span<const float> embedding, int32_t pos,
                            SequenceState& state, std::span<float> logits_out,
                            bool compute_logits = true,
                            const std::atomic<bool>* cancel_flag = nullptr,
-                           const LayerStatsCallback& stats_cb = nullptr) const;
+                           const LayerStatsCallback& stats_cb = nullptr,
+                           StandaloneEngramRuntime* engram = nullptr,
+                           std::span<const int32_t> token_history = {}) const;
 
   Status forward_sequence(Backend& backend, std::span<const int32_t> tokens, SequenceState& state,
                           std::span<float> final_logits_out,
                           const std::atomic<bool>* cancel_flag = nullptr,
-                          const LayerStatsCallback& stats_cb = nullptr) const;
+                          const LayerStatsCallback& stats_cb = nullptr,
+                          StandaloneEngramRuntime* engram = nullptr) const;
 
  private:
   struct ScratchBuffers {
@@ -118,7 +125,9 @@ class DenseTransformerModel {
   Status forward_token_impl(Backend& backend, int32_t token_id, int32_t pos, SequenceState& state,
                             std::span<float> logits_out, bool compute_logits,
                             const std::atomic<bool>* cancel_flag,
-                            const LayerStatsCallback& stats_cb) const;
+                            const LayerStatsCallback& stats_cb,
+                            StandaloneEngramRuntime* engram = nullptr,
+                            std::span<const int32_t> token_history = {}) const;
 
   ModelConfig cfg_;
   LinearWeight embed_tokens_;

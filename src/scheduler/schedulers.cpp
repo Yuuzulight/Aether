@@ -309,35 +309,38 @@ void PredictiveCoActivationScheduler::after_observe(int32_t layer_index,
   for (const auto& rec : routed) prev_layer_experts_.push_back(rec.expert_id);
 
   // Predict top-m experts for next layer (layer_index + 1) and prefetch
-  if (layer_index + 1 < cfg_.num_layers && cfg_.prefetch_top_m > 0) {
-    std::unordered_map<int32_t, double> scores;
-    for (const auto& rec : routed) {
-      const uint64_t tkey = (static_cast<uint64_t>(layer_index) << 32) |
-                            static_cast<uint64_t>(static_cast<uint32_t>(rec.expert_id));
-      const auto it = transitions_.find(tkey);
-      if (it == transitions_.end()) continue;
-      for (const auto& [next_e, sc] : it->second) {
-        scores[next_e] += sc;
-      }
-    }
-    if (!scores.empty()) {
-      std::vector<std::pair<double, int32_t>> ranked;
-      ranked.reserve(scores.size());
-      for (const auto& [eid, sc] : scores) ranked.emplace_back(sc, eid);
-      const size_t m = std::min(cfg_.prefetch_top_m, ranked.size());
-      std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(m),
-                        ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-      std::vector<int32_t> cands;
-      cands.reserve(m);
-      for (size_t i = 0; i < m; ++i) {
-        // Only prefetch high-confidence transitions
-        if (ranked[i].first >= 1.5) cands.push_back(ranked[i].second);
-      }
-      if (!cands.empty()) {
-        (void)prefetch_hint(layer_index + 1, cands);
-      }
+  auto cands = predict_next_layer(layer_index, routed);
+  if (!cands.empty()) {
+    (void)prefetch_hint(layer_index + 1, cands);
+  }
+}
+
+std::vector<int32_t> PredictiveCoActivationScheduler::predict_next_layer(
+    int32_t layer_index, std::span<const ExpertAccessRecord> routed) const {
+  if (layer_index + 1 >= cfg_.num_layers || cfg_.prefetch_top_m == 0) return {};
+  std::unordered_map<int32_t, double> scores;
+  for (const auto& rec : routed) {
+    const uint64_t tkey = (static_cast<uint64_t>(layer_index) << 32) |
+                          static_cast<uint64_t>(static_cast<uint32_t>(rec.expert_id));
+    const auto it = transitions_.find(tkey);
+    if (it == transitions_.end()) continue;
+    for (const auto& [next_e, sc] : it->second) {
+      scores[next_e] += sc;
     }
   }
+  if (scores.empty()) return {};
+  std::vector<std::pair<double, int32_t>> ranked;
+  ranked.reserve(scores.size());
+  for (const auto& [eid, sc] : scores) ranked.emplace_back(sc, eid);
+  const size_t m = std::min(cfg_.prefetch_top_m, ranked.size());
+  std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(m),
+                    ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::vector<int32_t> cands;
+  cands.reserve(m);
+  for (size_t i = 0; i < m; ++i) {
+    if (ranked[i].first >= 1.5) cands.push_back(ranked[i].second);
+  }
+  return cands;
 }
 
 std::vector<TraceBenchmarkResult> run_scheduler_trace_suite(const SchedulerConfig& cfg) {

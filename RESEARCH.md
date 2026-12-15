@@ -108,3 +108,22 @@ Aether will not claim algorithmic novelty without literature grounding and empir
 | **Apple / AMD** | **Metal** / **HIP & Vulkan** | Native unified-memory acceleration on Apple Silicon; HIP/Vulkan compute for AMD GPUs and APUs. |
 | **Tooling & Calibration** | **Python 3 + PyTorch/NumPy/Safetensors** | Rapid reference validation, quantization calibration, and reproducible benchmarking without shipping Python in the C++ inference runtime. |
 | **Testing** | **GoogleTest + pytest** | Unit/fuzz testing in C++ alongside automated tensor-level parity tests against PyTorch `transformers`. |
+
+---
+
+## 6. DeepSeek Engram Conditional Memory (`arXiv:2601.07372`) & Research Throughput Targets
+
+Published in January 2026 (*"Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models"*, `arXiv:2601.07372`), DeepSeek Engram introduces $O(1)$ static conditional memory alongside conditional compute (MoE):
+
+1. **Structural Mechanism:**
+   - **Tokenizer Canonicalization (`CompressedTokenizer`):** Collapses equivalent surface variants (case, whitespace markers, diacritics) into a denser canonical vocabulary space before hashing.
+   - **Deterministic Multi-Head $N$-gram Hashing (`NgramHashMapping`):** Maps token suffixes (`2-gram`, `3-gram`, etc.) across multiple heads and prime-sized embedding tables using deterministic modulo hashing. Because table addresses depend **only** on input token IDs and never on hidden activations, lookups for all equipped layers can be prefetched asynchronously from host RAM or NVMe before Layer 0 runs.
+   - **Context-Aware Gating & `ShortConv`:** Projects gathered embeddings to $K, V$, computes RMSNorm-aligned dot-product gate $\alpha = \sigma(\text{RMSNorm}(h) \cdot \text{RMSNorm}(k) / \sqrt{d})$ (with optional sign-preserving square root), modulates $V$, and fuses a depthwise causal `Conv1d` + SiLU branch residually back into the hidden state (`h + gated + conv_out`).
+2. **Design Fit for Aether Standalone Engrams:**
+   - Massive Engram tables can remain in **System RAM or NVMe** (`vram_table_bytes = 0`) via `ThreeTierPagedTable` + background I/O worker prefetching, reserving consumer VRAM (e.g., RTX 5080 16 GB) for active transformer weights, KV cache, and Mana's audio/desktop stack.
+   - Standalone Engram packages (`engram_config.json`, `engram_weights.safetensors`, `engram_tables.bin`) hot-attach and detach without modifying base model weights (`--engram`, `POST /aether/engram`).
+3. **Aspirational Performance Targets *(Research Goals — Not Verified Achieved Hardware Speeds)*:**
+   - **Minimum target:** Exceed **3 tokens/s** when running large offloaded MoE/Engram models beyond VRAM capacity.
+   - **Initial milestone:** **10 tokens/s** interactive local throughput.
+   - **Long-term research target:** **100 tokens/s** via overlapped async I/O, predictive co-activation prefetching, and Engram offloading.
+   - These remain research milestones for large out-of-VRAM models and are explicitly separated from measured RTX 5080 benchmarks in `BENCHMARKS.md`.

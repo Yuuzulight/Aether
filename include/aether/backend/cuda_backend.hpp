@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "aether/backend/cuda_driver.hpp"
+#include "aether/backend/cuda_moe_streamer.hpp"
 #include "aether/backend/device.hpp"
 #include "aether/core/status.hpp"
 #include "aether/format/gguf.hpp"
@@ -15,8 +16,11 @@
 #include "aether/model/config.hpp"
 #include "aether/model/transformer.hpp"
 #include "aether/quant/compiler.hpp"
+#include "aether/scheduler/expert_scheduler.hpp"
 
 namespace aether {
+
+class StandaloneEngramRuntime;
 
 // Real CUDA Backend using the CUDA Driver API + PTX JIT (runs without nvcc/cudart).
 class CudaBackend final : public Backend {
@@ -107,6 +111,15 @@ class CudaBackend final : public Backend {
   Status launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z, CuDevicePtr d_w,
                                   uint32_t num_heads, uint32_t head_dim, double eps);
 
+  Status launch_axpy(CuDevicePtr d_dst, CuDevicePtr d_src, float scale, uint32_t n);
+  Status launch_engram_gate_dot(CuDevicePtr d_alpha_out, CuDevicePtr d_h_norm, CuDevicePtr d_k_norm,
+                                uint32_t n, float inv_sqrt_d, uint32_t use_sqrt_gate);
+  Status launch_engram_scale_ptr(CuDevicePtr d_out, CuDevicePtr d_v, CuDevicePtr d_alpha_ptr,
+                                 uint32_t n);
+  Status launch_engram_shortconv_silu_add(CuDevicePtr d_x, CuDevicePtr d_gated, CuDevicePtr d_conv_in,
+                                          CuDevicePtr d_conv_state, CuDevicePtr d_conv_w,
+                                          uint32_t dim, uint32_t kernel);
+
  private:
   CudaBackend() = default;
 
@@ -117,6 +130,7 @@ class CudaBackend final : public Backend {
   CuModule mod_ = nullptr;
   CuModule batch_mod_ = nullptr;
   CuModule hybrid_mod_ = nullptr;
+  CuModule engram_mod_ = nullptr;
 
   CuFunction fn_rms_f32_ = nullptr, fn_rms_bf16_ = nullptr, fn_rms_f16_ = nullptr;
   CuFunction fn_rope_f32_ = nullptr;
@@ -136,6 +150,8 @@ class CudaBackend final : public Backend {
   CuFunction fn_gemm_q4k_ = nullptr, fn_gemm_q6k_ = nullptr;
   CuFunction fn_rope_partial_ = nullptr, fn_split_q_gate_ = nullptr, fn_mul_sigmoid_ = nullptr;
   CuFunction fn_conv1d_silu_ = nullptr, fn_gated_delta_ = nullptr, fn_rmsnorm_silu_ = nullptr;
+  CuFunction fn_axpy_f32_ = nullptr, fn_engram_gate_dot_ = nullptr;
+  CuFunction fn_engram_scale_ptr_ = nullptr, fn_engram_shortconv_silu_add_ = nullptr;
 };
 
 // GPU-resident transformer execution runner keeping weights, KV cache, RoPE table, and scratch
@@ -145,7 +161,8 @@ class CudaModelRunner {
   static Result<std::unique_ptr<CudaModelRunner>> create(
       CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0,
-      const QuantManifest* quant_manifest = nullptr, bool kv_quant_q8 = false);
+      const QuantManifest* quant_manifest = nullptr, bool kv_quant_q8 = false,
+      uint64_t ram_budget_bytes = 0);
   static Result<std::unique_ptr<CudaModelRunner>> create_from_gguf(
       CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false);
@@ -156,12 +173,26 @@ class CudaModelRunner {
 
   void reset_kv();
   void rollback_kv(int32_t new_seq_len) {
-    if (new_seq_len >= 0 && new_seq_len <= seq_len_) seq_len_ = new_seq_len;
+    if (new_seq_len >= 0 && new_seq_len <= seq_len_) {
+      seq_len_ = new_seq_len;
+      if (engram_token_history_.size() > static_cast<size_t>(new_seq_len)) {
+        engram_token_history_.resize(static_cast<size_t>(new_seq_len));
+      }
+    }
   }
   int32_t seq_len() const { return seq_len_; }
   int32_t max_seq_len() const { return max_seq_len_; }
-  uint64_t allocated_vram_bytes() const { return total_vram_bytes_; }
+  uint64_t allocated_vram_bytes() const {
+    return total_vram_bytes_ + (moe_streamer_ ? moe_streamer_->vram_used_bytes() : 0);
+  }
   bool kv_quant_q8() const { return kv_quant_q8_; }
+
+  void set_engram_runtime(StandaloneEngramRuntime* engram) { engram_ = engram; }
+  void set_expert_scheduler(ExpertScheduler* scheduler) { expert_scheduler_ = scheduler; }
+  Status resize_moe_budget(uint64_t vram_budget_bytes, uint64_t ram_budget_bytes);
+  MoeStreamerStats moe_streamer_stats() const {
+    return moe_streamer_ ? moe_streamer_->stats() : MoeStreamerStats{};
+  }
 
   Status forward_token(int32_t token_id, int32_t pos, std::span<float> logits_out,
                        const std::atomic<bool>* cancel_flag = nullptr);
@@ -191,12 +222,16 @@ class CudaModelRunner {
   struct GpuLayer {
     bool is_delta_net = false;
     bool is_gated_attn = false;
+    bool is_moe = false;
+    bool has_shared_expert = false;
     GpuTensor in_ln, q_proj, k_proj, v_proj, o_proj;
     GpuTensor q_bias, k_bias, v_bias, o_bias;
     GpuTensor q_norm, k_norm;
     GpuTensor qkv_proj, z_proj, alpha_proj, beta_proj, ssm_out;
     GpuTensor conv1d_w, ssm_a, dt_bias, ssm_norm;
     GpuTensor post_ln, gate_proj, up_proj, down_proj;
+    GpuTensor router_gate, shared_gate, shared_up, shared_down, shared_gate_scalar;
+    int32_t shared_inter_size = 0;
     CuDevicePtr k_cache = 0;
     CuDevicePtr v_cache = 0;
     CuDevicePtr delta_s = 0;
@@ -227,6 +262,7 @@ class CudaModelRunner {
   CudaBackend* backend_ = nullptr;
   ModelConfig cfg_{};
   bool is_qwen35_hybrid_ = false;
+  bool is_moe_ = false;
   int32_t delta_kh_ = 0;
   int32_t delta_vh_ = 0;
   int32_t delta_hd_ = 0;
@@ -253,7 +289,12 @@ class CudaModelRunner {
   CuDevicePtr d_attn_out_ = 0, d_proj_out_ = 0, d_gate_ = 0, d_up_ = 0, d_swi_ = 0;
   CuDevicePtr d_qkv_ = 0, d_z_ = 0, d_alpha_ = 0, d_beta_ = 0, d_q_gate_ = 0, d_attn_gate_ = 0;
   CuDevicePtr d_logits_ = 0, d_scores_ = 0;
+  CuDevicePtr d_router_logits_ = 0, d_exp_out_ = 0;
   std::vector<CuDevicePtr> owned_allocs_;
+  std::unique_ptr<CudaMoeStreamer> moe_streamer_;
+  StandaloneEngramRuntime* engram_ = nullptr;
+  ExpertScheduler* expert_scheduler_ = nullptr;
+  std::vector<int32_t> engram_token_history_;
 };
 
 }  // namespace aether

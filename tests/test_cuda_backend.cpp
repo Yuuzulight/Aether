@@ -8,6 +8,7 @@
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/backend/cuda_ptx.hpp"
 #include "aether/backend/cuda_ptx_batch.hpp"
+#include "aether/backend/cuda_ptx_engram.hpp"
 #include "aether/core/dtype.hpp"
 #include "test_utils.hpp"
 
@@ -39,6 +40,18 @@ TEST(CudaBackendTest, PtxModulesContainAllExpectedEntryPoints) {
   for (const char* name : batch_entries) {
     EXPECT_NE(ptx_batch.find(std::string(".visible .entry ") + name), std::string::npos)
         << "Missing batch PTX entry: " << name;
+  }
+
+  const std::string ptx_engram(aether::kAetherCudaEngramPtx);
+  const char* engram_entries[] = {
+      "axpy_f32",
+      "engram_gate_dot_f32",
+      "engram_scale_ptr_f32",
+      "engram_shortconv_silu_add_f32",
+  };
+  for (const char* name : engram_entries) {
+    EXPECT_NE(ptx_engram.find(std::string(".visible .entry ") + name), std::string::npos)
+        << "Missing engram PTX entry: " << name;
   }
 }
 
@@ -133,6 +146,68 @@ TEST(CudaBackendTest, AllKernelsMatchCpuReference) {
     ASSERT_TRUE(cpu.gqa_attention(oc, q, k, v, 4, 2, 2, 2).is_ok());
     ASSERT_TRUE(cuda.gqa_attention(og, q, k, v, 4, 2, 2, 2).is_ok());
     for (int i = 0; i < 8; ++i) EXPECT_NEAR(og[i], oc[i], 1e-3f);
+  }
+
+  // 6. Engram & AXPY kernels
+  {
+    auto& drv = aether::CudaDriver::instance();
+    drv.set_current_context(cuda.context());
+    const uint32_t dim = 6;
+    const uint32_t K = 3;
+    std::vector<float> h_x = {1.0f, -0.5f, 2.0f, 0.25f, -1.0f, 0.5f};
+    std::vector<float> h_hnorm = {0.5f, 1.0f, -0.5f, 0.25f, 2.0f, -1.0f};
+    std::vector<float> h_knorm = {1.0f, 0.5f, 0.5f, -0.5f, 1.0f, -0.25f};
+    std::vector<float> h_v = {0.2f, -0.4f, 0.6f, 0.8f, -1.0f, 1.2f};
+    std::vector<float> h_conv_in = {0.3f, -0.2f, 0.5f, -0.1f, 0.4f, 0.6f};
+    std::vector<float> h_conv_w(dim * K);
+    for (size_t i = 0; i < h_conv_w.size(); ++i) h_conv_w[i] = 0.1f * static_cast<float>((i % 5) + 1);
+    std::vector<float> h_state(dim * (K - 1), 0.25f);
+
+    // CPU reference
+    double dot = 0.0;
+    for (uint32_t i = 0; i < dim; ++i) dot += double(h_hnorm[i]) * double(h_knorm[i]);
+    const float raw_s = static_cast<float>(dot) / std::sqrt(static_cast<float>(dim));
+    const float sq_s = std::copysign(std::sqrt(std::abs(raw_s)), raw_s);
+    const float alpha_cpu = 1.0f / (1.0f + std::exp(-sq_s));
+    std::vector<float> expected_x(dim);
+    for (uint32_t d = 0; d < dim; ++d) {
+      const float gated = alpha_cpu * h_v[d];
+      float acc = h_conv_in[d] * h_conv_w[d * K + (K - 1)];
+      for (uint32_t j = 0; j < K - 1; ++j) acc += h_state[d * (K - 1) + j] * h_conv_w[d * K + j];
+      const float silu = acc / (1.0f + std::exp(-acc));
+      expected_x[d] = h_x[d] + gated + silu + 0.5f * h_v[d];  // includes final axpy(0.5)
+    }
+
+    auto dx = cuda.upload_bytes(h_x.data(), h_x.size() * sizeof(float)).value();
+    auto dhn = cuda.upload_bytes(h_hnorm.data(), h_hnorm.size() * sizeof(float)).value();
+    auto dkn = cuda.upload_bytes(h_knorm.data(), h_knorm.size() * sizeof(float)).value();
+    auto dv = cuda.upload_bytes(h_v.data(), h_v.size() * sizeof(float)).value();
+    auto dci = cuda.upload_bytes(h_conv_in.data(), h_conv_in.size() * sizeof(float)).value();
+    auto dcw = cuda.upload_bytes(h_conv_w.data(), h_conv_w.size() * sizeof(float)).value();
+    auto dcs = cuda.upload_bytes(h_state.data(), h_state.size() * sizeof(float)).value();
+    auto dalpha = drv.mem_alloc(sizeof(float)).value();
+    auto dgated = drv.mem_alloc(dim * sizeof(float)).value();
+
+    ASSERT_TRUE(cuda.launch_engram_gate_dot(dalpha, dhn, dkn, dim,
+                                            1.0f / std::sqrt(static_cast<float>(dim)), 1)
+                    .is_ok());
+    ASSERT_TRUE(cuda.launch_engram_scale_ptr(dgated, dv, dalpha, dim).is_ok());
+    ASSERT_TRUE(cuda.launch_engram_shortconv_silu_add(dx, dgated, dci, dcs, dcw, dim, K).is_ok());
+    ASSERT_TRUE(cuda.launch_axpy(dx, dv, 0.5f, dim).is_ok());
+    ASSERT_TRUE(cuda.synchronize().is_ok());
+
+    std::vector<float> got_x(dim);
+    float got_alpha = 0.0f;
+    ASSERT_TRUE(drv.memcpy_dtoh(&got_alpha, dalpha, sizeof(float)).is_ok());
+    ASSERT_TRUE(drv.memcpy_dtoh(got_x.data(), dx, dim * sizeof(float)).is_ok());
+    EXPECT_NEAR(got_alpha, alpha_cpu, 1e-4f);
+    for (uint32_t d = 0; d < dim; ++d) {
+      EXPECT_NEAR(got_x[d], expected_x[d], 1e-4f);
+    }
+
+    for (auto p : {dx, dhn, dkn, dv, dci, dcw, dcs, dalpha, dgated}) {
+      EXPECT_TRUE(cuda.free_device(p).is_ok());
+    }
   }
 }
 

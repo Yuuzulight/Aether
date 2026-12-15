@@ -1,5 +1,6 @@
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/core/thread_pool.hpp"
+#include "aether/memory/engram.hpp"
 #include "aether/model/rope.hpp"
 
 #include <atomic>
@@ -12,6 +13,7 @@
 
 #include "aether/backend/cuda_ptx.hpp"
 #include "aether/backend/cuda_ptx_batch.hpp"
+#include "aether/backend/cuda_ptx_engram.hpp"
 #include "aether/backend/cuda_ptx_hybrid.hpp"
 #include "aether/core/dtype.hpp"
 #include "aether/quant/formats.hpp"
@@ -68,6 +70,10 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (!hybrid_res) return hybrid_res.status();
   backend->hybrid_mod_ = hybrid_res.value();
 
+  auto engram_res = drv.load_ptx(kAetherCudaEngramPtx);
+  if (!engram_res) return engram_res.status();
+  backend->engram_mod_ = engram_res.value();
+
   auto load_fn = [&](CuFunction& dst, const char* name) -> Status {
     auto f = drv.get_function(backend->mod_, name);
     if (!f) return f.status();
@@ -82,6 +88,12 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   };
   auto load_hybrid_fn = [&](CuFunction& dst, const char* name) -> Status {
     auto f = drv.get_function(backend->hybrid_mod_, name);
+    if (!f) return f.status();
+    dst = f.value();
+    return Status::ok();
+  };
+  auto load_engram_fn = [&](CuFunction& dst, const char* name) -> Status {
+    auto f = drv.get_function(backend->engram_mod_, name);
     if (!f) return f.status();
     dst = f.value();
     return Status::ok();
@@ -127,6 +139,10 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_hybrid_fn(backend->fn_conv1d_silu_, "conv1d_silu_step_f32");
   if (st) st = load_hybrid_fn(backend->fn_gated_delta_, "gated_delta_step_f32");
   if (st) st = load_hybrid_fn(backend->fn_rmsnorm_silu_, "rmsnorm_silu_gate_f32");
+  if (st) st = load_engram_fn(backend->fn_axpy_f32_, "axpy_f32");
+  if (st) st = load_engram_fn(backend->fn_engram_gate_dot_, "engram_gate_dot_f32");
+  if (st) st = load_engram_fn(backend->fn_engram_scale_ptr_, "engram_scale_ptr_f32");
+  if (st) st = load_engram_fn(backend->fn_engram_shortconv_silu_add_, "engram_shortconv_silu_add_f32");
   if (!st) return st;
 
   return backend;
@@ -135,6 +151,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
 CudaBackend::~CudaBackend() {
   auto& drv = CudaDriver::instance();
   if (ctx_) drv.set_current_context(ctx_);
+  if (engram_mod_) drv.unload_module(engram_mod_);
   if (hybrid_mod_) drv.unload_module(hybrid_mod_);
   if (batch_mod_) drv.unload_module(batch_mod_);
   if (mod_) drv.unload_module(mod_);
@@ -404,6 +421,39 @@ Status CudaBackend::launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z,
       fn_rmsnorm_silu_, num_heads, 1, 1, 256, 1, 1, 0, stream_, params);
 }
 
+Status CudaBackend::launch_axpy(CuDevicePtr d_dst, CuDevicePtr d_src, float scale, uint32_t n) {
+  void* params[] = {&d_dst, &d_src, &scale, &n};
+  return CudaDriver::instance().launch_kernel(
+      fn_axpy_f32_, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_engram_gate_dot(CuDevicePtr d_alpha_out, CuDevicePtr d_h_norm,
+                                           CuDevicePtr d_k_norm, uint32_t n, float inv_sqrt_d,
+                                           uint32_t use_sqrt_gate) {
+  void* params[] = {&d_alpha_out, &d_h_norm, &d_k_norm, &n, &inv_sqrt_d, &use_sqrt_gate};
+  return CudaDriver::instance().launch_kernel(
+      fn_engram_gate_dot_, 1, 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_engram_scale_ptr(CuDevicePtr d_out, CuDevicePtr d_v,
+                                            CuDevicePtr d_alpha_ptr, uint32_t n) {
+  void* params[] = {&d_out, &d_v, &d_alpha_ptr, &n};
+  return CudaDriver::instance().launch_kernel(
+      fn_engram_scale_ptr_, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_engram_shortconv_silu_add(CuDevicePtr d_x, CuDevicePtr d_gated,
+                                                     CuDevicePtr d_conv_in, CuDevicePtr d_conv_state,
+                                                     CuDevicePtr d_conv_w, uint32_t dim,
+                                                     uint32_t kernel) {
+  if (kernel == 0) {
+    return Status::err(ErrorCode::InvalidArgument, "engram shortconv kernel must be positive");
+  }
+  void* params[] = {&d_x, &d_gated, &d_conv_in, &d_conv_state, &d_conv_w, &dim, &kernel};
+  return CudaDriver::instance().launch_kernel(
+      fn_engram_shortconv_silu_add_, ceil_div(dim, 256), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
 Status CudaBackend::rms_norm(std::span<float> out, std::span<const float> x,
                              const TensorView& weight, double eps) {
   if (out.size() != x.size() || x.empty() || weight.shape.size() != 1 ||
@@ -618,6 +668,7 @@ Status CudaBackend::synchronize() {
 CudaModelRunner::~CudaModelRunner() { release_all(); }
 
 void CudaModelRunner::release_all() {
+  moe_streamer_.reset();
   if (!backend_) return;
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
@@ -625,6 +676,15 @@ void CudaModelRunner::release_all() {
     drv.mem_free(p);
   }
   owned_allocs_.clear();
+}
+
+Status CudaModelRunner::resize_moe_budget(uint64_t vram_budget_bytes, uint64_t ram_budget_bytes) {
+  if (!moe_streamer_) return Status::ok();
+  uint64_t avail_vram = 0;
+  if (vram_budget_bytes > 0) {
+    avail_vram = (vram_budget_bytes > total_vram_bytes_) ? (vram_budget_bytes - total_vram_bytes_) : 1;
+  }
+  return moe_streamer_->resize_budget(avail_vram, ram_budget_bytes);
 }
 
 Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_tensor(
@@ -904,12 +964,21 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   total_vram_bytes_ += rope_bytes;
 
   const size_t B = static_cast<size_t>(kPrefillBatch);
+  const size_t ffn_b = is_moe_ ? 1 : B;
+  int32_t eff_inter = cfg.intermediate_size;
+  if (is_moe_) {
+    eff_inter = std::max(eff_inter,
+                         cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size);
+    for (const auto& gl : layers_) {
+      if (gl.has_shared_expert) eff_inter = std::max(eff_inter, gl.shared_inter_size);
+    }
+  }
   const size_t h_bytes = B * static_cast<size_t>(cfg.hidden_size) * sizeof(float);
   const size_t q_bytes =
       B * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(float);
   const size_t kv_bytes =
       B * static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(float);
-  const size_t inter_bytes = B * static_cast<size_t>(cfg.intermediate_size) * sizeof(float);
+  const size_t inter_bytes = ffn_b * static_cast<size_t>(std::max(1, eff_inter)) * sizeof(float);
   const size_t logits_bytes = static_cast<size_t>(cfg.vocab_size) * sizeof(float);
   const size_t scores_bytes =
       B * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(max_seq_len) * sizeof(float);
@@ -942,13 +1011,18 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
     if (st) st = alloc_tracked(2u * q1_b, d_q_gate_);
     if (st) st = alloc_tracked(q1_b, d_attn_gate_);
   }
+  if (st && is_moe_) {
+    st = alloc_tracked(static_cast<size_t>(std::max(1, cfg.num_local_experts)) * sizeof(float),
+                       d_router_logits_);
+    if (st) st = alloc_tracked(static_cast<size_t>(cfg.hidden_size) * sizeof(float), d_exp_out_);
+  }
   return st;
 }
 
 Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
     CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
     int32_t max_seq_len, uint64_t vram_budget_bytes, const QuantManifest* quant_manifest,
-    bool kv_quant_q8) {
+    bool kv_quant_q8, uint64_t ram_budget_bytes) {
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
   if (max_seq_len <= 0) return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be > 0");
@@ -964,6 +1038,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
   auto runner = std::unique_ptr<CudaModelRunner>(new CudaModelRunner());
   runner->backend_ = &backend;
   runner->cfg_ = cfg;
+  runner->is_moe_ = cfg.is_moe();
   runner->max_seq_len_ = max_seq_len;
   runner->quant_manifest_ = quant_manifest;
   runner->kv_quant_q8_ = kv_quant_q8;
@@ -1017,6 +1092,9 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
                   : (static_cast<size_t>(max_seq_len) * kv_stride * sizeof(float));
 
   runner->layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
+  std::vector<LayerExpertSources> moe_sources;
+  if (runner->is_moe_) moe_sources.resize(static_cast<size_t>(cfg.num_hidden_layers));
+
   for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
     auto& gl = runner->layers_[static_cast<size_t>(l)];
@@ -1032,9 +1110,34 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
     if (st) st = check_and_upload(p + "self_attn.q_norm.weight", false, gl.q_norm);
     if (st) st = check_and_upload(p + "self_attn.k_norm.weight", false, gl.k_norm);
     if (st) st = check_and_upload(p + "post_attention_layernorm.weight", true, gl.post_ln);
-    if (st) st = check_and_upload(p + "mlp.gate_proj.weight", true, gl.gate_proj);
-    if (st) st = check_and_upload(p + "mlp.up_proj.weight", true, gl.up_proj);
-    if (st) st = check_and_upload(p + "mlp.down_proj.weight", true, gl.down_proj);
+    if (runner->is_moe_ && archive.contains(p + "mlp.gate.weight")) {
+      gl.is_moe = true;
+      if (st) st = check_and_upload(p + "mlp.gate.weight", true, gl.router_gate);
+      auto& ls = moe_sources[static_cast<size_t>(l)];
+      ls.experts.reserve(static_cast<size_t>(cfg.num_local_experts));
+      for (int32_t e = 0; e < cfg.num_local_experts; ++e) {
+        const std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+        auto eg = archive.tensor(ep + "gate_proj.weight");
+        auto eu = archive.tensor(ep + "up_proj.weight");
+        auto ed = archive.tensor(ep + "down_proj.weight");
+        if (!eg) return eg.status();
+        if (!eu) return eu.status();
+        if (!ed) return ed.status();
+        ls.experts.push_back(ExpertSourceSpec{eg.value(), eu.value(), ed.value()});
+      }
+      if (st && archive.contains(p + "mlp.shared_expert.gate_proj.weight")) {
+        gl.has_shared_expert = true;
+        if (st) st = check_and_upload(p + "mlp.shared_expert.gate_proj.weight", true, gl.shared_gate);
+        if (st) gl.shared_inter_size = static_cast<int32_t>(gl.shared_gate.rows);
+        if (st) st = check_and_upload(p + "mlp.shared_expert.up_proj.weight", true, gl.shared_up);
+        if (st) st = check_and_upload(p + "mlp.shared_expert.down_proj.weight", true, gl.shared_down);
+        if (st) st = check_and_upload(p + "mlp.shared_expert_gate.weight", false, gl.shared_gate_scalar);
+      }
+    } else {
+      if (st) st = check_and_upload(p + "mlp.gate_proj.weight", true, gl.gate_proj);
+      if (st) st = check_and_upload(p + "mlp.up_proj.weight", true, gl.up_proj);
+      if (st) st = check_and_upload(p + "mlp.down_proj.weight", true, gl.down_proj);
+    }
     if (st) st = alloc_tracked(kv_layer_bytes, gl.k_cache);
     if (st) st = alloc_tracked(kv_layer_bytes, gl.v_cache);
     if (!st) return st;
@@ -1043,6 +1146,25 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
 
   st = runner->allocate_runtime_buffers(backend, cfg, max_seq_len, vram_budget_bytes);
   if (!st) return st;
+
+  if (runner->is_moe_) {
+    MoeConfig mc;
+    mc.num_routed_experts = cfg.num_local_experts;
+    mc.num_experts_per_tok = std::max(1, cfg.num_experts_per_tok);
+    mc.moe_intermediate_size =
+        cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size;
+    mc.norm_topk_prob = true;
+    uint64_t avail_moe_vram = 0;
+    if (vram_budget_bytes > 0) {
+      avail_moe_vram = (vram_budget_bytes > runner->total_vram_bytes_)
+                           ? (vram_budget_bytes - runner->total_vram_bytes_)
+                           : 1;
+    }
+    auto ms = CudaMoeStreamer::create(backend, mc, cfg.hidden_size, std::move(moe_sources),
+                                      avail_moe_vram, ram_budget_bytes);
+    if (!ms) return ms.status();
+    runner->moe_streamer_ = std::move(ms.value());
+  }
   return runner;
 }
 
@@ -1203,6 +1325,8 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
 
 void CudaModelRunner::reset_kv() {
   seq_len_ = 0;
+  engram_token_history_.clear();
+  if (engram_) engram_->reset_state();
   if (!is_qwen35_hybrid_ || !backend_) return;
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
@@ -1276,6 +1400,11 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
       return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
     }
     const auto& gl = layers_[static_cast<size_t>(l)];
+
+    if (engram_ && engram_->has_layer(l)) {
+      st = engram_->apply_layer_cuda(*backend_, l, engram_token_history_, d_x_);
+      if (!st) return st;
+    }
 
     st = backend_->launch_rms_norm(d_xb_, d_x_, gl.in_ln.ptr, gl.in_ln.dtype, 1, H, cfg_.rms_norm_eps);
     if (!st) return st;
@@ -1354,10 +1483,32 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
 
     if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
-    if (st) st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
-    if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
-    if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, INTER);
-    if (st) st = launch_linear(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
+    if (st) {
+      if (gl.is_moe && moe_streamer_) {
+        SharedExpertGpu shared{};
+        const SharedExpertGpu* shared_ptr = nullptr;
+        if (gl.has_shared_expert) {
+          shared.gate_ptr = gl.shared_gate.ptr;
+          shared.up_ptr = gl.shared_up.ptr;
+          shared.down_ptr = gl.shared_down.ptr;
+          shared.gate_scalar_ptr = gl.shared_gate_scalar.ptr;
+          shared.gate_dtype = gl.shared_gate.dtype;
+          shared.up_dtype = gl.shared_up.dtype;
+          shared.down_dtype = gl.shared_down.dtype;
+          shared.gate_scalar_dtype = gl.shared_gate_scalar.dtype;
+          shared.intermediate_size = gl.shared_inter_size;
+          shared_ptr = &shared;
+        }
+        st = moe_streamer_->forward_layer(
+            l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
+            d_swi_, d_exp_out_, d_router_logits_, shared_ptr, expert_scheduler_);
+      } else {
+        st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
+        if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
+        if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, INTER);
+        if (st) st = launch_linear(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
+      }
+    }
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
     if (!st) return st;
   }
@@ -1393,6 +1544,14 @@ Status CudaModelRunner::forward_embedding(std::span<const float> embedding, int3
   Status st = drv.stream_synchronize(backend_->stream());
   if (st) st = drv.memcpy_htod(d_x_, embedding.data(), embedding.size_bytes());
   if (!st) return st;
+  if (static_cast<int32_t>(engram_token_history_.size()) > kv_pos) {
+    engram_token_history_.resize(static_cast<size_t>(kv_pos));
+  }
+  engram_token_history_.push_back(0);
+  if (engram_) {
+    st = engram_->begin_step_prefetch(engram_token_history_);
+    if (!st) return st;
+  }
   return forward_x_device(kv_pos, pos_t, pos_h, pos_w, logits_out, compute_logits, cancel_flag);
 }
 
@@ -1455,6 +1614,14 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
         d_x_, embed_tokens_.ptr, embed_tokens_.dtype, static_cast<uint32_t>(token_id), H);
   }
   if (!st) return st;
+  if (static_cast<int32_t>(engram_token_history_.size()) > kv_pos) {
+    engram_token_history_.resize(static_cast<size_t>(kv_pos));
+  }
+  engram_token_history_.push_back(token_id);
+  if (engram_) {
+    st = engram_->begin_step_prefetch(engram_token_history_);
+    if (!st) return st;
+  }
   return forward_x_device(kv_pos, pos_t, pos_h, pos_w, logits_out, compute_logits, cancel_flag);
 }
 
@@ -1616,7 +1783,7 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
   if (tokens.size() == 1) {
     return forward_token(tokens[0], seq_len_, final_logits_out, cancel_flag);
   }
-  if (is_qwen35_hybrid_) {
+  if (is_qwen35_hybrid_ || is_moe_ || engram_ != nullptr) {
     const int32_t base_pos = seq_len_;
     for (size_t i = 0; i < tokens.size(); ++i) {
       const bool is_last = (i + 1 == tokens.size());

@@ -19,6 +19,8 @@
 
 namespace aether {
 
+class StandaloneEngramRuntime;
+
 enum class LayerAttentionKind {
   GqaSoftmax = 0,
   GatedDeltaNet,
@@ -92,20 +94,27 @@ class HybridTransformerModel {
 
   Status forward_token(Backend& backend, int32_t token_id, int32_t pos, SequenceState& state,
                        std::span<float> logits_out, ExpertScheduler* scheduler = nullptr,
-                       const std::atomic<bool>* cancel_flag = nullptr) const;
+                       const std::atomic<bool>* cancel_flag = nullptr,
+                       StandaloneEngramRuntime* engram = nullptr,
+                       std::span<const int32_t> token_history = {}) const;
   Status forward_token_pos(Backend& backend, int32_t token_id, int32_t kv_pos, int32_t pos_t,
                            int32_t pos_h, int32_t pos_w, SequenceState& state,
                            std::span<float> logits_out, bool compute_logits = true,
                            ExpertScheduler* scheduler = nullptr,
-                           const std::atomic<bool>* cancel_flag = nullptr) const;
+                           const std::atomic<bool>* cancel_flag = nullptr,
+                           StandaloneEngramRuntime* engram = nullptr,
+                           std::span<const int32_t> token_history = {}) const;
   Status forward_embedding(Backend& backend, std::span<const float> embedding, int32_t kv_pos,
                            int32_t pos_t, int32_t pos_h, int32_t pos_w, SequenceState& state,
                            std::span<float> logits_out, bool compute_logits = true,
                            ExpertScheduler* scheduler = nullptr,
-                           const std::atomic<bool>* cancel_flag = nullptr) const;
+                           const std::atomic<bool>* cancel_flag = nullptr,
+                           StandaloneEngramRuntime* engram = nullptr,
+                           std::span<const int32_t> token_history = {}) const;
   Status forward_sequence(Backend& backend, std::span<const int32_t> tokens, SequenceState& state,
                           std::span<float> final_logits_out, ExpertScheduler* scheduler = nullptr,
-                          const std::atomic<bool>* cancel_flag = nullptr) const;
+                          const std::atomic<bool>* cancel_flag = nullptr,
+                          StandaloneEngramRuntime* engram = nullptr) const;
 
   const HybridModelConfig& config() const { return cfg_; }
 

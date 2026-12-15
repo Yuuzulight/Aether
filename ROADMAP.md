@@ -71,3 +71,12 @@ This roadmap tracks every development milestone for Project Aether under Mashiro
 - [x] M6: Native PNG / JPEG / GIF / WebP image decoding
 - [x] M8: Native `qwen35` hybrid GGUF (3:1 Gated DeltaNet + gated GQA + partial/M-RoPE, CPU & CUDA)
 - [x] M9: Full GGUF CLIP/ViT + `qwen3vl_merger` vision encoder and 3D M-RoPE multimodal injection
+
+## v1.1 — Native & Standalone Engram + CUDA MoE Streaming (`Implemented`)
+- [x] **True Async I/O Worker & Pin-Safe Eviction (`ThreeTierPagedTable`):** Background NVMe/RAM prefetch worker thread, duplicate-prefetch coalescing, non-blocking `prefetch_async`, `read_page_slice`, and eviction-safe `pin_page`/`unpin_page`.
+- [x] **Native & Standalone DeepSeek Engram (`arXiv:2601.07372`):** Clean-room `CompressedTokenizer`, multi-head `NgramHashMapping`, RMSNorm context-aware sigmoid gate, depthwise causal `ShortConv` + SiLU, PTX 7.5 GPU kernels (`sm_120`), deterministic token-ID prefetching into System RAM / NVMe (`table_vram_bytes == 0`), `aether-cli --engram` / `engram-inspect`, and `POST /aether/engram` hot-attach/detach.
+- [x] **CUDA-Side Dynamic MoE Expert Streaming (`CudaMoeStreamer`):** 3-tier VRAM / System RAM / mmap-backing MoE expert cache integrated into `CudaModelRunner`, pin-safe LRU eviction, `PredictiveCoActivationScheduler` next-layer prefetching, zero cross-tier weight duplication, and live `resize_moe_budget`.
+- **Research Throughput Goals *(Aspirational Targets — Not Verified Achieved Hardware Speeds)*:**
+  - Minimum target for large out-of-VRAM models: `> 3 tok/s`
+  - Initial milestone: `10 tok/s`
+  - Long-term research target: `100 tok/s`

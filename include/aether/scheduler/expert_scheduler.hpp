@@ -40,6 +40,10 @@ class ExpertScheduler {
   virtual Status observe_routing(std::span<const ExpertAccessRecord> routed) = 0;
   virtual Status prefetch_hint(int32_t layer_index, std::span<const int32_t> candidate_experts) = 0;
   virtual MemoryTier resolve_expert_tier(int32_t layer_index, int32_t expert_id) const = 0;
+  virtual std::vector<int32_t> predict_next_layer(
+      int32_t /*layer_index*/, std::span<const ExpertAccessRecord> /*routed*/) const {
+    return {};
+  }
   virtual SchedulerTelemetry telemetry() const = 0;
 };
 

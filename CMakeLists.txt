@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(aether VERSION 1.0.0 LANGUAGES CXX)
+project(aether VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,12 +33,14 @@ add_library(aether_core STATIC
   src/backend/cpu_backend.cpp
   src/backend/cuda_driver.cpp
   src/backend/cuda_backend.cpp
+  src/backend/cuda_moe_streamer.cpp
   src/backend/hip/hip_backend.cpp
   src/backend/vulkan/vulkan_backend.cpp
   src/backend/factory.cpp
   src/memory/memory_manager.cpp
   src/memory/direct_io.cpp
   src/memory/paged_table.cpp
+  src/memory/engram.cpp
   src/scheduler/schedulers.cpp
   src/quant/formats.cpp
   src/quant/trellis.cpp
@@ -181,8 +183,10 @@ if(AETHER_BUILD_TESTS)
     test_gguf_execution
     test_cpu_ops
     test_cuda_backend
+    test_cuda_moe_streaming
     test_backends
     test_memory_tiers
+    test_engram
     test_scheduler
     test_quant
     test_moe_hybrid

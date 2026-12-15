@@ -1,4 +1,5 @@
 #include "aether/model/hybrid_model.hpp"
+#include "aether/memory/engram.hpp"
 #include "aether/model/rope.hpp"
 
 #include <algorithm>
@@ -96,21 +97,27 @@ Result<SequenceState> HybridTransformerModel::create_state(int32_t max_seq_len) 
 Status HybridTransformerModel::forward_token(Backend& backend, int32_t token_id, int32_t pos,
                                              SequenceState& state, std::span<float> logits_out,
                                              ExpertScheduler* scheduler,
-                                             const std::atomic<bool>* cancel_flag) const {
+                                             const std::atomic<bool>* cancel_flag,
+                                             StandaloneEngramRuntime* engram,
+                                             std::span<const int32_t> token_history) const {
   return forward_token_pos(backend, token_id, pos, pos, pos, pos, state, logits_out, true,
-                           scheduler, cancel_flag);
+                           scheduler, cancel_flag, engram, token_history);
 }
 
 Status HybridTransformerModel::forward_token_pos(Backend& backend, int32_t token_id, int32_t kv_pos,
                                                  int32_t pos_t, int32_t pos_h, int32_t pos_w,
                                                  SequenceState& state, std::span<float> logits_out,
                                                  bool compute_logits, ExpertScheduler* scheduler,
-                                                 const std::atomic<bool>* cancel_flag) const {
+                                                 const std::atomic<bool>* cancel_flag,
+                                                 StandaloneEngramRuntime* engram,
+                                                 std::span<const int32_t> token_history) const {
   std::vector<float> emb(static_cast<size_t>(cfg_.base.hidden_size));
   Status st = eval_embed_weight(backend, emb, embed_tokens_, token_id);
   if (!st) return st;
+  int32_t single_tok[1] = {token_id};
+  if (token_history.empty()) token_history = single_tok;
   return forward_embedding(backend, emb, kv_pos, pos_t, pos_h, pos_w, state, logits_out,
-                           compute_logits, scheduler, cancel_flag);
+                           compute_logits, scheduler, cancel_flag, engram, token_history);
 }
 
 Status HybridTransformerModel::forward_embedding(Backend& backend,
@@ -119,7 +126,9 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
                                                  SequenceState& state, std::span<float> logits_out,
                                                  bool compute_logits,
                                                  ExpertScheduler* scheduler,
-                                                 const std::atomic<bool>* cancel_flag) const {
+                                                 const std::atomic<bool>* cancel_flag,
+                                                 StandaloneEngramRuntime* engram,
+                                                 std::span<const int32_t> token_history) const {
   if (kv_pos < 0 || kv_pos >= state.max_seq_len()) {
     return Status::err(ErrorCode::BoundsError, "HybridTransformerModel pos out of bounds");
   }
@@ -141,10 +150,18 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
   std::vector<float> cs_row(static_cast<size_t>(rdim));
   build_mrope_cos_sin_row(cfg_.base, rope_inv_freq_, pos_t, pos_h, pos_w, cs_row);
   Status st;
+  if (engram) {
+    st = engram->begin_step_prefetch(token_history);
+    if (!st) return st;
+  }
 
   for (size_t l = 0; l < layers_.size(); ++l) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
       return Status::err(ErrorCode::Cancelled, "Hybrid inference cancelled");
+    }
+    if (engram && engram->has_layer(static_cast<int32_t>(l))) {
+      st = engram->apply_layer_cpu(backend, static_cast<int32_t>(l), token_history, x);
+      if (!st) return st;
     }
     const auto& lw = layers_[l];
     st = backend.rms_norm(xb, x, lw.input_layernorm, cfg_.base.rms_norm_eps);
@@ -257,7 +274,8 @@ Status HybridTransformerModel::forward_sequence(Backend& backend, std::span<cons
                                                 SequenceState& state,
                                                 std::span<float> final_logits_out,
                                                 ExpertScheduler* scheduler,
-                                                const std::atomic<bool>* cancel_flag) const {
+                                                const std::atomic<bool>* cancel_flag,
+                                                StandaloneEngramRuntime* engram) const {
   if (tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "Hybrid forward_sequence requires tokens");
   }
@@ -269,7 +287,7 @@ Status HybridTransformerModel::forward_sequence(Backend& backend, std::span<cons
     Status st = eval_embed_weight(backend, emb, embed_tokens_, tokens[i]);
     if (!st) return st;
     st = forward_embedding(backend, emb, p, p, p, p, state, final_logits_out, is_last,
-                           scheduler, cancel_flag);
+                           scheduler, cancel_flag, engram, tokens.subspan(0, i + 1));
     if (!st) return st;
   }
   return Status::ok();
@@ -354,6 +372,8 @@ Result<HybridTransformerModel> HybridTransformerModel::load_moe(const ModelConfi
         auto su = archive.tensor(p + "mlp.shared_expert.up_proj.weight");
         auto sd = archive.tensor(p + "mlp.shared_expert.down_proj.weight");
         if (sg && su && sd) {
+          hcfg.moe.has_shared_expert = true;
+          hcfg.moe.shared_intermediate_size = static_cast<int32_t>(sg.value().shape[0]);
           lw.moe_ffn.has_shared_expert = true;
           lw.moe_ffn.shared_expert = ExpertWeights{sg.value(), su.value(), sd.value()};
         }

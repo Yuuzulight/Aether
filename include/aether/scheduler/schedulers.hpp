@@ -122,6 +122,8 @@ class PredictiveCoActivationScheduler final : public TieredExpertSchedulerBase {
  public:
   explicit PredictiveCoActivationScheduler(SchedulerConfig cfg);
   ExpertResidencyPolicy policy() const override { return ExpertResidencyPolicy::PredictiveCostAware; }
+  std::vector<int32_t> predict_next_layer(
+      int32_t layer_index, std::span<const ExpertAccessRecord> routed) const override;
 
  protected:
   ExpertKey select_vram_victim() override;

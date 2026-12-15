@@ -658,7 +658,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     return;
   }
 
-  if (method == "GET" && path == "/aether/telemetry") {
+  if (method == "GET" && (path == "/aether/telemetry" || path == "/aether/memory")) {
     std::lock_guard<std::mutex> lk(engine_mu_);
     std::ostringstream oss;
     const auto& budget = engine_
@@ -668,6 +668,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
                                           config_.engine_options.nvme_budget_bytes};
     const auto stats = engine_ ? engine_->memory_manager().stats() : ResidencyStats{};
     const auto sched = engine_ ? engine_->scheduler_telemetry() : SchedulerTelemetry{};
+    const auto eng = engine_ ? engine_->engram_stats() : EngramStats{};
+    const auto moes = engine_ ? engine_->moe_streamer_stats() : MoeStreamerStats{};
     const auto kvq = engine_ ? engine_->options().kv_quant : config_.engine_options.kv_quant;
     const std::string& spol =
         engine_ ? engine_->options().scheduler_policy : config_.engine_options.scheduler_policy;
@@ -675,6 +677,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
                                  : config_.engine_options.enable_speculative;
     const bool pcache_en = engine_ ? engine_->options().enable_prefix_cache
                                    : config_.engine_options.enable_prefix_cache;
+    const std::string ep = engine_ ? engine_->engram_path().string()
+                                   : config_.engine_options.engram_path.string();
     oss << "{\"model_loaded\":" << (engine_ ? "true" : "false")
         << ",\"model_id\":" << json_escape(loaded_model_id_)
         << ",\"device\":" << json_escape(engine_ ? engine_->active_device_name() : "none")
@@ -682,6 +686,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         << ",\"hybrid_mode\":" << (engine_ && engine_->hybrid_mode() ? "true" : "false")
         << ",\"vision_loaded\":" << (vision_ ? "true" : "false")
         << ",\"vision_model_path\":" << json_escape(vision_model_path_.string())
+        << ",\"engram_loaded\":" << (eng.loaded ? "true" : "false")
+        << ",\"engram_path\":" << json_escape(ep)
         << ",\"kv_quant\":" << json_escape(quant_format_name(kvq))
         << ",\"scheduler_policy\":" << json_escape(spol)
         << ",\"speculative_enabled\":" << (spec_en ? "true" : "false")
@@ -691,6 +697,28 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         << ",\"nvme_misses\":" << sched.nvme_misses
         << ",\"bytes_h2d\":" << sched.bytes_transferred_h2d
         << ",\"bytes_read_nvme\":" << sched.bytes_read_nvme << "}"
+        << ",\"engram\":{\"lookups\":" << eng.lookups
+        << ",\"prefetches_issued\":" << eng.prefetches_issued
+        << ",\"prefetch_completed\":" << eng.prefetch_completed
+        << ",\"ram_hits\":" << eng.ram_hits
+        << ",\"vram_hits\":" << eng.vram_hits
+        << ",\"nvme_reads\":" << eng.nvme_reads
+        << ",\"table_ram_bytes\":" << eng.table_ram_bytes
+        << ",\"table_vram_bytes\":" << eng.table_vram_bytes
+        << ",\"table_nvme_bytes\":" << eng.table_nvme_bytes
+        << ",\"last_gate_alpha\":" << eng.last_gate_alpha << "}"
+        << ",\"moe_streamer\":{\"active\":" << (moes.active ? "true" : "false")
+        << ",\"vram_experts\":" << moes.vram_experts
+        << ",\"ram_experts\":" << moes.ram_experts
+        << ",\"nvme_experts\":" << moes.nvme_experts
+        << ",\"vram_used_bytes\":" << moes.vram_used_bytes
+        << ",\"ram_used_bytes\":" << moes.ram_used_bytes
+        << ",\"duplicate_weight_bytes\":" << moes.duplicate_weight_bytes
+        << ",\"vram_hits\":" << moes.vram_hits
+        << ",\"ram_hits\":" << moes.ram_hits
+        << ",\"nvme_misses\":" << moes.nvme_misses
+        << ",\"h2d_transfers\":" << moes.h2d_transfers
+        << ",\"d2h_evictions\":" << moes.d2h_evictions << "}"
         << ",\"budget\":{\"vram_bytes\":" << budget.vram_bytes
         << ",\"ram_bytes\":" << budget.ram_bytes
         << ",\"nvme_bytes\":" << budget.nvme_bytes << "}"
@@ -794,6 +822,67 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     oss << "{\"status\":\"attached\",\"vision_loaded\":true,\"has_projector_weights\":"
         << (vision_->has_projector_weights() ? "true" : "false")
         << ",\"vision_model_path\":" << json_escape(vision_model_path_.string()) << "}";
+    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
+    close_guard();
+    return;
+  }
+
+  if (method == "POST" && path == "/aether/engram") {
+    auto jres = parse_json(body);
+    if (!jres || !jres.value().is_object()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid JSON body");
+      close_guard();
+      return;
+    }
+    const JsonValue& j = jres.value();
+    const auto* av = j.get("action");
+    const std::string action = (av && av->is_string()) ? to_lower_ascii(av->as_string()) : "attach";
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    if (action == "detach") {
+      config_.engine_options.engram_path.clear();
+      if (engine_) engine_->detach_engram();
+      send_http_response(sock, 200, "OK", "application/json; charset=utf-8",
+                         "{\"status\":\"detached\",\"engram_loaded\":false}");
+      close_guard();
+      return;
+    }
+    const auto* pv = j.get("path");
+    std::filesystem::path epath =
+        (pv && pv->is_string()) ? std::filesystem::path(pv->as_string()) : std::filesystem::path{};
+    if (epath.empty()) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Missing 'path' for engram attach");
+      close_guard();
+      return;
+    }
+    uint64_t ram_b = config_.engine_options.engram_ram_budget_bytes;
+    uint64_t vram_b = config_.engine_options.engram_vram_budget_bytes;
+    if (const auto* r = j.get("ram_budget_mb"); r && r->is_number()) {
+      ram_b = static_cast<uint64_t>(std::max<int64_t>(0, r->as_int())) * 1024ull * 1024ull;
+    }
+    if (const auto* v = j.get("vram_budget_mb"); v && v->is_number()) {
+      vram_b = static_cast<uint64_t>(std::max<int64_t>(0, v->as_int())) * 1024ull * 1024ull;
+    }
+    config_.engine_options.engram_path = epath;
+    config_.engine_options.engram_ram_budget_bytes = ram_b;
+    config_.engine_options.engram_vram_budget_bytes = vram_b;
+    if (!engine_) {
+      send_json_error(sock, 409, "Conflict", "no_model_loaded",
+                      "Load a model before attaching a standalone Engram");
+      close_guard();
+      return;
+    }
+    Status est = engine_->attach_engram(epath, ram_b, vram_b);
+    if (!est) {
+      send_json_error(sock, 400, "Bad Request", "engram_load_error", est.message);
+      close_guard();
+      return;
+    }
+    const auto es = engine_->engram_stats();
+    std::ostringstream oss;
+    oss << "{\"status\":\"attached\",\"engram_loaded\":true,\"engram_path\":"
+        << json_escape(epath.string()) << ",\"table_ram_bytes\":" << es.table_ram_bytes
+        << ",\"table_vram_bytes\":" << es.table_vram_bytes
+        << ",\"table_nvme_bytes\":" << es.table_nvme_bytes << "}";
     send_http_response(sock, 200, "OK", "application/json; charset=utf-8", oss.str());
     close_guard();
     return;

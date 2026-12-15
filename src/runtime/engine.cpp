@@ -145,7 +145,7 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
   const bool want_cuda =
       (options.device == DeviceSelection::Cuda) || (options.device == DeviceSelection::Auto);
   const bool allow_cuda =
-      !engine->hybrid_model_ || engine->config_.is_qwen35_hybrid();
+      !engine->hybrid_model_ || engine->config_.is_qwen35_hybrid() || engine->config_.is_moe();
   if (want_cuda && allow_cuda && (engine->archive_ || engine->gguf_)) {
     auto cb = CudaBackend::create(0);
     if (cb) {
@@ -153,13 +153,15 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
                         ? CudaModelRunner::create(
                               *cb.value(), engine->config_, *engine->archive_,
                               std::max(1, options.context_limit), options.vram_budget_bytes,
-                              engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr, kv_q8)
+                              engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr, kv_q8,
+                              options.ram_budget_bytes)
                         : CudaModelRunner::create_from_gguf(
                               *cb.value(), engine->config_, *engine->gguf_,
                               std::max(1, options.context_limit), options.vram_budget_bytes, kv_q8);
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());
+        engine->cuda_runner_->set_expert_scheduler(engine->scheduler_.get());
         engine->memory_manager_.record_vram_allocation(engine->cuda_runner_->allocated_vram_bytes());
       } else if (options.device == DeviceSelection::Cuda) {
         return runner.status();
@@ -179,7 +181,62 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     engine->backend_ = std::move(b_res.value());
   }
 
+  if (!options.engram_path.empty()) {
+    Status est = engine->attach_engram(options.engram_path, options.engram_ram_budget_bytes,
+                                       options.engram_vram_budget_bytes);
+    if (!est) return est;
+  }
+
   return engine;
+}
+
+void InferenceEngine::set_tier_budget(TierBudget budget) {
+  memory_manager_.set_budget(budget);
+  options_.vram_budget_bytes = budget.vram_bytes;
+  options_.ram_budget_bytes = budget.ram_bytes;
+  options_.nvme_budget_bytes = budget.nvme_bytes;
+  if (cuda_runner_) {
+    (void)cuda_runner_->resize_moe_budget(budget.vram_bytes, budget.ram_bytes);
+    memory_manager_.record_vram_allocation(cuda_runner_->allocated_vram_bytes());
+  }
+  if (engram_) {
+    (void)engram_->resize_budget(options_.engram_vram_budget_bytes,
+                                 options_.engram_ram_budget_bytes > 0
+                                     ? options_.engram_ram_budget_bytes
+                                     : budget.ram_bytes);
+  }
+}
+
+Status InferenceEngine::attach_engram(const std::filesystem::path& path, uint64_t ram_budget_bytes,
+                                      uint64_t vram_budget_bytes) {
+  const uint64_t eff_ram =
+      ram_budget_bytes > 0 ? ram_budget_bytes
+                           : (options_.engram_ram_budget_bytes > 0 ? options_.engram_ram_budget_bytes
+                                                                  : options_.ram_budget_bytes);
+  const uint64_t eff_vram = vram_budget_bytes > 0 ? vram_budget_bytes : options_.engram_vram_budget_bytes;
+  auto rt = StandaloneEngramRuntime::load(path, eff_ram, eff_vram, cuda_backend_.get(),
+                                          tokenizer_ ? &(*tokenizer_) : nullptr);
+  if (!rt) return rt.status();
+  if (rt.value()->config().hidden_size != config_.hidden_size) {
+    return Status::err(ErrorCode::InvalidArgument,
+                       "Standalone Engram hidden_size mismatch with loaded model");
+  }
+  engram_ = std::move(rt.value());
+  options_.engram_path = path;
+  options_.engram_ram_budget_bytes = eff_ram;
+  options_.engram_vram_budget_bytes = eff_vram;
+  if (cuda_runner_) cuda_runner_->set_engram_runtime(engram_.get());
+  kv_tokens_.clear();
+  if (cpu_kv_state_) cpu_kv_state_->set_seq_len(0);
+  return Status::ok();
+}
+
+void InferenceEngine::detach_engram() {
+  if (cuda_runner_) cuda_runner_->set_engram_runtime(nullptr);
+  engram_.reset();
+  options_.engram_path.clear();
+  kv_tokens_.clear();
+  if (cpu_kv_state_) cpu_kv_state_->set_seq_len(0);
 }
 
 std::string InferenceEngine::active_device_name() const {
@@ -195,6 +252,7 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
   }
   kv_tokens_.clear();
   if (cpu_kv_state_) cpu_kv_state_->set_seq_len(0);
+  if (engram_) engram_->reset_state();
 
   std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
   if (cuda_runner_ && !layer_stats_out) {
@@ -217,7 +275,7 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
 
   if (hybrid_model_) {
     Status st = hybrid_model_->forward_sequence(*backend_, prompt_tokens, state, logits,
-                                                scheduler_.get(), cancel_flag);
+                                                scheduler_.get(), cancel_flag, engram_.get());
     if (!st) return st;
     return logits;
   }
@@ -228,7 +286,8 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
     cb = [layer_stats_out](const LayerStats& ls) { layer_stats_out->push_back(ls); };
   }
 
-  Status st = model_.forward_sequence(*backend_, prompt_tokens, state, logits, cancel_flag, cb);
+  Status st = model_.forward_sequence(*backend_, prompt_tokens, state, logits, cancel_flag, cb,
+                                      engram_.get());
   if (!st) return st;
   return logits;
 }
@@ -247,7 +306,7 @@ Result<GenerationResult> InferenceEngine::generate(
   const int32_t total_needed =
       static_cast<int32_t>(prompt_tokens.size()) + std::max(1, max_new_tokens);
   const bool is_hybrid_q35 = config_.is_qwen35_hybrid();
-  const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35) &&
+  const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35 || config_.is_moe()) &&
                         total_needed <= cuda_runner_->max_seq_len();
   const int32_t ctx_cap = use_cuda ? cuda_runner_->max_seq_len()
                                    : std::max(options_.context_limit, total_needed);
@@ -265,8 +324,8 @@ Result<GenerationResult> InferenceEngine::generate(
       cpu_kv_state_->kv_quant() == options_.kv_quant;
 
   int32_t lcp = 0;
-  if (!hybrid_model_ && !is_hybrid_q35 && options_.enable_prefix_cache && !kv_tokens_.empty() &&
-      prompt_tokens.size() > 1) {
+  if (!hybrid_model_ && !is_hybrid_q35 && !engram_ && options_.enable_prefix_cache &&
+      !kv_tokens_.empty() && prompt_tokens.size() > 1) {
     const int32_t cached_len =
         use_cuda ? cuda_runner_->seq_len() : (can_reuse_cpu_state ? cpu_kv_state_->seq_len() : 0);
     const size_t max_match = std::min<size_t>(
@@ -277,6 +336,7 @@ Result<GenerationResult> InferenceEngine::generate(
     lcp = static_cast<int32_t>(k);
   }
 
+  if (engram_) engram_->reset_state();
   std::unique_ptr<SequenceState> hybrid_state;
   SequenceState* active_cpu_state = nullptr;
   if (use_cuda) {
@@ -316,9 +376,10 @@ Result<GenerationResult> InferenceEngine::generate(
     st = cuda_runner_->forward_sequence(prompt_tail, logits, cancel_flag);
   } else if (hybrid_model_) {
     st = hybrid_model_->forward_sequence(*backend_, prompt_tokens, *active_cpu_state, logits,
-                                         scheduler_.get(), cancel_flag);
+                                         scheduler_.get(), cancel_flag, engram_.get());
   } else {
-    st = model_.forward_sequence(*backend_, prompt_tail, *active_cpu_state, logits, cancel_flag);
+    st = model_.forward_sequence(*backend_, prompt_tail, *active_cpu_state, logits, cancel_flag,
+                                 nullptr, engram_.get());
   }
   if (!st) return st;
   const auto t_prefill_done = std::chrono::steady_clock::now();
@@ -334,7 +395,7 @@ Result<GenerationResult> InferenceEngine::generate(
       ctx_cap, use_cuda, active_cpu_state, sampling, on_token, cancel_flag, constraint);
   if (!out_res) return out_res.status();
 
-  if (!hybrid_model_ && !is_hybrid_q35 && options_.enable_prefix_cache) {
+  if (!hybrid_model_ && !is_hybrid_q35 && !engram_ && options_.enable_prefix_cache) {
     const int32_t final_len = use_cuda ? cuda_runner_->seq_len() : active_cpu_state->seq_len();
     std::vector<int32_t> full_hist = out_res.value().prompt_tokens;
     full_hist.insert(full_hist.end(), out_res.value().generated_tokens.begin(),
@@ -382,12 +443,15 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
 
   const int32_t total_needed = static_cast<int32_t>(N) + std::max(1, max_new_tokens);
   const bool is_hybrid_q35 = config_.is_qwen35_hybrid();
-  const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35) &&
+  const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35 || config_.is_moe()) &&
                         total_needed <= cuda_runner_->max_seq_len();
   const int32_t ctx_cap = use_cuda ? cuda_runner_->max_seq_len()
                                    : std::max(options_.context_limit, total_needed);
 
   kv_tokens_.clear();
+  if (engram_) engram_->reset_state();
+  std::vector<int32_t> mm_hist;
+  mm_hist.reserve(N);
   std::unique_ptr<SequenceState> owned_state;
   SequenceState* active_cpu_state = nullptr;
   if (use_cuda) {
@@ -427,16 +491,18 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
           const int32_t pt = cur_mrope;
           const int32_t ph = cur_mrope + r;
           const int32_t pw = cur_mrope + c;
+          mm_hist.push_back(0);
           Status st;
           if (use_cuda) {
             st = cuda_runner_->forward_embedding(emb, kv_pos, pt, ph, pw, logits, is_last, cancel_flag);
           } else if (hybrid_model_) {
             st = hybrid_model_->forward_embedding(*backend_, emb, kv_pos, pt, ph, pw,
                                                   *active_cpu_state, logits, is_last,
-                                                  scheduler_.get(), cancel_flag);
+                                                  scheduler_.get(), cancel_flag, engram_.get(),
+                                                  mm_hist);
           } else {
             st = model_.forward_embedding(*backend_, emb, kv_pos, *active_cpu_state, logits,
-                                          is_last, cancel_flag);
+                                          is_last, cancel_flag, nullptr, engram_.get(), mm_hist);
           }
           if (!st) return st;
         }
@@ -446,6 +512,7 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
     } else {
       const int32_t kv_pos = static_cast<int32_t>(tok_i);
       const bool is_last = (tok_i + 1 == N);
+      mm_hist.push_back(input.tokens[tok_i]);
       Status st;
       if (use_cuda) {
         st = cuda_runner_->forward_token_pos(input.tokens[tok_i], kv_pos, cur_mrope, cur_mrope,
@@ -453,10 +520,11 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
       } else if (hybrid_model_) {
         st = hybrid_model_->forward_token_pos(*backend_, input.tokens[tok_i], kv_pos, cur_mrope,
                                               cur_mrope, cur_mrope, *active_cpu_state, logits,
-                                              is_last, scheduler_.get(), cancel_flag);
+                                              is_last, scheduler_.get(), cancel_flag, engram_.get(),
+                                              mm_hist);
       } else {
         st = model_.forward_token(*backend_, input.tokens[tok_i], kv_pos, *active_cpu_state, logits,
-                                  cancel_flag);
+                                  cancel_flag, nullptr, engram_.get(), mm_hist);
       }
       if (!st) return st;
       ++cur_mrope;
@@ -494,9 +562,10 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
     if (hybrid_model_) {
       return hybrid_model_->forward_token_pos(*backend_, tok, kv_pos, mp, mp, mp,
                                               *active_cpu_state, out, true, scheduler_.get(),
-                                              cancel_flag);
+                                              cancel_flag, engram_.get(), history);
     }
-    return model_.forward_token(*backend_, tok, kv_pos, *active_cpu_state, out, cancel_flag);
+    return model_.forward_token(*backend_, tok, kv_pos, *active_cpu_state, out, cancel_flag,
+                                nullptr, engram_.get(), history);
   };
 
   auto emit_token = [&](int32_t tok) -> bool {
@@ -520,7 +589,7 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
 
   int32_t generated_count = 0;
   const bool spec_greedy = (mrope_delta == 0) && options_.enable_speculative && !hybrid_model_ &&
-                           !config_.is_qwen35_hybrid() && constraint == nullptr &&
+                           !config_.is_qwen35_hybrid() && !engram_ && constraint == nullptr &&
                            sampling.temperature <= 0.0f && sampling.repeat_penalty == 1.0f;
 
   while (generated_count < max_new_tokens) {
@@ -604,8 +673,11 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
     if (dec) res.generated_text = std::move(dec.value());
   }
 
+  if (use_cuda) memory_manager_.record_vram_allocation(cuda_runner_->allocated_vram_bytes());
   res.memory_stats = memory_manager_.stats();
   if (scheduler_) res.scheduler_telemetry = scheduler_->telemetry();
+  res.engram_stats = engram_stats();
+  res.moe_streamer_stats = moe_streamer_stats();
   return res;
 }
 

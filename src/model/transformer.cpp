@@ -1,4 +1,5 @@
 #include "aether/model/transformer.hpp"
+#include "aether/memory/engram.hpp"
 #include "aether/model/rope.hpp"
 
 #include <algorithm>
@@ -409,8 +410,11 @@ void DenseTransformerModel::ensure_scratch() const {
 Status DenseTransformerModel::forward_token(Backend& backend, int32_t token_id, int32_t pos,
                                             SequenceState& state, std::span<float> logits_out,
                                             const std::atomic<bool>* cancel_flag,
-                                            const LayerStatsCallback& stats_cb) const {
-  return forward_token_impl(backend, token_id, pos, state, logits_out, true, cancel_flag, stats_cb);
+                                            const LayerStatsCallback& stats_cb,
+                                            StandaloneEngramRuntime* engram,
+                                            std::span<const int32_t> token_history) const {
+  return forward_token_impl(backend, token_id, pos, state, logits_out, true, cancel_flag, stats_cb,
+                            engram, token_history);
 }
 
 Status DenseTransformerModel::forward_embedding(Backend& backend,
@@ -418,7 +422,9 @@ Status DenseTransformerModel::forward_embedding(Backend& backend,
                                                 SequenceState& state, std::span<float> logits_out,
                                                 bool compute_logits,
                                                 const std::atomic<bool>* cancel_flag,
-                                                const LayerStatsCallback& stats_cb) const {
+                                                const LayerStatsCallback& stats_cb,
+                                                StandaloneEngramRuntime* engram,
+                                                std::span<const int32_t> token_history) const {
   if (pos < 0 || pos >= state.max_seq_len()) {
     return Status::err(ErrorCode::BoundsError, "Sequence position exceeds allocated KV context limit");
   }
@@ -440,10 +446,19 @@ Status DenseTransformerModel::forward_embedding(Backend& backend,
   const size_t hd = static_cast<size_t>(cfg_.head_dim);
   const int32_t rdim = effective_rope_dim(cfg_);
   Status st;
+  if (engram) {
+    st = engram->begin_step_prefetch(token_history);
+    if (!st) return st;
+  }
 
   for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
       return Status::err(ErrorCode::Cancelled, "Inference cancelled");
+    }
+
+    if (engram && engram->has_layer(l)) {
+      st = engram->apply_layer_cpu(backend, l, token_history, scratch_.x);
+      if (!st) return st;
     }
 
     const TransformerLayerWeights& lw = layers_[static_cast<size_t>(l)];
@@ -565,7 +580,9 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
                                                  SequenceState& state, std::span<float> logits_out,
                                                  bool compute_logits,
                                                  const std::atomic<bool>* cancel_flag,
-                                                 const LayerStatsCallback& stats_cb) const {
+                                                 const LayerStatsCallback& stats_cb,
+                                                 StandaloneEngramRuntime* engram,
+                                                 std::span<const int32_t> token_history) const {
   if (pos < 0 || pos >= state.max_seq_len()) {
     return Status::err(ErrorCode::BoundsError, "Sequence position exceeds allocated KV context limit");
   }
@@ -575,14 +592,18 @@ Status DenseTransformerModel::forward_token_impl(Backend& backend, int32_t token
   std::vector<float> emb(static_cast<size_t>(cfg_.hidden_size), 0.0f);
   Status st = eval_embed(backend, emb, embed_tokens_, token_id);
   if (!st) return st;
-  return forward_embedding(backend, emb, pos, state, logits_out, compute_logits, cancel_flag, stats_cb);
+  int32_t single_tok[1] = {token_id};
+  if (token_history.empty()) token_history = single_tok;
+  return forward_embedding(backend, emb, pos, state, logits_out, compute_logits, cancel_flag,
+                           stats_cb, engram, token_history);
 }
 
 Status DenseTransformerModel::forward_sequence(Backend& backend, std::span<const int32_t> tokens,
                                                SequenceState& state,
                                                std::span<float> final_logits_out,
                                                const std::atomic<bool>* cancel_flag,
-                                               const LayerStatsCallback& stats_cb) const {
+                                               const LayerStatsCallback& stats_cb,
+                                               StandaloneEngramRuntime* engram) const {
   if (tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "forward_sequence requires at least one token");
   }
@@ -591,7 +612,7 @@ Status DenseTransformerModel::forward_sequence(Backend& backend, std::span<const
     const bool is_last = (i + 1 == tokens.size());
     Status st = forward_token_impl(backend, tokens[i], base_pos + static_cast<int32_t>(i), state,
                                    final_logits_out, is_last, cancel_flag,
-                                   is_last ? stats_cb : nullptr);
+                                   is_last ? stats_cb : nullptr, engram, tokens.subspan(0, i + 1));
     if (!st) return st;
   }
   return Status::ok();

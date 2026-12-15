@@ -15,6 +15,7 @@
 #include "aether/core/status.hpp"
 #include "aether/format/gguf.hpp"
 #include "aether/format/safetensors.hpp"
+#include "aether/memory/engram.hpp"
 #include "aether/memory/memory_manager.hpp"
 #include "aether/model/config.hpp"
 #include "aether/model/constraint.hpp"
@@ -49,6 +50,9 @@ struct EngineOptions {
   bool enable_speculative = false;
   int32_t speculative_draft_tokens = 4;
   bool enable_prefix_cache = true;
+  std::filesystem::path engram_path;
+  uint64_t engram_ram_budget_bytes = 0;
+  uint64_t engram_vram_budget_bytes = 0;
 };
 
 struct MultimodalImageSpan {
@@ -79,6 +83,8 @@ struct GenerationResult {
   uint64_t speculative_drafted = 0;
   uint64_t speculative_accepted = 0;
   SchedulerTelemetry scheduler_telemetry{};
+  EngramStats engram_stats{};
+  MoeStreamerStats moe_streamer_stats{};
 };
 
 class InferenceEngine {
@@ -92,11 +98,19 @@ class InferenceEngine {
   bool has_tokenizer() const { return tokenizer_.has_value(); }
   const BpeTokenizer& tokenizer() const { return *tokenizer_; }
   const MemoryManager& memory_manager() const { return memory_manager_; }
-  void set_tier_budget(TierBudget budget) {
-    memory_manager_.set_budget(budget);
-    options_.vram_budget_bytes = budget.vram_bytes;
-    options_.ram_budget_bytes = budget.ram_bytes;
-    options_.nvme_budget_bytes = budget.nvme_bytes;
+  void set_tier_budget(TierBudget budget);
+  Status attach_engram(const std::filesystem::path& path, uint64_t ram_budget_bytes = 0,
+                       uint64_t vram_budget_bytes = 0);
+  void detach_engram();
+  bool has_engram() const { return engram_ != nullptr; }
+  std::filesystem::path engram_path() const {
+    return engram_ ? engram_->path() : std::filesystem::path{};
+  }
+  EngramStats engram_stats() const {
+    return engram_ ? engram_->stats() : EngramStats{};
+  }
+  MoeStreamerStats moe_streamer_stats() const {
+    return cuda_runner_ ? cuda_runner_->moe_streamer_stats() : MoeStreamerStats{};
   }
   const Backend& backend() const { return *backend_; }
   bool using_cuda() const { return cuda_runner_ != nullptr; }
@@ -146,6 +160,7 @@ class InferenceEngine {
   std::string chat_template_raw_;
   std::vector<int32_t> kv_tokens_;
   std::unique_ptr<SequenceState> cpu_kv_state_;
+  std::unique_ptr<StandaloneEngramRuntime> engram_;
   MemoryManager memory_manager_;
 };
 
