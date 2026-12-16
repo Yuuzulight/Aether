@@ -20,6 +20,19 @@ class AetherServerRuntime {
     this.device = options.device || 'auto';
     this.contextSize = Number(options.contextSize || 16384);
     this.vramBudgetMb = Number(options.vramBudgetMb || 13312);
+    this.ramBudgetMb = Number(options.ramBudgetMb || 0);
+    this.nvmeBudgetMb = Number(options.nvmeBudgetMb || 0);
+    this.schedulerPolicy = options.schedulerPolicy || '';
+    this.kvQuant = options.kvQuant || '';
+    this.visionModelPath = options.visionModelPath || '';
+    this.engramPath = options.engramPath || process.env.AETHER_ENGRAM_PATH || '';
+    this.engramRamBudgetMb = Number(
+      options.engramRamBudgetMb ?? process.env.AETHER_ENGRAM_RAM_MB ?? 0
+    );
+    this.engramVramBudgetMb = Number(
+      options.engramVramBudgetMb ?? process.env.AETHER_ENGRAM_VRAM_MB ?? 0
+    );
+    this.speculative = Boolean(options.speculative);
     this.threads = Number(options.threads || 0);
     this.proc = null;
     this.currentModelPath = null;
@@ -94,24 +107,64 @@ class AetherServerRuntime {
     throw new Error(`Timed out waiting for Aether server on ${this.host}:${this.port}`);
   }
 
-  async start(modelPath = null, overrides = {}) {
-    if (this.proc) {
-      return this.getHealth();
-    }
+  buildServeArgs(modelPath = null, overrides = {}) {
     const model = modelPath || this.currentModelPath;
+    const vramBudgetMb =
+      overrides.vramBudgetMb !== undefined ? Number(overrides.vramBudgetMb) : this.vramBudgetMb;
+    const ramBudgetMb =
+      overrides.ramBudgetMb !== undefined ? Number(overrides.ramBudgetMb) : this.ramBudgetMb;
+    const nvmeBudgetMb =
+      overrides.nvmeBudgetMb !== undefined ? Number(overrides.nvmeBudgetMb) : this.nvmeBudgetMb;
+    const threads = overrides.threads !== undefined ? Number(overrides.threads) : this.threads;
+    const schedulerPolicy =
+      overrides.schedulerPolicy !== undefined ? overrides.schedulerPolicy : this.schedulerPolicy;
+    const kvQuant = overrides.kvQuant !== undefined ? overrides.kvQuant : this.kvQuant;
+    const visionModelPath =
+      overrides.visionModelPath !== undefined ? overrides.visionModelPath : this.visionModelPath;
+    const engramPath =
+      overrides.engramPath !== undefined ? overrides.engramPath : this.engramPath;
+    const engramRamBudgetMb =
+      overrides.engramRamBudgetMb !== undefined
+        ? Number(overrides.engramRamBudgetMb)
+        : this.engramRamBudgetMb;
+    const engramVramBudgetMb =
+      overrides.engramVramBudgetMb !== undefined
+        ? Number(overrides.engramVramBudgetMb)
+        : this.engramVramBudgetMb;
+    const speculative =
+      overrides.speculative !== undefined ? Boolean(overrides.speculative) : this.speculative;
+
     const args = [
       'serve',
       '--host', this.host,
       '--port', String(this.port),
       '--device', overrides.device || this.device,
       '--ctx', String(overrides.contextSize || this.contextSize),
-      '--vram-budget-mb', String(overrides.vramBudgetMb || this.vramBudgetMb),
+      '--vram-budget-mb', String(vramBudgetMb),
     ];
-    if (this.threads > 0) args.push('--threads', String(this.threads));
+    if (ramBudgetMb > 0) args.push('--ram-budget-mb', String(ramBudgetMb));
+    if (nvmeBudgetMb > 0) args.push('--nvme-budget-mb', String(nvmeBudgetMb));
+    if (threads > 0) args.push('--threads', String(threads));
+    if (schedulerPolicy) args.push('--scheduler', schedulerPolicy);
+    if (kvQuant) args.push('--kv-quant', kvQuant);
+    if (speculative) args.push('--speculative');
+    if (visionModelPath) args.push('--vision-model', visionModelPath);
+    if (engramPath) args.push('--engram', engramPath);
+    if (engramRamBudgetMb > 0) args.push('--engram-ram-mb', String(engramRamBudgetMb));
+    if (engramVramBudgetMb > 0) args.push('--engram-vram-mb', String(engramVramBudgetMb));
     if (this.modelsDir) args.push('--models-dir', this.modelsDir);
     if (this.apiKey) args.push('--api-key', this.apiKey);
+    if (model) args.push('--model', model);
+    return args;
+  }
+
+  async start(modelPath = null, overrides = {}) {
+    if (this.proc) {
+      return this.getHealth();
+    }
+    const model = modelPath || this.currentModelPath;
+    const args = this.buildServeArgs(model, overrides);
     if (model) {
-      args.push('--model', model);
       this.currentModelPath = model;
     }
 
@@ -149,8 +202,33 @@ class AetherServerRuntime {
   getProps() { return this._requestJson('GET', '/props', null, 5000); }
   listModels() { return this._requestJson('GET', '/v1/models', null, 5000); }
   getTelemetry() { return this._requestJson('GET', '/aether/telemetry', null, 5000); }
+  getMemory() { return this._requestJson('GET', '/aether/memory', null, 5000); }
   tokenize(text) { return this._requestJson('POST', '/tokenize', { content: text }, 15000); }
   unloadModel() { return this._requestJson('POST', '/aether/unload', {}, 15000); }
+
+  attachVision(visionPath = '') {
+    return this._requestJson('POST', '/aether/vision', {
+      action: 'attach',
+      ...(visionPath ? { path: visionPath } : {}),
+    });
+  }
+
+  detachVision() {
+    return this._requestJson('POST', '/aether/vision', { action: 'detach' });
+  }
+
+  attachEngram(engramPath, { ramBudgetMb, vramBudgetMb } = {}) {
+    return this._requestJson('POST', '/aether/engram', {
+      action: 'attach',
+      path: engramPath,
+      ...(ramBudgetMb !== undefined ? { ram_budget_mb: ramBudgetMb } : {}),
+      ...(vramBudgetMb !== undefined ? { vram_budget_mb: vramBudgetMb } : {}),
+    });
+  }
+
+  detachEngram() {
+    return this._requestJson('POST', '/aether/engram', { action: 'detach' });
+  }
 
   loadModel(model, options = {}) {
     this.currentModelPath = model;
