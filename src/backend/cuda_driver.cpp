@@ -61,6 +61,7 @@ using fn_cuStreamDestroy_v2 = CUresult(CUDAAPI*)(void*);
 using fn_cuStreamSynchronize = CUresult(CUDAAPI*)(void*);
 using fn_cuEventCreate = CUresult(CUDAAPI*)(void**, unsigned int);
 using fn_cuEventDestroy_v2 = CUresult(CUDAAPI*)(void*);
+using fn_cuEventSynchronize = CUresult(CUDAAPI*)(void*);
 using fn_cuEventRecord = CUresult(CUDAAPI*)(void*, void*);
 using fn_cuStreamWaitEvent = CUresult(CUDAAPI*)(void*, void*, unsigned int);
 using fn_cuModuleLoadDataEx = CUresult(CUDAAPI*)(void**, const void*, unsigned int, int*, void**);
@@ -111,6 +112,7 @@ struct CudaDriver::Api {
   fn_cuStreamSynchronize cuStreamSynchronize = nullptr;
   fn_cuEventCreate cuEventCreate = nullptr;
   fn_cuEventDestroy_v2 cuEventDestroy = nullptr;
+  fn_cuEventSynchronize cuEventSynchronize = nullptr;
   fn_cuEventRecord cuEventRecord = nullptr;
   fn_cuStreamWaitEvent cuStreamWaitEvent = nullptr;
   fn_cuModuleLoadDataEx cuModuleLoadDataEx = nullptr;
@@ -194,6 +196,7 @@ bool CudaDriver::ensure_loaded() {
       req(api_->cuStreamSynchronize, "cuStreamSynchronize") &&
       req(api_->cuEventCreate, "cuEventCreate") &&
       req(api_->cuEventDestroy, "cuEventDestroy_v2") &&
+      req(api_->cuEventSynchronize, "cuEventSynchronize") &&
       req(api_->cuEventRecord, "cuEventRecord") &&
       req(api_->cuStreamWaitEvent, "cuStreamWaitEvent") &&
       req(api_->cuModuleLoadDataEx, "cuModuleLoadDataEx") &&
@@ -380,6 +383,11 @@ Status CudaDriver::destroy_event(CuEvent ev) {
   if (!loaded_ || !ev) return Status::ok();
   const CUresult r = api_->cuEventDestroy(ev);
   return r == CUDA_SUCCESS ? Status::ok() : cu_err("cuEventDestroy_v2", r);
+}
+
+Status CudaDriver::event_synchronize(CuEvent ev) {
+  const CUresult r = api_->cuEventSynchronize(ev);
+  return r == CUDA_SUCCESS ? Status::ok() : cu_err("cuEventSynchronize", r);
 }
 
 Status CudaDriver::event_record(CuEvent ev, CuStream stream) {

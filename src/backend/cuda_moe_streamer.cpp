@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <span>
 #include <cstring>
 #include <numeric>
 
@@ -80,12 +80,15 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(
   }
 
   streamer->max_expert_bytes_ = max_b;
-  const uint64_t total_model_expert_bytes = static_cast<uint64_t>(total) * max_b;
-  streamer->vram_budget_bytes_ =
-      (vram_budget_bytes > 0) ? std::max<uint64_t>(vram_budget_bytes, max_b)
-                              : total_model_expert_bytes;
-  streamer->ram_budget_bytes_ =
-      (ram_budget_bytes > 0) ? ram_budget_bytes : total_model_expert_bytes;
+  if (!max_b) return Status::err(ErrorCode::InvalidArgument, "No MoE experts");
+  auto logits = drv.mem_alloc_host(moe_cfg.num_routed_experts * sizeof(float));
+  if (!logits) return logits.status();
+  streamer->logits_ = static_cast<float*>(logits.value());
+  auto router_done = drv.create_event();
+  if (!router_done) return router_done.status();
+  streamer->router_done_ = router_done.value();
+  Status st = streamer->resize_budget(vram_budget_bytes, ram_budget_bytes);
+  if (!st) return st;
 
   streamer->prefetch_worker_ =
       std::thread([raw = streamer.get()]() { raw->worker_loop(); });
@@ -109,10 +112,9 @@ CudaMoeStreamer::~CudaMoeStreamer() {
     drv.set_current_context(backend_->context());
     drv.stream_synchronize(backend_->stream());
     if (transfer_stream_) drv.stream_synchronize(transfer_stream_);
-    for (auto& e : entries_) {
-      free_vram_slot_locked(e);
-      free_host_slot_locked(e);
-    }
+    resize_slots_locked(0, 0);
+    if (logits_) drv.mem_free_host(logits_);
+    if (router_done_) drv.destroy_event(router_done_);
     if (transfer_done_) {
       drv.destroy_event(transfer_done_);
       transfer_done_ = nullptr;
@@ -124,112 +126,141 @@ CudaMoeStreamer::~CudaMoeStreamer() {
   }
 }
 
-void CudaMoeStreamer::free_host_slot_locked(ExpertEntry& e) {
-  if (!e.host_ptr) return;
-  if (e.host_pinned && backend_) {
-    CudaDriver::instance().mem_free_host(e.host_ptr);
-  } else {
-    std::free(e.host_ptr);
-  }
-  e.host_ptr = nullptr;
-  e.host_pinned = false;
-  ram_used_ -= e.packed_bytes;
-}
-
-void CudaMoeStreamer::free_vram_slot_locked(ExpertEntry& e) {
-  if (!e.vram_ptr) return;
-  if (backend_) {
-    CudaDriver::instance().mem_free(e.vram_ptr);
-  }
-  e.vram_ptr = 0;
-  vram_used_ -= e.packed_bytes;
-}
-
-Status CudaMoeStreamer::evict_one_ram_locked() {
-  for (auto it = ram_lru_.end(); it != ram_lru_.begin();) {
-    --it;
-    const uint64_t eid = *it;
-    auto& e = entries_[eid];
-    if (e.pin_count > 0) continue;
-    ram_lru_.erase(it);
-    e.in_lru = false;
-    free_host_slot_locked(e);
-    e.tier = MemoryTier::NvmeStorage;
-    return Status::ok();
-  }
-  return Status::err(ErrorCode::OutOfMemory, "No unpinned MoE RAM experts to evict");
-}
-
-Status CudaMoeStreamer::evict_one_vram_locked() {
-  auto victim_it = vram_lru_.end();
-  uint64_t victim = 0;
-  for (auto it = vram_lru_.end(); it != vram_lru_.begin();) {
-    --it;
-    if (entries_[*it].pin_count == 0) {
-      victim_it = it;
-      victim = *it;
-      break;
-    }
-  }
-  if (victim_it == vram_lru_.end()) {
-    return Status::err(ErrorCode::OutOfMemory, "No unpinned MoE VRAM experts to evict");
-  }
-  vram_lru_.erase(victim_it);
-  auto& e = entries_[victim];
-  e.in_lru = false;
-
+Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
   auto& drv = CudaDriver::instance();
-  drv.set_current_context(backend_->context());
-  drv.stream_synchronize(backend_->stream());
-
-  if (ram_budget_bytes_ >= e.packed_bytes) {
-    while (ram_used_ + e.packed_bytes > ram_budget_bytes_) {
-      if (!evict_one_ram_locked()) break;
+  while (device_.size() < devices) {
+    auto event = drv.create_event();
+    if (!event) return event.status();
+    auto ptr = drv.mem_alloc(max_expert_bytes_);
+    if (!ptr) {
+      drv.destroy_event(event.value());
+      return ptr.status();
     }
-    if (ram_used_ + e.packed_bytes <= ram_budget_bytes_) {
-      void* host_p = nullptr;
-      bool pinned = false;
-      auto hp = drv.mem_alloc_host(e.packed_bytes);
-      if (hp) {
-        host_p = hp.value();
-        pinned = true;
-      } else {
-        host_p = std::malloc(e.packed_bytes);
-      }
-      if (host_p) {
-        Status cp = drv.memcpy_dtoh(host_p, e.vram_ptr, e.packed_bytes);
-        if (cp) {
-          free_vram_slot_locked(e);
-          e.host_ptr = host_p;
-          e.host_pinned = pinned;
-          e.tier = MemoryTier::SystemRam;
-          ram_used_ += e.packed_bytes;
-          ram_lru_.push_front(victim);
-          e.lru_it = ram_lru_.begin();
-          e.in_lru = true;
-          ++d2h_evictions_;
-          return Status::ok();
-        }
-        if (pinned) drv.mem_free_host(host_p);
-        else std::free(host_p);
-      }
-    }
+    device_.push_back({ptr.value(), event.value()});
   }
-
-  free_vram_slot_locked(e);
-  e.tier = MemoryTier::NvmeStorage;
+  while (host_.size() < hosts) {
+    auto event = drv.create_event();
+    if (!event) return event.status();
+    auto ptr = drv.mem_alloc_host(max_expert_bytes_);
+    if (!ptr) {
+      drv.destroy_event(event.value());
+      return ptr.status();
+    }
+    host_.push_back({ptr.value(), event.value()});
+  }
+  while (device_.size() > devices) {
+    auto& slot = device_.back();
+    if (slot.owner != empty) entries_[slot.owner].tier = MemoryTier::NvmeStorage;
+    drv.mem_free(slot.ptr);
+    drv.destroy_event(slot.consumed);
+    device_.pop_back();
+  }
+  while (host_.size() > hosts) {
+    auto& slot = host_.back();
+    if (slot.owner != empty) {
+      auto& e = entries_[slot.owner];
+      e.tier = MemoryTier::NvmeStorage;
+      ram_used_ -= e.packed_bytes;
+    }
+    drv.mem_free_host(slot.ptr);
+    drv.destroy_event(slot.dma_done);
+    host_.pop_back();
+  }
+  next_host_ = 0;
+  vram_used_ = devices * max_expert_bytes_;
   return Status::ok();
 }
 
-Status CudaMoeStreamer::enforce_budgets_locked() {
-  while (vram_used_ > vram_budget_bytes_ && !vram_lru_.empty()) {
-    Status st = evict_one_vram_locked();
-    if (!st) break;
+size_t CudaMoeStreamer::take_host_locked() {
+  const size_t i = next_host_;
+  next_host_ = (i + 1) % host_.size();
+  auto& slot = host_[i];
+  if (slot.owner != empty) {
+    auto& old = entries_[slot.owner];
+    old.tier = MemoryTier::NvmeStorage;
+    ram_used_ -= old.packed_bytes;
+    slot.owner = empty;
   }
-  while (ram_used_ > ram_budget_bytes_ && !ram_lru_.empty()) {
-    Status st = evict_one_ram_locked();
-    if (!st) break;
+  return i;
+}
+
+Status CudaMoeStreamer::ensure_locked(uint64_t eid) {
+  auto& e = entries_[eid];
+  if (!e.packed_bytes) return Status::err(ErrorCode::InvalidArgument, "Missing expert");
+  e.last_use = ++clock_;
+  if (e.tier == MemoryTier::GpuVram) return Status::ok();
+
+  size_t index = device_.size();
+  for (size_t i = 0; i < device_.size(); ++i) {
+    const auto id = device_[i].owner;
+    if (id == empty) {
+      index = i;
+      break;
+    }
+    if (index == device_.size() || entries_[id].last_use < entries_[device_[index].owner].last_use)
+      index = i;
   }
+
+
+  auto& drv = CudaDriver::instance();
+  auto& slot = device_[index];
+  // Same-stream DMA is ordered. Only CPU writes into the ring need a host fence.
+  const bool cached = e.tier == MemoryTier::SystemRam;
+  const size_t source = cached ? e.slot : take_host_locked();
+  auto& host = host_[source];
+  if (!cached) {
+    Status st = drv.event_synchronize(host.dma_done);
+    if (!st) return st;
+    pack_expert_bytes(e.gate_view, e.up_view, e.down_view, e.off_gate, e.off_up, e.off_down,
+                      static_cast<std::byte*>(host.ptr));
+    bytes_read_backing_ += e.packed_bytes;
+    ++nvme_misses_;
+  } else {
+    ++ram_hits_;
+  }
+
+  if (slot.owner != empty) {
+    Status st = drv.stream_wait_event(transfer_stream_, slot.consumed);
+    if (!st) return st;
+    auto& old = entries_[slot.owner];
+    if (host_.size() > 1 && ram_budget_bytes_ >= old.packed_bytes) {
+      if (next_host_ == source) next_host_ = (source + 1) % host_.size();
+      const size_t target = take_host_locked();
+      auto& dst = host_[target];
+      st = drv.memcpy_dtoh_async(dst.ptr, slot.ptr, old.packed_bytes, transfer_stream_);
+      if (!st) return st;
+      st = drv.event_record(dst.dma_done, transfer_stream_);
+      if (!st) {
+        drv.stream_synchronize(transfer_stream_);
+        return st;
+      }
+      dst.owner = slot.owner;
+      old.slot = target;
+      old.tier = MemoryTier::SystemRam;
+      ram_used_ += old.packed_bytes;
+      ++d2h_evictions_;
+    } else {
+      old.tier = MemoryTier::NvmeStorage;
+    }
+    slot.owner = empty;
+  }
+  Status st = drv.memcpy_htod_async(slot.ptr, host.ptr, e.packed_bytes, transfer_stream_);
+  if (!st) return st;
+  st = drv.event_record(host.dma_done, transfer_stream_);
+  if (st) st = drv.event_record(transfer_done_, transfer_stream_);
+  if (!st) {
+    drv.stream_synchronize(transfer_stream_);
+    return st;
+  }
+  if (cached) {
+    host.owner = empty;
+    ram_used_ -= e.packed_bytes;
+  }
+  slot.owner = eid;
+  e.slot = index;
+  e.tier = MemoryTier::GpuVram;
+  ++h2d_transfers_;
+  bytes_h2d_ += e.packed_bytes;
   return Status::ok();
 }
 
@@ -247,110 +278,10 @@ void CudaMoeStreamer::worker_loop() {
       prefetch_queue_.pop_front();
     }
 
-    if (eid < entries_.size()) {
-      MemoryTier cur = MemoryTier::NvmeStorage;
-      TensorView g, u, d;
-      size_t og = 0, ou = 0, od = 0, pb = 0;
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        const auto& e = entries_[eid];
-        cur = e.tier;
-        g = e.gate_view;
-        u = e.up_view;
-        d = e.down_view;
-        og = e.off_gate;
-        ou = e.off_up;
-        od = e.off_down;
-        pb = e.packed_bytes;
-      }
-
-      if (cur != MemoryTier::GpuVram) {
-        void* staged = nullptr;
-        bool staged_pinned = false;
-        if (cur == MemoryTier::NvmeStorage) {
-          auto hp = drv.mem_alloc_host(pb);
-          if (hp) {
-            staged = hp.value();
-            staged_pinned = true;
-          } else {
-            staged = std::malloc(pb);
-          }
-          if (staged) {
-            pack_expert_bytes(g, u, d, og, ou, od, static_cast<std::byte*>(staged));
-          }
-        }
-
-        std::lock_guard<std::mutex> lock(mu_);
-        auto& e = entries_[eid];
-        if (staged && e.tier == MemoryTier::NvmeStorage) {
-          bytes_read_backing_ += pb;
-        }
-        if (e.tier != MemoryTier::GpuVram) {
-          bool fit_vram = true;
-          if (vram_budget_bytes_ < e.packed_bytes) {
-            fit_vram = false;
-          } else {
-            while (vram_used_ + e.packed_bytes > vram_budget_bytes_) {
-              if (!evict_one_vram_locked()) {
-                fit_vram = false;
-                break;
-              }
-            }
-          }
-          const void* h_src = (e.tier == MemoryTier::SystemRam && e.host_ptr) ? e.host_ptr : staged;
-          if (fit_vram && h_src) {
-            auto dv = drv.mem_alloc(e.packed_bytes);
-            if (dv) {
-              Status cp = drv.memcpy_htod_async(dv.value(), h_src, e.packed_bytes, transfer_stream_);
-              if (cp) cp = drv.stream_synchronize(transfer_stream_);
-              if (cp) {
-                if (e.tier == MemoryTier::SystemRam) {
-                  if (e.in_lru) {
-                    ram_lru_.erase(e.lru_it);
-                    e.in_lru = false;
-                  }
-                  free_host_slot_locked(e);
-                }
-                e.vram_ptr = dv.value();
-                e.tier = MemoryTier::GpuVram;
-                vram_used_ += e.packed_bytes;
-                vram_lru_.push_front(eid);
-                e.lru_it = vram_lru_.begin();
-                e.in_lru = true;
-                ++h2d_transfers_;
-                bytes_h2d_ += e.packed_bytes;
-              } else {
-                drv.mem_free(dv.value());
-              }
-            }
-          } else if (staged && e.tier == MemoryTier::NvmeStorage &&
-                     ram_budget_bytes_ >= e.packed_bytes) {
-            bool fit_ram = true;
-            while (ram_used_ + e.packed_bytes > ram_budget_bytes_) {
-              if (!evict_one_ram_locked()) {
-                fit_ram = false;
-                break;
-              }
-            }
-            if (fit_ram) {
-              e.host_ptr = staged;
-              e.host_pinned = staged_pinned;
-              e.tier = MemoryTier::SystemRam;
-              ram_used_ += e.packed_bytes;
-              ram_lru_.push_front(eid);
-              e.lru_it = ram_lru_.begin();
-              e.in_lru = true;
-              staged = nullptr;
-            }
-          }
-        }
-        if (staged) {
-          if (staged_pinned) drv.mem_free_host(staged);
-          else std::free(staged);
-        }
-      }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      (void)ensure_locked(eid);  // Demand path retries failed speculative loads.
     }
-
     {
       std::lock_guard<std::mutex> plk(prefetch_mu_);
       queued_or_inflight_.erase(eid);
@@ -385,110 +316,39 @@ Status CudaMoeStreamer::synchronize_prefetch() {
   prefetch_cv_.wait(plk, [&]() {
     return stop_worker_ || (prefetch_queue_.empty() && queued_or_inflight_.empty());
   });
-  return Status::ok();
+  plk.unlock();
+  std::lock_guard<std::mutex> lock(mu_);
+  auto& drv = CudaDriver::instance();
+  drv.set_current_context(backend_->context());
+  return drv.event_synchronize(transfer_done_);
 }
 
 Status CudaMoeStreamer::resize_budget(uint64_t new_vram_budget_bytes,
                                       uint64_t new_ram_budget_bytes) {
   std::lock_guard<std::mutex> lock(mu_);
-  const uint64_t total_expert_bytes = static_cast<uint64_t>(entries_.size()) * max_expert_bytes_;
-  vram_budget_bytes_ = (new_vram_budget_bytes > 0)
-                           ? std::max<uint64_t>(new_vram_budget_bytes, max_expert_bytes_)
-                           : total_expert_bytes;
-  ram_budget_bytes_ = (new_ram_budget_bytes > 0) ? new_ram_budget_bytes : total_expert_bytes;
-  return enforce_budgets_locked();
-}
-
-Status CudaMoeStreamer::pin_and_ensure_vram(uint64_t eid, PinnedExpertHandle& out) {
-  {
-    std::unique_lock<std::mutex> plk(prefetch_mu_);
-    prefetch_cv_.wait(plk, [&]() {
-      return stop_worker_ || queued_or_inflight_.find(eid) == queued_or_inflight_.end();
-    });
-  }
-
-  std::lock_guard<std::mutex> lock(mu_);
-  auto& e = entries_[eid];
-  if (e.tier == MemoryTier::GpuVram && e.vram_ptr != 0) {
-    ++vram_hits_;
-    if (e.in_lru) vram_lru_.splice(vram_lru_.begin(), vram_lru_, e.lru_it);
-    ++e.pin_count;
-    out = {e.vram_ptr, e.off_gate, e.off_up, e.off_down, e.gate_dtype, e.up_dtype, e.down_dtype};
-    return Status::ok();
-  }
-
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
-
-  while (vram_used_ + e.packed_bytes > vram_budget_bytes_) {
-    Status st = evict_one_vram_locked();
+  const size_t count = std::count_if(entries_.begin(), entries_.end(),
+                                     [](const auto& e) { return e.packed_bytes != 0; });
+  auto capacity = [&](uint64_t budget) {
+    return budget ? std::clamp<size_t>(budget / max_expert_bytes_, 1, count) : count;
+  };
+  const size_t devices = capacity(new_vram_budget_bytes);
+  // Bound page-locked memory even for unlimited RAM. One scratch slot is mandatory.
+  const size_t hosts = std::min<size_t>(capacity(new_ram_budget_bytes), 8);
+  const size_t old_devices = device_.size(), old_hosts = host_.size();
+  if (devices < old_devices || hosts < old_hosts) {
+    Status st = drv.stream_synchronize(backend_->stream());
+    if (st) st = drv.stream_synchronize(transfer_stream_);
     if (!st) return st;
   }
-
-  auto dv = drv.mem_alloc(e.packed_bytes);
-  if (!dv) return dv.status();
-  const CuDevicePtr dev_ptr = dv.value();
-
-  if (e.tier == MemoryTier::SystemRam && e.host_ptr != nullptr) {
-    ++ram_hits_;
-    Status cp = drv.memcpy_htod_async(dev_ptr, e.host_ptr, e.packed_bytes, transfer_stream_);
-    if (cp) cp = drv.event_record(transfer_done_, transfer_stream_);
-    if (cp) cp = drv.stream_synchronize(transfer_stream_);
-    if (!cp) {
-      drv.mem_free(dev_ptr);
-      return cp;
-    }
-    if (e.in_lru) {
-      ram_lru_.erase(e.lru_it);
-      e.in_lru = false;
-    }
-    free_host_slot_locked(e);
-  } else {
-    ++nvme_misses_;
-    void* host_p = nullptr;
-    bool pinned = false;
-    auto hp = drv.mem_alloc_host(e.packed_bytes);
-    if (hp) {
-      host_p = hp.value();
-      pinned = true;
-    } else {
-      host_p = std::malloc(e.packed_bytes);
-    }
-    if (!host_p) {
-      drv.mem_free(dev_ptr);
-      return Status::err(ErrorCode::OutOfMemory, "MoE staging allocation failed");
-    }
-    pack_expert_bytes(e.gate_view, e.up_view, e.down_view, e.off_gate, e.off_up, e.off_down,
-                      static_cast<std::byte*>(host_p));
-    bytes_read_backing_ += e.packed_bytes;
-    Status cp = drv.memcpy_htod_async(dev_ptr, host_p, e.packed_bytes, transfer_stream_);
-    if (cp) cp = drv.stream_synchronize(transfer_stream_);
-    if (pinned) drv.mem_free_host(host_p);
-    else std::free(host_p);
-    if (!cp) {
-      drv.mem_free(dev_ptr);
-      return cp;
-    }
+  Status st = resize_slots_locked(devices, hosts);
+  if (!st) {
+    resize_slots_locked(old_devices, old_hosts);
+    return st;
   }
-
-  ++h2d_transfers_;
-  bytes_h2d_ += e.packed_bytes;
-  e.vram_ptr = dev_ptr;
-  e.tier = MemoryTier::GpuVram;
-  vram_used_ += e.packed_bytes;
-  vram_lru_.push_front(eid);
-  e.lru_it = vram_lru_.begin();
-  e.in_lru = true;
-  ++e.pin_count;
-  out = {e.vram_ptr, e.off_gate, e.off_up, e.off_down, e.gate_dtype, e.up_dtype, e.down_dtype};
+  ram_budget_bytes_ = new_ram_budget_bytes ? new_ram_budget_bytes : hosts * max_expert_bytes_;
   return Status::ok();
-}
-
-void CudaMoeStreamer::unpin(uint64_t eid) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (eid < entries_.size() && entries_[eid].pin_count > 0) {
-    --entries_[eid].pin_count;
-  }
 }
 
 Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_gate,
@@ -501,16 +361,19 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
 
+  if (layer_idx < 0 || layer_idx >= num_layers_)
+    return Status::err(ErrorCode::BoundsError, "Invalid MoE layer");
   const uint32_t H = static_cast<uint32_t>(hidden_size_);
   const uint32_t E_tot = static_cast<uint32_t>(moe_cfg_.num_routed_experts);
   const uint32_t INTER = static_cast<uint32_t>(moe_cfg_.moe_intermediate_size);
 
-  // 1. Router logits -> exact top-k softmax selection matching MoeRouter::route
+  // Router logits -> exact top-k softmax selection matching MoeRouter::route
   Status st = backend_->launch_matvec(d_router_logits_buf, d_router_gate, router_dtype, d_x, E_tot, H);
   if (!st) return st;
-  std::vector<float> logits(E_tot);
-  st = drv.stream_synchronize(backend_->stream());
-  if (st) st = drv.memcpy_dtoh(logits.data(), d_router_logits_buf, logits.size() * sizeof(float));
+  std::span<float> logits(logits_, E_tot);
+  st = drv.memcpy_dtoh_async(logits_, d_router_logits_buf, logits.size_bytes(), backend_->stream());
+  if (st) st = drv.event_record(router_done_, backend_->stream());
+  if (st) st = drv.event_synchronize(router_done_);
   if (!st) return st;
 
   const float max_l = *std::max_element(logits.begin(), logits.end());
@@ -548,24 +411,16 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     for (auto& r : routed) r.weight *= inv_top;
   }
 
-  // 2. Enqueue routed experts & predictive next-layer candidates immediately on background worker
-  for (const auto& r : routed) {
-    (void)prefetch_expert_async(layer_idx, r.expert_id);
-  }
-  if (scheduler) {
-    std::vector<ExpertAccessRecord> recs;
-    recs.reserve(routed.size());
-    for (const auto& r : routed) recs.push_back({layer_idx, r.expert_id, r.weight});
-    st = scheduler->observe_routing(recs);
+  // Submit the first transfer before shared compute, even under a one-slot budget.
+  if (!routed.empty()) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto first = flat_id(layer_idx, routed.front().expert_id);
+    if (entries_[first].tier == MemoryTier::GpuVram) ++vram_hits_;
+    st = ensure_locked(first);
     if (!st) return st;
-    if (layer_idx + 1 < num_layers_) {
-      for (int32_t cand : scheduler->predict_next_layer(layer_idx, recs)) {
-        (void)prefetch_expert_async(layer_idx + 1, cand);
-      }
-    }
   }
 
-  // 3. Initialize output buffer (overlap shared_expert compute with routed H2D staging!)
+  // Shared compute is independent of transfer_done_.
   if (shared_expert && shared_expert->gate_ptr != 0) {
     const uint32_t SI = static_cast<uint32_t>(shared_expert->intermediate_size);
     st = backend_->launch_matvec(d_gate_buf, shared_expert->gate_ptr, shared_expert->gate_dtype, d_x,
@@ -582,65 +437,52 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     if (st && shared_expert->gate_scalar_ptr != 0) {
       st = backend_->launch_matvec(d_router_logits_buf, shared_expert->gate_scalar_ptr,
                                    shared_expert->gate_scalar_dtype, d_x, 1, H);
-      float gval = 0.0f;
-      if (st) st = drv.stream_synchronize(backend_->stream());
-      if (st) st = drv.memcpy_dtoh(&gval, d_router_logits_buf, sizeof(float));
-      if (st) {
-        const float scale = 1.0f / (1.0f + std::exp(-gval));
-        std::vector<float> tmp_shared(H);
-        st = drv.memcpy_dtoh(tmp_shared.data(), d_out, H * sizeof(float));
-        for (float& v : tmp_shared) v *= scale;
-        if (st) st = drv.memcpy_htod(d_out, tmp_shared.data(), H * sizeof(float));
-      }
+      if (st) st = backend_->launch_shared_gate(d_out, d_router_logits_buf, H);
     }
   } else {
-    std::vector<float> zeros(H, 0.0f);
-    st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_htod(d_out, zeros.data(), zeros.size() * sizeof(float));
+    st = backend_->launch_shared_gate(d_out, 0, H);
   }
   if (!st) return st;
 
-  // 4. Execute routed experts, keeping active experts pinned while queued on compute stream
-  const bool tight_single_slot =
-      (vram_budget_bytes_ < static_cast<uint64_t>(top_k) * max_expert_bytes_);
-  std::vector<uint64_t> pinned_eids;
-  pinned_eids.reserve(routed.size());
-
   for (const auto& r : routed) {
     const uint64_t eid = flat_id(layer_idx, r.expert_id);
-    PinnedExpertHandle pe{};
-    st = pin_and_ensure_vram(eid, pe);
-    if (!st) {
-      drv.stream_synchronize(backend_->stream());
-      for (uint64_t p : pinned_eids) unpin(p);
-      return st;
-    }
-
-    const CuDevicePtr w_gate = pe.vram_ptr + pe.off_gate;
-    const CuDevicePtr w_up = pe.vram_ptr + pe.off_up;
-    const CuDevicePtr w_down = pe.vram_ptr + pe.off_down;
+    // Keep eviction out until the last read has been queued and fenced.
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& pe = entries_[eid];
+    if (r.expert_id != routed.front().expert_id && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
+    st = ensure_locked(eid);
+    if (!st) return st;
+    auto& slot = device_[pe.slot];
+    st = drv.stream_wait_event(backend_->stream(), transfer_done_);
+    if (!st) return st;
+    const CuDevicePtr w_gate = slot.ptr + pe.off_gate;
+    const CuDevicePtr w_up = slot.ptr + pe.off_up;
+    const CuDevicePtr w_down = slot.ptr + pe.off_down;
     st = backend_->launch_matvec(d_gate_buf, w_gate, pe.gate_dtype, d_x, INTER, H);
     if (st) st = backend_->launch_matvec(d_up_buf, w_up, pe.up_dtype, d_x, INTER, H);
     if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
     if (st) st = backend_->launch_matvec(d_exp_out_buf, w_down, pe.down_dtype, d_swi_buf, H, INTER);
     if (st) st = backend_->launch_axpy(d_out, d_exp_out_buf, r.weight, H);
 
-    if (tight_single_slot) {
-      if (st) st = drv.stream_synchronize(backend_->stream());
-      unpin(eid);
-    } else {
-      pinned_eids.push_back(eid);
-    }
-    if (!st) {
+    Status fence = drv.event_record(slot.consumed, backend_->stream());
+    if (!fence) {
       drv.stream_synchronize(backend_->stream());
-      for (uint64_t p : pinned_eids) unpin(p);
-      return st;
+      return fence;
     }
+    if (!st) return st;
   }
-
-  if (!pinned_eids.empty()) {
-    st = drv.stream_synchronize(backend_->stream());
-    for (uint64_t p : pinned_eids) unpin(p);
+  // Speculation must not displace an expert still needed by this layer.
+  if (scheduler) {
+    std::vector<ExpertAccessRecord> recs;
+    recs.reserve(routed.size());
+    for (const auto& r : routed) recs.push_back({layer_idx, r.expert_id, r.weight});
+    st = scheduler->observe_routing(recs);
+    if (!st) return st;
+    if (layer_idx + 1 < num_layers_) {
+      for (int32_t cand : scheduler->predict_next_layer(layer_idx, recs)) {
+        (void)prefetch_expert_async(layer_idx + 1, cand);
+      }
+    }
   }
   return st;
 }

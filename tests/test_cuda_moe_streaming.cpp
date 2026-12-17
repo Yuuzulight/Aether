@@ -132,7 +132,36 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
   return dir;
 }
 
-TEST(CudaMoeStreamingTest, TightVramBudgetStreamsExpertsMatchesCpuAndResizesLive) {
+TEST(CudaMoeStreamingTest, SharedGateScalesOnDeviceAndClearsAbsentBranch) {
+  auto& drv = aether::CudaDriver::instance();
+  if (aether::testing::aether_skip_gpu_tests() || !drv.available()) GTEST_SKIP();
+  auto backend = aether::CudaBackend::create(0);
+  ASSERT_TRUE(backend.is_ok()) << backend.status().to_string();
+  auto& cuda = *backend.value();
+  constexpr uint32_t n = 513;
+  std::vector<float> x(n), result(n);
+  for (uint32_t i = 0; i < n; ++i) x[i] = static_cast<float>(i) / 64 - 4;
+  auto dst = cuda.upload_bytes(x.data(), n * sizeof(float));
+  ASSERT_TRUE(dst.is_ok());
+  for (float logit : {-12.f, -1.f, 0.f, 2.f, 12.f}) {
+    auto gate = cuda.upload_bytes(&logit, sizeof(float));
+    ASSERT_TRUE(gate.is_ok());
+    ASSERT_TRUE(drv.memcpy_htod(dst.value(), x.data(), n * sizeof(float)).is_ok());
+    ASSERT_TRUE(cuda.launch_shared_gate(dst.value(), gate.value(), n).is_ok());
+    ASSERT_TRUE(cuda.synchronize().is_ok());
+    ASSERT_TRUE(drv.memcpy_dtoh(result.data(), dst.value(), n * sizeof(float)).is_ok());
+    for (uint32_t i = 0; i < n; ++i)
+      EXPECT_NEAR(result[i], x[i] / (1.f + std::exp(-logit)), 1e-6f);
+    ASSERT_TRUE(cuda.free_device(gate.value()).is_ok());
+  }
+  ASSERT_TRUE(cuda.launch_shared_gate(dst.value(), 0, n).is_ok());
+  ASSERT_TRUE(cuda.synchronize().is_ok());
+  ASSERT_TRUE(drv.memcpy_dtoh(result.data(), dst.value(), n * sizeof(float)).is_ok());
+  for (float value : result) EXPECT_EQ(value, 0.f);
+  ASSERT_TRUE(cuda.free_device(dst.value()).is_ok());
+}
+
+void check_streaming_parity(bool stress) {
   if (aether::testing::aether_skip_gpu_tests()) {
     GTEST_SKIP() << "AETHER_SKIP_GPU_TESTS=1: skipping CUDA MoE streaming test";
   }
@@ -141,7 +170,8 @@ TEST(CudaMoeStreamingTest, TightVramBudgetStreamsExpertsMatchesCpuAndResizesLive
   }
 
   aether::ModelConfig cfg;
-  const auto dir = write_synthetic_moe_checkpoint("aether_cuda_moe_stream_test", cfg);
+  const auto dir = write_synthetic_moe_checkpoint(
+      stress ? "aether_cuda_moe_stress" : "aether_cuda_moe_stream_test", cfg);
 
   auto arch_res = aether::SafetensorsArchive::open(dir);
   ASSERT_TRUE(arch_res.is_ok()) << arch_res.status().to_string();
@@ -225,8 +255,33 @@ TEST(CudaMoeStreamingTest, TightVramBudgetStreamsExpertsMatchesCpuAndResizesLive
     EXPECT_NEAR(gpu_next[static_cast<size_t>(i)], cpu_next[static_cast<size_t>(i)], 1e-3f);
   }
 
+  if (stress) {
+    for (int pos = 7; pos < 31; ++pos) {
+      if (pos % 4 == 0) {
+        const uint64_t slots = pos % 8 == 0 ? 1 : 3;
+        ASSERT_TRUE(runner.resize_moe_budget(dense_base_vram + slots * 98304, slots * 98304)
+                        .is_ok());
+        EXPECT_EQ(runner.moe_streamer_stats().vram_used_bytes, slots * 98304);
+      }
+      ASSERT_TRUE(cpu_moe_res.value()
+                      .forward_token(cpu, pos, pos, state_res.value(), cpu_next)
+                      .is_ok());
+      ASSERT_TRUE(runner.forward_token(pos, pos, gpu_next).is_ok());
+      for (int i = 0; i < cfg.vocab_size; ++i)
+        EXPECT_NEAR(gpu_next[i], cpu_next[i], 1e-3f) << "position " << pos;
+    }
+  }
+
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+TEST(CudaMoeStreamingTest, TightVramBudgetStreamsExpertsMatchesCpuAndResizesLive) {
+  check_streaming_parity(false);
+}
+
+TEST(CudaMoeStreamingTest, ReusesInFlightSlotsAcrossPredictivePrefetchAndResize) {
+  check_streaming_parity(true);
 }
 
 }  // namespace

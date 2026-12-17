@@ -111,6 +111,7 @@ class CudaBackend final : public Backend {
   Status launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z, CuDevicePtr d_w,
                                   uint32_t num_heads, uint32_t head_dim, double eps);
 
+  Status launch_shared_gate(CuDevicePtr dst, CuDevicePtr scalar, uint32_t n);
   Status launch_axpy(CuDevicePtr d_dst, CuDevicePtr d_src, float scale, uint32_t n);
   Status launch_engram_gate_dot(CuDevicePtr d_alpha_out, CuDevicePtr d_h_norm, CuDevicePtr d_k_norm,
                                 uint32_t n, float inv_sqrt_d, uint32_t use_sqrt_gate);
@@ -150,6 +151,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_gemm_q4k_ = nullptr, fn_gemm_q6k_ = nullptr;
   CuFunction fn_rope_partial_ = nullptr, fn_split_q_gate_ = nullptr, fn_mul_sigmoid_ = nullptr;
   CuFunction fn_conv1d_silu_ = nullptr, fn_gated_delta_ = nullptr, fn_rmsnorm_silu_ = nullptr;
+  CuFunction fn_shared_gate_ = nullptr;
   CuFunction fn_axpy_f32_ = nullptr, fn_engram_gate_dot_ = nullptr;
   CuFunction fn_engram_scale_ptr_ = nullptr, fn_engram_shortconv_silu_add_ = nullptr;
 };

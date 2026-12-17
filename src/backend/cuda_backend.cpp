@@ -139,6 +139,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_hybrid_fn(backend->fn_conv1d_silu_, "conv1d_silu_step_f32");
   if (st) st = load_hybrid_fn(backend->fn_gated_delta_, "gated_delta_step_f32");
   if (st) st = load_hybrid_fn(backend->fn_rmsnorm_silu_, "rmsnorm_silu_gate_f32");
+  if (st) st = load_engram_fn(backend->fn_shared_gate_, "shared_gate_f32");
   if (st) st = load_engram_fn(backend->fn_axpy_f32_, "axpy_f32");
   if (st) st = load_engram_fn(backend->fn_engram_gate_dot_, "engram_gate_dot_f32");
   if (st) st = load_engram_fn(backend->fn_engram_scale_ptr_, "engram_scale_ptr_f32");
@@ -419,6 +420,12 @@ Status CudaBackend::launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z,
   void* params[] = {&d_out, &d_z, &d_w, &head_dim, &eps};
   return CudaDriver::instance().launch_kernel(
       fn_rmsnorm_silu_, num_heads, 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+Status CudaBackend::launch_shared_gate(CuDevicePtr dst, CuDevicePtr scalar, uint32_t n) {
+  void* params[] = {&dst, &scalar, &n};
+  return CudaDriver::instance().launch_kernel(
+      fn_shared_gate_, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, stream_, params);
 }
 
 Status CudaBackend::launch_axpy(CuDevicePtr d_dst, CuDevicePtr d_src, float scale, uint32_t n) {
