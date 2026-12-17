@@ -14,6 +14,31 @@ namespace {
 
 size_t align64(size_t n) { return (n + 63u) & ~size_t{63u}; }
 
+bool valid_projection(const TensorView& v, uint32_t type, int32_t rows, int32_t cols) {
+  if (v.empty() || rows <= 0 || cols <= 0) return false;
+  size_t row_bytes;
+  if (!type) {
+    if (v.dtype != DType::F32 && v.dtype != DType::F16 && v.dtype != DType::BF16) return false;
+    row_bytes = dtype_size(v.dtype) * cols;
+  } else {
+    if (v.dtype != DType::U8) return false;
+    switch (static_cast<GgmlType>(type)) {
+      case GgmlType::Q4_0:
+      case GgmlType::Q8_0:
+        if (cols % 32) return false;
+        row_bytes = size_t(cols / 32) * (type == uint32_t(GgmlType::Q4_0) ? 18 : 34);
+        break;
+      case GgmlType::Q4_K:
+      case GgmlType::Q6_K:
+        if (cols % 256) return false;
+        row_bytes = size_t(cols / 256) * (type == uint32_t(GgmlType::Q4_K) ? 144 : 210);
+        break;
+      default: return false;
+    }
+  }
+  return v.byte_size % rows == 0 && v.byte_size / rows == row_bytes;
+}
+
 void pack_expert_bytes(const TensorView& gate, const TensorView& up, const TensorView& down,
                        size_t off_gate, size_t off_up, size_t off_down, std::byte* dst) {
   std::memcpy(dst + off_gate, gate.data, gate.byte_size);
@@ -64,12 +89,12 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(
       ExpertEntry ent;
       ent.layer = l;
       ent.expert = e;
-      ent.gate_view = src.gate_proj;
-      ent.up_view = src.up_proj;
-      ent.down_view = src.down_proj;
-      ent.gate_dtype = src.gate_proj.dtype;
-      ent.up_dtype = src.up_proj.dtype;
-      ent.down_dtype = src.down_proj.dtype;
+      const int32_t inter = moe_cfg.moe_intermediate_size;
+      if (!valid_projection(src.gate_proj, src.types.gate, inter, hidden_size) ||
+          !valid_projection(src.up_proj, src.types.up, inter, hidden_size) ||
+          !valid_projection(src.down_proj, src.types.down, hidden_size, inter))
+        return Status::err(ErrorCode::InvalidArgument, "Invalid MoE projection layout");
+      ent.source = src;
       ent.off_gate = 0;
       ent.off_up = align64(src.gate_proj.byte_size);
       ent.off_down = align64(ent.off_up + src.up_proj.byte_size);
@@ -211,7 +236,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid) {
   if (!cached) {
     Status st = drv.event_synchronize(host.dma_done);
     if (!st) return st;
-    pack_expert_bytes(e.gate_view, e.up_view, e.down_view, e.off_gate, e.off_up, e.off_down,
+    pack_expert_bytes(e.source.gate_proj, e.source.up_proj, e.source.down_proj, e.off_gate, e.off_up, e.off_down,
                       static_cast<std::byte*>(host.ptr));
     bytes_read_backing_ += e.packed_bytes;
     ++nvme_misses_;
@@ -357,7 +382,7 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
                                       CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                                       CuDevicePtr d_router_logits_buf,
                                       const SharedExpertGpu* shared_expert,
-                                      ExpertScheduler* scheduler) {
+                                      ExpertScheduler* scheduler, uint32_t router_type) {
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
 
@@ -367,8 +392,12 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   const uint32_t E_tot = static_cast<uint32_t>(moe_cfg_.num_routed_experts);
   const uint32_t INTER = static_cast<uint32_t>(moe_cfg_.moe_intermediate_size);
 
-  // Router logits -> exact top-k softmax selection matching MoeRouter::route
-  Status st = backend_->launch_matvec(d_router_logits_buf, d_router_gate, router_dtype, d_x, E_tot, H);
+  auto matvec = [&](CuDevicePtr dst, CuDevicePtr w, DType dtype, uint32_t type,
+                    CuDevicePtr x, uint32_t rows, uint32_t cols) {
+    return type ? backend_->launch_matvec_gguf(dst, w, type, x, rows, cols)
+                : backend_->launch_matvec(dst, w, dtype, x, rows, cols);
+  };
+  Status st = matvec(d_router_logits_buf, d_router_gate, router_dtype, router_type, d_x, E_tot, H);
   if (!st) return st;
   std::span<float> logits(logits_, E_tot);
   st = drv.memcpy_dtoh_async(logits_, d_router_logits_buf, logits.size_bytes(), backend_->stream());
@@ -423,20 +452,20 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   // Shared compute is independent of transfer_done_.
   if (shared_expert && shared_expert->gate_ptr != 0) {
     const uint32_t SI = static_cast<uint32_t>(shared_expert->intermediate_size);
-    st = backend_->launch_matvec(d_gate_buf, shared_expert->gate_ptr, shared_expert->gate_dtype, d_x,
-                                 SI, H);
+    st = matvec(d_gate_buf, shared_expert->gate_ptr, shared_expert->gate_dtype,
+                shared_expert->types.gate, d_x, SI, H);
     if (st) {
-      st = backend_->launch_matvec(d_up_buf, shared_expert->up_ptr, shared_expert->up_dtype, d_x, SI,
-                                   H);
+      st = matvec(d_up_buf, shared_expert->up_ptr, shared_expert->up_dtype,
+                  shared_expert->types.up, d_x, SI, H);
     }
     if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, SI);
     if (st) {
-      st = backend_->launch_matvec(d_out, shared_expert->down_ptr, shared_expert->down_dtype,
-                                   d_swi_buf, H, SI);
+      st = matvec(d_out, shared_expert->down_ptr, shared_expert->down_dtype,
+                  shared_expert->types.down, d_swi_buf, H, SI);
     }
     if (st && shared_expert->gate_scalar_ptr != 0) {
-      st = backend_->launch_matvec(d_router_logits_buf, shared_expert->gate_scalar_ptr,
-                                   shared_expert->gate_scalar_dtype, d_x, 1, H);
+      st = matvec(d_router_logits_buf, shared_expert->gate_scalar_ptr,
+                  shared_expert->gate_scalar_dtype, shared_expert->gate_scalar_type, d_x, 1, H);
       if (st) st = backend_->launch_shared_gate(d_out, d_router_logits_buf, H);
     }
   } else {
@@ -458,10 +487,11 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     const CuDevicePtr w_gate = slot.ptr + pe.off_gate;
     const CuDevicePtr w_up = slot.ptr + pe.off_up;
     const CuDevicePtr w_down = slot.ptr + pe.off_down;
-    st = backend_->launch_matvec(d_gate_buf, w_gate, pe.gate_dtype, d_x, INTER, H);
-    if (st) st = backend_->launch_matvec(d_up_buf, w_up, pe.up_dtype, d_x, INTER, H);
+    st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, d_x, INTER, H);
+    if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, d_x, INTER, H);
     if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
-    if (st) st = backend_->launch_matvec(d_exp_out_buf, w_down, pe.down_dtype, d_swi_buf, H, INTER);
+    if (st) st = matvec(d_exp_out_buf, w_down, pe.source.down_proj.dtype,
+                        pe.source.types.down, d_swi_buf, H, INTER);
     if (st) st = backend_->launch_axpy(d_out, d_exp_out_buf, r.weight, H);
 
     Status fence = drv.event_record(slot.consumed, backend_->stream());

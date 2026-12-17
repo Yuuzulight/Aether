@@ -22,10 +22,16 @@ namespace aether {
 
 class CudaBackend;
 
+// Nonzero types select the packed GGML layout (AQ4_0/AQ8_0 use Q4_0/Q8_0).
+struct ExpertTypes {
+  uint32_t gate = 0, up = 0, down = 0;
+};
+
 struct ExpertSourceSpec {
   TensorView gate_proj;
   TensorView up_proj;
   TensorView down_proj;
+  ExpertTypes types;
 };
 
 struct LayerExpertSources {
@@ -41,7 +47,9 @@ struct SharedExpertGpu {
   DType up_dtype = DType::F32;
   DType down_dtype = DType::F32;
   DType gate_scalar_dtype = DType::F32;
+  uint32_t gate_scalar_type = 0;
   int32_t intermediate_size = 0;
+  ExpertTypes types;
 };
 
 struct MoeStreamerStats {
@@ -84,7 +92,7 @@ class CudaMoeStreamer {
                        CuDevicePtr d_x, CuDevicePtr d_out, CuDevicePtr d_gate_buf,
                        CuDevicePtr d_up_buf, CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                        CuDevicePtr d_router_logits_buf, const SharedExpertGpu* shared_expert,
-                       ExpertScheduler* scheduler);
+                       ExpertScheduler* scheduler, uint32_t router_type = 0);
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;
@@ -93,12 +101,7 @@ class CudaMoeStreamer {
   struct ExpertEntry {
     int32_t layer = 0;
     int32_t expert = 0;
-    TensorView gate_view;
-    TensorView up_view;
-    TensorView down_view;
-    DType gate_dtype = DType::F32;
-    DType up_dtype = DType::F32;
-    DType down_dtype = DType::F32;
+    ExpertSourceSpec source;
     size_t off_gate = 0;
     size_t off_up = 0;
     size_t off_down = 0;

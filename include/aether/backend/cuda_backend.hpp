@@ -167,7 +167,8 @@ class CudaModelRunner {
       uint64_t ram_budget_bytes = 0);
   static Result<std::unique_ptr<CudaModelRunner>> create_from_gguf(
       CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
-      int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false);
+      int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false,
+      uint64_t ram_budget_bytes = 0);
   ~CudaModelRunner();
 
   CudaModelRunner(const CudaModelRunner&) = delete;
@@ -246,6 +247,7 @@ class CudaModelRunner {
                                   const QuantManifest* quant_manifest = nullptr);
   Result<GpuTensor> upload_gguf_tensor(const GgufFile& gguf, const std::string& name, bool required);
   Result<GpuTensor> upload_gguf_tensor_f32(const GgufFile& gguf, const std::string& name, bool required);
+  Status init_streamer(std::vector<LayerExpertSources> sources, uint64_t vram, uint64_t ram);
   Status allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg, int32_t max_seq_len,
                                   uint64_t vram_budget_bytes);
   Status forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t pos_h, int32_t pos_w,

@@ -1130,9 +1130,39 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
         if (!eg) return eg.status();
         if (!eu) return eu.status();
         if (!ed) return ed.status();
-        ls.experts.push_back(ExpertSourceSpec{eg.value(), eu.value(), ed.value()});
+        ExpertSourceSpec src{eg.value(), eu.value(), ed.value(), {}};
+        if (quant_manifest) {
+          auto format = [&](const std::string& name, uint32_t& type, bool down) -> Status {
+            auto it = quant_manifest->tensors.find(ep + name);
+            if (it == quant_manifest->tensors.end()) return Status::ok();
+            const auto& q = it->second;
+            const int inter = cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size
+                                                            : cfg.intermediate_size;
+            if (q.rows != (down ? cfg.hidden_size : inter) ||
+                q.cols != (down ? inter : cfg.hidden_size))
+              return Status::err(ErrorCode::BoundsError, "Wrong expert shape: " + ep + name);
+            if (q.format == QuantFormat::AQ4_0) type = uint32_t(GgmlType::Q4_0);
+            else if (q.format == QuantFormat::AQ8_0) type = uint32_t(GgmlType::Q8_0);
+            else return Status::err(ErrorCode::Unimplemented, "Unsupported expert: " + ep + name);
+            return Status::ok();
+          };
+          if (st) st = format("gate_proj.weight", src.types.gate, false);
+          if (st) st = format("up_proj.weight", src.types.up, false);
+          if (st) st = format("down_proj.weight", src.types.down, true);
+          if (!st) return st;
+        }
+        ls.experts.push_back(std::move(src));
       }
       if (st && archive.contains(p + "mlp.shared_expert.gate_proj.weight")) {
+        if (quant_manifest) {
+          for (auto name : {"mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight",
+                            "mlp.shared_expert.down_proj.weight", "mlp.shared_expert_gate.weight"}) {
+            auto it = quant_manifest->tensors.find(p + name);
+            if (it != quant_manifest->tensors.end() && it->second.format != QuantFormat::AQ4_0 &&
+                it->second.format != QuantFormat::AQ8_0)
+              return Status::err(ErrorCode::Unimplemented, "Unsupported packed shared expert");
+          }
+        }
         gl.has_shared_expert = true;
         if (st) st = check_and_upload(p + "mlp.shared_expert.gate_proj.weight", true, gl.shared_gate);
         if (st) gl.shared_inter_size = static_cast<int32_t>(gl.shared_gate.rows);
@@ -1155,29 +1185,31 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
   if (!st) return st;
 
   if (runner->is_moe_) {
-    MoeConfig mc;
-    mc.num_routed_experts = cfg.num_local_experts;
-    mc.num_experts_per_tok = std::max(1, cfg.num_experts_per_tok);
-    mc.moe_intermediate_size =
-        cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size;
-    mc.norm_topk_prob = true;
-    uint64_t avail_moe_vram = 0;
-    if (vram_budget_bytes > 0) {
-      avail_moe_vram = (vram_budget_bytes > runner->total_vram_bytes_)
-                           ? (vram_budget_bytes - runner->total_vram_bytes_)
-                           : 1;
-    }
-    auto ms = CudaMoeStreamer::create(backend, mc, cfg.hidden_size, std::move(moe_sources),
-                                      avail_moe_vram, ram_budget_bytes);
-    if (!ms) return ms.status();
-    runner->moe_streamer_ = std::move(ms.value());
+    st = runner->init_streamer(std::move(moe_sources), vram_budget_bytes, ram_budget_bytes);
+    if (!st) return st;
   }
   return runner;
 }
 
+Status CudaModelRunner::init_streamer(std::vector<LayerExpertSources> sources,
+                                      uint64_t vram, uint64_t ram) {
+  MoeConfig mc;
+  mc.num_routed_experts = cfg_.num_local_experts;
+  mc.num_experts_per_tok = std::max(1, cfg_.num_experts_per_tok);
+  mc.moe_intermediate_size = cfg_.moe_intermediate_size > 0 ? cfg_.moe_intermediate_size
+                                                          : cfg_.intermediate_size;
+  mc.norm_topk_prob = true;
+  if (vram) vram = vram > total_vram_bytes_ ? vram - total_vram_bytes_ : 1;
+  auto ms = CudaMoeStreamer::create(*backend_, mc, cfg_.hidden_size, std::move(sources), vram, ram);
+  if (!ms) return ms.status();
+  moe_streamer_ = std::move(ms.value());
+  return Status::ok();
+}
+
 Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
     CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
-    int32_t max_seq_len, uint64_t vram_budget_bytes, bool kv_quant_q8) {
+    int32_t max_seq_len, uint64_t vram_budget_bytes, bool kv_quant_q8,
+    uint64_t ram_budget_bytes) {
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
   if (max_seq_len <= 0) return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be > 0");
@@ -1246,6 +1278,9 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
       kv_quant_q8 ? (static_cast<size_t>(max_seq_len) * (kv_stride / 32) * 34)
                   : (static_cast<size_t>(max_seq_len) * kv_stride * sizeof(float));
 
+  runner->is_moe_ = cfg.is_moe();
+  std::vector<LayerExpertSources> moe_sources;
+  if (runner->is_moe_) moe_sources.resize(cfg.num_hidden_layers);
   runner->is_qwen35_hybrid_ = cfg.is_qwen35_hybrid();
   if (runner->is_qwen35_hybrid_) {
     const int32_t kh = cfg.ssm_group_count > 0 ? cfg.ssm_group_count : cfg.num_attention_heads;
@@ -1318,14 +1353,95 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
       if (st) runner->kv_bytes_ += 2ull * kv_layer_bytes;
     }
     if (st) st = check_and_upload(post_name, true, gl.post_ln);
-    if (st) st = check_and_upload(p + "ffn_gate.weight", true, gl.gate_proj);
-    if (st) st = check_and_upload(p + "ffn_up.weight", true, gl.up_proj);
-    if (st) st = check_and_upload(p + "ffn_down.weight", true, gl.down_proj);
+    if (!st) return st;
+    if (runner->is_moe_ && gguf.find_tensor(p + "ffn_gate_inp.weight")) {
+      gl.is_moe = true;
+      st = check_and_upload(p + "ffn_gate_inp.weight", true, gl.router_gate);
+      if (!st) return st;
+      const int h = cfg.hidden_size, n = cfg.num_local_experts;
+      const int m = cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size;
+      if (gl.router_gate.rows != n || gl.router_gate.cols != h)
+        return Status::err(ErrorCode::BoundsError, "Invalid GGUF router shape");
+      auto& experts = moe_sources[l].experts;
+      experts.resize(n);
+      // GGML ne0 is contiguous. Each ne2 slice is one complete packed matrix.
+      auto split = [&](const std::string& name, int rows, int cols,
+                       TensorView ExpertSourceSpec::*view, uint32_t ExpertTypes::*format) -> Status {
+        const auto* info = gguf.find_tensor(p + name);
+        if (!info || info->dims != std::vector<int64_t>{cols, rows, n})
+          return Status::err(ErrorCode::BoundsError, "Missing or invalid GGUF slab: " + p + name);
+        auto raw = gguf.tensor_bytes(p + name);
+        if (!raw) return raw.status();
+        if (raw.value().size() % n)
+          return Status::err(ErrorCode::BoundsError, "Uneven GGUF expert slab");
+        const size_t stride = raw.value().size() / n;
+        DType dtype = DType::U8;
+        switch (static_cast<GgmlType>(info->type)) {
+          case GgmlType::F32: dtype = DType::F32; break;
+          case GgmlType::F16: dtype = DType::F16; break;
+          case GgmlType::BF16: dtype = DType::BF16; break;
+          default: break;  // Streamer validates packed type and row size.
+        }
+        for (size_t i = 0; i < experts.size(); ++i) {
+          experts[i].*view = {raw.value().data() + i * stride, stride, {rows, cols}, dtype};
+          experts[i].types.*format = dtype == DType::U8 ? info->type : 0;
+        }
+        return Status::ok();
+      };
+      st = split("ffn_gate_exps.weight", m, h, &ExpertSourceSpec::gate_proj, &ExpertTypes::gate);
+      if (st) st = split("ffn_up_exps.weight", m, h, &ExpertSourceSpec::up_proj, &ExpertTypes::up);
+      if (st) st = split("ffn_down_exps.weight", h, m, &ExpertSourceSpec::down_proj, &ExpertTypes::down);
+      if (st && gguf.find_tensor(p + "ffn_gate_shexp.weight")) {
+        const auto& dims = gguf.find_tensor(p + "ffn_gate_shexp.weight")->dims;
+        if (dims.size() != 2 || dims[0] != h || dims[1] <= 0 || dims[1] > INT32_MAX)
+          return Status::err(ErrorCode::BoundsError, "Invalid GGUF shared gate shape");
+        const auto* scalar = gguf.find_tensor(p + "ffn_gate_inp_shexp.weight");
+        if (scalar && (scalar->dims != std::vector<int64_t>{h} &&
+                       scalar->dims != std::vector<int64_t>{h, 1}))
+          return Status::err(ErrorCode::BoundsError, "Invalid GGUF shared gate vector");
+        for (auto name : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                          "ffn_gate_inp_shexp.weight"}) {
+          const auto* info = gguf.find_tensor(p + name);
+          if (!info) continue;
+          switch (static_cast<GgmlType>(info->type)) {
+            case GgmlType::F32:
+            case GgmlType::F16:
+            case GgmlType::BF16: break;
+            case GgmlType::Q4_0:
+            case GgmlType::Q8_0:
+              if (!info->dims.empty() && info->dims[0] % 32 == 0) break;
+              return Status::err(ErrorCode::InvalidArgument, "Invalid shared expert block");
+            case GgmlType::Q4_K:
+            case GgmlType::Q6_K:
+              if (!info->dims.empty() && info->dims[0] % 256 == 0) break;
+              return Status::err(ErrorCode::InvalidArgument, "Invalid shared expert K block");
+            default: return Status::err(ErrorCode::Unimplemented, "Unsupported GGUF shared expert");
+          }
+        }
+        gl.has_shared_expert = true;
+        st = check_and_upload(p + "ffn_gate_shexp.weight", true, gl.shared_gate);
+        if (st) st = check_and_upload(p + "ffn_up_shexp.weight", true, gl.shared_up);
+        if (st) st = check_and_upload(p + "ffn_down_shexp.weight", true, gl.shared_down);
+        if (st) st = check_and_upload(p + "ffn_gate_inp_shexp.weight", false, gl.shared_gate_scalar);
+        gl.shared_inter_size = static_cast<int32_t>(gl.shared_gate.rows);
+        if (st && (gl.shared_up.rows != gl.shared_inter_size || gl.shared_up.cols != h ||
+                   gl.shared_down.rows != h || gl.shared_down.cols != gl.shared_inter_size))
+          return Status::err(ErrorCode::BoundsError, "Invalid GGUF shared expert shape");
+      }
+    } else {
+      if (st) st = check_and_upload(p + "ffn_gate.weight", true, gl.gate_proj);
+      if (st) st = check_and_upload(p + "ffn_up.weight", true, gl.up_proj);
+      if (st) st = check_and_upload(p + "ffn_down.weight", true, gl.down_proj);
+    }
     if (!st) return st;
   }
 
   st = runner->allocate_runtime_buffers(backend, cfg, max_seq_len, vram_budget_bytes);
   if (!st) return st;
+  if (runner->is_moe_) {
+    st = runner->init_streamer(std::move(moe_sources), vram_budget_bytes, ram_budget_bytes);
+    if (!st) return st;
+  }
   if (runner->is_qwen35_hybrid_) runner->reset_kv();
   return runner;
 }
@@ -1492,6 +1608,12 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
     if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
     if (st) {
       if (gl.is_moe && moe_streamer_) {
+        auto packed_type = [](const GpuTensor& w) -> uint32_t {
+          if (w.is_gguf_quant) return w.ggml_type;
+          if (w.qfmt == QuantFormat::AQ4_0) return uint32_t(GgmlType::Q4_0);
+          if (w.qfmt == QuantFormat::AQ8_0) return uint32_t(GgmlType::Q8_0);
+          return 0;
+        };
         SharedExpertGpu shared{};
         const SharedExpertGpu* shared_ptr = nullptr;
         if (gl.has_shared_expert) {
@@ -1503,12 +1625,16 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
           shared.up_dtype = gl.shared_up.dtype;
           shared.down_dtype = gl.shared_down.dtype;
           shared.gate_scalar_dtype = gl.shared_gate_scalar.dtype;
+          shared.gate_scalar_type = packed_type(gl.shared_gate_scalar);
           shared.intermediate_size = gl.shared_inter_size;
+          shared.types = {packed_type(gl.shared_gate), packed_type(gl.shared_up),
+                          packed_type(gl.shared_down)};
           shared_ptr = &shared;
         }
         st = moe_streamer_->forward_layer(
             l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
-            d_swi_, d_exp_out_, d_router_logits_, shared_ptr, expert_scheduler_);
+            d_swi_, d_exp_out_, d_router_logits_, shared_ptr, expert_scheduler_,
+            packed_type(gl.router_gate));
       } else {
         st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
         if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
