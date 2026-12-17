@@ -4,6 +4,8 @@
 #include "aether/model/rope.hpp"
 
 #include <atomic>
+#include <cstdlib>
+#include "cuda/projection_ptx.hpp"
 #include <mutex>
 #include <thread>
 
@@ -21,6 +23,10 @@
 namespace aether {
 
 namespace {
+
+int projection_index(uint32_t type) {
+  return type == 2 ? 0 : type == 12 ? 1 : type == 14 ? 2 : -1;
+}
 
 uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
@@ -65,6 +71,9 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   auto batch_res = drv.load_ptx(kAetherCudaBatchPtx);
   if (!batch_res) return batch_res.status();
   backend->batch_mod_ = batch_res.value();
+
+  const char* dp = std::getenv("AETHER_CUDA_DP4A");
+  backend->enable_dp4a(dp && std::strcmp(dp, "1") == 0);
 
   auto hybrid_res = drv.load_ptx(kAetherCudaHybridPtx);
   if (!hybrid_res) return hybrid_res.status();
@@ -154,6 +163,8 @@ CudaBackend::~CudaBackend() {
   if (ctx_) drv.set_current_context(ctx_);
   if (engram_mod_) drv.unload_module(engram_mod_);
   if (hybrid_mod_) drv.unload_module(hybrid_mod_);
+  if (packed_x_) drv.mem_free(packed_x_);
+  if (projection_mod_) drv.unload_module(projection_mod_);
   if (batch_mod_) drv.unload_module(batch_mod_);
   if (mod_) drv.unload_module(mod_);
   if (stream_) drv.destroy_stream(stream_);
@@ -224,6 +235,7 @@ Status CudaBackend::launch_matvec_quant(CuDevicePtr d_out, CuDevicePtr d_w, bool
   if ((in_dim % 32) != 0) {
     return Status::err(ErrorCode::InvalidArgument, "Quantized CUDA matvec requires in_dim % 32 == 0");
   }
+  if (is_aq4 && dp4a_ && in_dim >= 128) return launch_dp4a(d_out, d_w, 2, d_x, out_dim, in_dim);
   CuFunction fn = is_aq4 ? fn_mv_aq4_ : fn_mv_aq8_;
   void* params[] = {&d_out, &d_w, &d_x, &out_dim, &in_dim};
   return CudaDriver::instance().launch_kernel(
@@ -233,6 +245,10 @@ Status CudaBackend::launch_matvec_quant(CuDevicePtr d_out, CuDevicePtr d_w, bool
 Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
                                        CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim) {
   CuFunction fn = nullptr;
+  if (in_dim == 0 || in_dim % (ggml_type == 12 || ggml_type == 14 ? 256 : 32))
+    return Status::err(ErrorCode::InvalidArgument, "Incomplete GGUF block");
+  if (dp4a_ && projection_index(ggml_type) >= 0 && in_dim >= 128)
+    return launch_dp4a(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
   if (ggml_type == 2) fn = fn_mv_aq4_;
   else if (ggml_type == 8) fn = fn_mv_aq8_;
   else if (ggml_type == 12) fn = fn_mv_q4k_;
@@ -241,6 +257,86 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
   void* params[] = {&d_out, &d_w, &d_x, &out_dim, &in_dim};
   return CudaDriver::instance().launch_kernel(
       fn, ceil_div(out_dim, 8), 1, 1, 256, 1, 1, 0, stream_, params);
+}
+
+// Called under projection_mutex_. Keep optional JIT cost off the default path.
+Status CudaBackend::load_projections() {
+  if (projection_mod_) return Status::ok();
+  auto& drv = CudaDriver::instance();
+  auto proj = drv.load_ptx(projection_ptx().c_str());
+  if (!proj) return proj.status();
+
+  auto pack = drv.get_function(proj.value(), "pack_x");
+  if (!pack) {
+    drv.unload_module(proj.value());
+    return pack.status();
+  }
+  pack_ = pack.value();
+  for (uint32_t type : {2u, 12u, 14u}) {
+    int index = 0;
+    for (int b : {1, 32, 64}) {
+      auto name = "proj_" + std::to_string(type) + "_" + std::to_string(b);
+      auto fn = drv.get_function(proj.value(), name.c_str());
+      if (!fn) {
+        drv.unload_module(proj.value());
+        return fn.status();
+      }
+      projections_[projection_index(type)][index++] = fn.value();
+    }
+  }
+  projection_mod_ = proj.value();
+  return Status::ok();
+}
+
+Status CudaBackend::launch_dp4a(CuDevicePtr out, CuDevicePtr w, uint32_t type, CuDevicePtr x,
+                                 uint32_t rows, uint32_t cols) {
+  auto& drv = CudaDriver::instance();
+  // Keep pack and dot adjacent on the stream when reusing activation scratch.
+  std::lock_guard lock(projection_mutex_);
+  auto loaded = load_projections();
+  if (!loaded) return loaded;
+  const size_t bytes = size_t(cols / 32) * 36;
+  if (bytes > packed_bytes_) {
+    auto mem = drv.mem_alloc(bytes);
+    if (!mem) return mem.status();
+    if (packed_x_) drv.mem_free(packed_x_);
+    packed_x_ = mem.value();
+    packed_bytes_ = bytes;
+  }
+  void* pack_args[] = {&packed_x_, &x};
+  auto st = drv.launch_kernel(pack_, cols / 32, 1, 1, 32, 1, 1, 0, stream_, pack_args);
+  if (!st) return st;
+  void* args[] = {&out, &w, &packed_x_, &rows, &cols};
+  return drv.launch_kernel(projections_[projection_index(type)][0], ceil_div(rows, 8),
+                           1, 1, 256, 1, 1, 0, stream_, args);
+}
+
+Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtype, QuantFormat fmt,
+                                      uint32_t type, bool gguf, CuDevicePtr x,
+                                      uint32_t batch, uint32_t rows, uint32_t cols) {
+  auto index = projection_index(gguf ? type : fmt == QuantFormat::AQ4_0 ? 2 : 0);
+  if (!batch || !rows || !cols || (index >= 0 && cols % (index ? 256 : 32)))
+    return Status::err(ErrorCode::InvalidArgument, "Invalid projection dimensions");
+  while (batch) {
+    const uint32_t b = index >= 0 && batch >= 32 ? (batch >= 64 ? 64 : 32)
+                                                : std::min(batch, 8u);
+    Status st;
+    if (b >= 32) {
+      std::lock_guard lock(projection_mutex_);
+      st = load_projections();
+      if (!st) return st;
+      void* args[] = {&out, &w, &x, &rows, &cols};
+      st = CudaDriver::instance().launch_kernel(projections_[index][b == 32 ? 1 : 2],
+          ceil_div(rows, 8), 1, 1, 256, 1, 1, 0, stream_, args);
+    } else {
+      st = launch_gemm_b8(out, w, dtype, fmt, type, gguf, x, b, rows, cols);
+    }
+    if (!st) return st;
+    batch -= b;
+    out += size_t(b) * rows * sizeof(float);
+    x += size_t(b) * cols * sizeof(float);
+  }
+  return Status::ok();
 }
 
 Status CudaBackend::launch_gemm_b8(CuDevicePtr d_out, CuDevicePtr d_w, DType w_dtype,
@@ -970,7 +1066,12 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   owned_allocs_.push_back(d_rope_cs_);
   total_vram_bytes_ += rope_bytes;
 
-  const size_t B = static_cast<size_t>(kPrefillBatch);
+  const char* batch = std::getenv("AETHER_CUDA_PREFILL_BATCH");
+  if (!is_moe_ && !is_qwen35_hybrid_ && batch) {
+    if (std::strcmp(batch, "32") == 0) prefill_batch_ = 32;
+    if (std::strcmp(batch, "64") == 0) prefill_batch_ = 64;
+  }
+  const size_t B = prefill_batch_;
   const size_t ffn_b = is_moe_ ? 1 : B;
   int32_t eff_inter = cfg.intermediate_size;
   if (is_moe_) {
@@ -1767,7 +1868,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
                                               std::span<float> logits_out, bool compute_logits,
                                               const std::atomic<bool>* cancel_flag) {
   const uint32_t batch = static_cast<uint32_t>(tokens.size());
-  if (batch == 0 || batch > static_cast<uint32_t>(kPrefillBatch)) {
+  if (batch == 0 || batch > static_cast<uint32_t>(prefill_batch_)) {
     return Status::err(ErrorCode::InvalidArgument, "Invalid CUDA prefill batch size");
   }
   if (base_pos < 0 || base_pos + static_cast<int32_t>(batch) > max_seq_len_) {
@@ -1842,7 +1943,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
 
   auto launch_gemm = [&](CuDevicePtr dst, const GpuTensor& w, CuDevicePtr x_ptr,
                          uint32_t out_d, uint32_t in_d) -> Status {
-    return backend_->launch_gemm_b8(
+    return backend_->launch_projection(
         dst, w.ptr, w.dtype, w.qfmt, w.ggml_type, w.is_gguf_quant, x_ptr, batch, out_d, in_d);
   };
 
@@ -1928,7 +2029,7 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
   }
   size_t offset = 0;
   while (offset < tokens.size()) {
-    const size_t chunk = std::min(static_cast<size_t>(kPrefillBatch), tokens.size() - offset);
+    const size_t chunk = std::min(static_cast<size_t>(prefill_batch_), tokens.size() - offset);
     const bool is_last = (offset + chunk == tokens.size());
     Status st = forward_prefill_batch(tokens.subspan(offset, chunk), seq_len_,
                                       final_logits_out, is_last, cancel_flag);

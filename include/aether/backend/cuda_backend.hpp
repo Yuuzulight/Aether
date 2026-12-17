@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -75,6 +76,11 @@ class CudaBackend final : public Backend {
                              CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
   Status launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
                             CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
+  // DP4A quantizes activations. Enable only when approximate decode is acceptable.
+  void enable_dp4a(bool enabled) { dp4a_ = enabled; }
+  Status launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtype, QuantFormat fmt,
+                           uint32_t type, bool gguf, CuDevicePtr x,
+                           uint32_t batch, uint32_t rows, uint32_t cols);
   Status launch_gemm_b8(CuDevicePtr d_out, CuDevicePtr d_w, DType w_dtype, QuantFormat qfmt,
                         uint32_t ggml_type, bool is_gguf_quant, CuDevicePtr d_x,
                         uint32_t batch, uint32_t out_dim, uint32_t in_dim);
@@ -129,6 +135,16 @@ class CudaBackend final : public Backend {
   CuContext ctx_ = nullptr;
   CuStream stream_ = nullptr;
   CuModule mod_ = nullptr;
+  Status launch_dp4a(CuDevicePtr out, CuDevicePtr w, uint32_t type, CuDevicePtr x,
+                     uint32_t rows, uint32_t cols);
+  Status load_projections();
+  std::mutex projection_mutex_;
+  bool dp4a_ = false;
+  CuDevicePtr packed_x_ = 0;
+  size_t packed_bytes_ = 0;
+  CuModule projection_mod_ = nullptr;
+  CuFunction pack_ = nullptr;
+  CuFunction projections_[3][3]{};  // AQ4, Q4_K, Q6_K by decode, b32, b64
   CuModule batch_mod_ = nullptr;
   CuModule hybrid_mod_ = nullptr;
   CuModule engram_mod_ = nullptr;
@@ -210,7 +226,7 @@ class CudaModelRunner {
                           const std::atomic<bool>* cancel_flag = nullptr);
 
  private:
-  static constexpr int32_t kPrefillBatch = 8;
+  uint32_t prefill_batch_ = 8;
   CudaModelRunner() = default;
   struct GpuTensor {
     CuDevicePtr ptr = 0;

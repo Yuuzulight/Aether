@@ -1,3 +1,9 @@
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <cstring>
+#include <random>
+#include "aether/quant/formats.hpp"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -211,4 +217,149 @@ TEST(CudaBackendTest, AllKernelsMatchCpuReference) {
   }
 }
 
+}  // namespace
+
+namespace {
+using namespace aether;
+
+void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t cols,
+                      uint32_t batch, bool bench = false, bool integral = false) {
+  SCOPED_TRACE(::testing::Message() << type << " " << rows << "x" << cols << " b" << batch);
+  auto& drv = CudaDriver::instance();
+  const uint32_t block = type == 2 ? 32 : 256;
+  const uint32_t bytes = type == 2 ? 18 : type == 12 ? 144 : 210;
+  const size_t stride = cols / block * bytes;
+  std::mt19937 rng(341);
+  std::vector<std::byte> w(rows * stride);
+  for (auto& b : w) b = std::byte(rng() & 255);
+  for (size_t i = 0; i < w.size(); i += bytes) {
+    auto put = [&](size_t offset, float scale) {
+      auto h = f32_to_f16(integral ? 1.f : scale);
+      std::memcpy(w.data() + i + offset, &h, sizeof(h));
+    };
+    const float scale = (1 + rng() % 11) / 11.f;
+    put(type == 14 ? 208 : 0, scale / (type == 2 ? 8 : type == 12 ? 1024 : 4096));
+    if (type == 12) put(2, scale / 128);
+  }
+  std::vector<float> x(batch * cols), ref(batch * rows), actual(ref.size());
+  for (float& a : x) a = std::uniform_real_distribution<float>(-1, 1)(rng);
+  if (cols > 32) std::fill_n(x.begin(), 32, 0.f);
+  // Unit scales and bounded integers make all partial sums exactly representable.
+  if (integral) {
+    for (uint32_t i = 0; i < cols; ++i)
+      x[i] = i % 32 == 0 ? 127.f : (rng() & 1 ? -1.f : 1.f);
+  }
+  auto dw = cuda.upload_bytes(w.data(), w.size());
+  auto dx = cuda.upload_bytes(x.data(), x.size() * 4);
+  auto dy = cuda.upload_bytes(actual.data(), actual.size() * 4);
+  ASSERT_TRUE(dw && dx && dy);
+  const auto fmt = type == 2 ? QuantFormat::AQ4_0 : QuantFormat::None;
+  auto run = [&](bool fast) {
+    cuda.enable_dp4a(fast && batch == 1);
+    if (fast) return cuda.launch_projection(dy.value(), dw.value(), DType::F32, fmt, type,
+                                            type != 2, dx.value(), batch, rows, cols);
+    for (uint32_t b = 0; b < batch; b += 8) {
+      auto st = cuda.launch_gemm_b8(dy.value() + b * rows * 4, dw.value(), DType::F32, fmt,
+                                    type, type != 2, dx.value() + b * cols * 4,
+                                    std::min(batch - b, 8u), rows, cols);
+      if (!st) return st;
+    }
+    return Status::ok();
+  };
+  // Poison the destination before each launch to catch missing tail writes.
+  for (bool fast : {false, true}) {
+    auto& out = fast ? actual : ref;
+    std::fill(out.begin(), out.end(), NAN);
+    ASSERT_TRUE(drv.memcpy_htod(dy.value(), out.data(), out.size() * 4));
+    ASSERT_TRUE(run(fast));
+    ASSERT_TRUE(cuda.synchronize());
+    ASSERT_TRUE(drv.memcpy_dtoh(out.data(), dy.value(), out.size() * 4));
+  }
+  const bool approximate = batch == 1 && cols >= 128;
+  float max_delta = 0, max_cpu = 0, max_packed = 0;
+  size_t changed = 0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(ref[i]) && std::isfinite(actual[i]));
+    max_delta = std::max(max_delta, std::abs(ref[i] - actual[i]));
+    changed += std::memcmp(&actual[i], &ref[i], sizeof(float)) != 0;
+  }
+  if (!approximate || integral) EXPECT_EQ(changed, 0u);
+  if (bench) {
+    std::vector<double> times[2];
+    for (int round = 0; round < 9; ++round) {
+      for (int j = 0; j < 2; ++j) {
+        bool fast = (round + j) % 2;
+        auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 50; ++i) ASSERT_TRUE(run(fast));
+        ASSERT_TRUE(cuda.synchronize());
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        times[fast].push_back(std::chrono::duration<double, std::micro>(elapsed).count() / 50);
+      }
+    }
+    for (auto& t : times) std::sort(t.begin(), t.end());
+    std::cout << "type " << type << " b" << batch << " us " << times[0][4] << " -> "
+              << times[1][4] << " max_delta " << max_delta << " changed " << changed << "\n";
+  } else {
+    std::vector<float> row(cols), packed = x;
+    if (approximate) {
+      for (uint32_t i = 0; i < cols; i += 32) {
+        float m = 0;
+        for (int j = 0; j < 32; ++j) m = std::max(m, std::abs(x[i+j]));
+        float s = m / 127;
+        if (s) for (int j = 0; j < 32; ++j) packed[i+j] = std::nearbyint(x[i+j] / s) * s;
+      }
+    }
+    for (uint32_t r = 0; r < rows; ++r) {
+      ASSERT_TRUE(gguf_dequantize_row(type, std::span(w).subspan(r * stride, stride), row));
+      for (uint32_t b = 0; b < batch; ++b) {
+        // Reproduce GPU reduction order separately from the double reference.
+        float lanes[32]{};
+        double cpu = 0, converted = 0;
+        for (uint32_t i = 0; i < cols; ++i) {
+          auto a = x[b * cols + i];
+          lanes[i % 32] = std::fma(row[i], a, lanes[i % 32]);
+          cpu += double(row[i]) * a;
+          converted += double(row[i]) * packed[b * cols + i];
+        }
+        for (int d = 16; d; d /= 2)
+          for (int i = 0; i < d; ++i) lanes[i] += lanes[i+d];
+        auto idx = b * rows + r;
+        ASSERT_EQ(std::memcmp(lanes, &ref[idx], 4), 0) << lanes[0] << " vs " << ref[idx];
+        max_cpu = std::max(max_cpu, float(std::abs(cpu - actual[idx])));
+        max_packed = std::max(max_packed, float(std::abs(converted - actual[idx])));
+      }
+    }
+    EXPECT_LT(max_packed, 1e-5f);
+    EXPECT_LT(max_cpu, approximate ? 0.1f : 1e-5f);
+    if (integral) EXPECT_EQ(max_cpu, 0.f);
+    if (approximate && !integral) EXPECT_GT(changed, 0u);
+    std::cout << "type " << type << " k" << cols << " b" << batch << " max_cpu "
+              << max_cpu << " max_converted " << max_packed << " max_delta " << max_delta
+              << " changed " << changed << "\n";
+  }
+  for (auto ptr : {dx.value(), dw.value(), dy.value()}) EXPECT_TRUE(cuda.free_device(ptr));
+}
+
+TEST(CudaBackendTest, QuantizedProjections) {
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  auto device = CudaBackend::create();
+  ASSERT_TRUE(device) << device.status().to_string();
+  for (uint32_t t : {2u, 12u, 14u}) {
+    for (uint32_t b : {1u, 7u, 8u, 9u, 31u, 32u, 33u, 63u, 64u, 65u, 96u})
+      check_projection(*device.value(), t, 11, t == 2 ? 160 : 512, b);
+    check_projection(*device.value(), t, 9, 256, 1, false, true);
+    check_projection(*device.value(), t, 1, t == 2 ? 32 : 256, 1);
+    check_projection(*device.value(), t, 3, t == 2 ? 32 : 256, 64);
+    EXPECT_FALSE(device.value()->launch_projection(0, 0, DType::F32, QuantFormat::None,
+                                                  t, true, 0, 32, 1, 255));
+  }
+}
+
+TEST(CudaBackendTest, DISABLED_ProjectionTiming) {
+  auto device = CudaBackend::create();
+  ASSERT_TRUE(device) << device.status().to_string();
+  std::cout << device.value()->device_info().name << "\n";
+  for (uint32_t t : {2u, 12u, 14u})
+    for (uint32_t b : {1u, 32u, 64u}) check_projection(*device.value(), t, 4096, 4096, b, true);
+}
 }  // namespace
