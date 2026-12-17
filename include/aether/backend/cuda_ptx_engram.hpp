@@ -228,10 +228,11 @@ L_ESC_DONE:
     .param .u64 p_state,
     .param .u64 p_w,
     .param .u32 p_dim,
-    .param .u32 p_k
+    .param .u32 p_k,
+    .param .u32 p_batch
 ) {
-    .reg .u64 %rd<19>;
-    .reg .u32 %r<10>;
+    .reg .u64 %rd<20>;
+    .reg .u32 %r<11>;
     .reg .f32 %f<15>;
     .reg .pred %p<4>;
 
@@ -249,6 +250,10 @@ L_ESC_DONE:
     setp.ge.u32 %p1, %r5, %r1;
     @%p1 bra L_ESC_ADD_DONE;
 
+    // Each thread owns one channel's persistent history across all rows.
+    ld.param.u32 %r10, [p_batch];
+    mul.wide.u32 %rd19, %r1, 4;
+L_ESC_ROW:
     sub.u32 %r6, %r2, 1;             // hist_len = k - 1
     cvt.u64.u32 %rd6, %r5;
     shl.b64 %rd7, %rd6, 2;
@@ -326,6 +331,12 @@ L_ESC_ADD_SILU:
     add.f32 %f14, %f14, %f11;
     st.global.f32 [%rd18], %f14;
 
+    add.u64 %rd1, %rd1, %rd19;
+    add.u64 %rd2, %rd2, %rd19;
+    add.u64 %rd3, %rd3, %rd19;
+    sub.u32 %r10, %r10, 1;
+    setp.ne.u32 %p1, %r10, 0;
+    @%p1 bra L_ESC_ROW;
 L_ESC_ADD_DONE:
     ret;
 }

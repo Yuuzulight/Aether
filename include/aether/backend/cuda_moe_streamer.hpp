@@ -92,7 +92,7 @@ class CudaMoeStreamer {
                        CuDevicePtr d_x, CuDevicePtr d_out, CuDevicePtr d_gate_buf,
                        CuDevicePtr d_up_buf, CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                        CuDevicePtr d_router_logits_buf, const SharedExpertGpu* shared_expert,
-                       ExpertScheduler* scheduler, uint32_t router_type = 0);
+                       ExpertScheduler* scheduler, uint32_t router_type = 0, uint32_t batch = 1);
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;

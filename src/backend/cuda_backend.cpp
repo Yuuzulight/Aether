@@ -558,11 +558,11 @@ Status CudaBackend::launch_engram_scale_ptr(CuDevicePtr d_out, CuDevicePtr d_v,
 Status CudaBackend::launch_engram_shortconv_silu_add(CuDevicePtr d_x, CuDevicePtr d_gated,
                                                      CuDevicePtr d_conv_in, CuDevicePtr d_conv_state,
                                                      CuDevicePtr d_conv_w, uint32_t dim,
-                                                     uint32_t kernel) {
-  if (kernel == 0) {
+                                                     uint32_t kernel, uint32_t batch) {
+  if (!batch || kernel == 0) {
     return Status::err(ErrorCode::InvalidArgument, "engram shortconv kernel must be positive");
   }
-  void* params[] = {&d_x, &d_gated, &d_conv_in, &d_conv_state, &d_conv_w, &dim, &kernel};
+  void* params[] = {&d_x, &d_gated, &d_conv_in, &d_conv_state, &d_conv_w, &dim, &kernel, &batch};
   return CudaDriver::instance().launch_kernel(
       fn_engram_shortconv_silu_add_, ceil_div(dim, 256), 1, 1, 256, 1, 1, 0, stream_, params);
 }
@@ -1719,33 +1719,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
     if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
     if (st) {
       if (gl.is_moe && moe_streamer_) {
-        auto packed_type = [](const GpuTensor& w) -> uint32_t {
-          if (w.is_gguf_quant) return w.ggml_type;
-          if (w.qfmt == QuantFormat::AQ4_0) return uint32_t(GgmlType::Q4_0);
-          if (w.qfmt == QuantFormat::AQ8_0) return uint32_t(GgmlType::Q8_0);
-          return 0;
-        };
-        SharedExpertGpu shared{};
-        const SharedExpertGpu* shared_ptr = nullptr;
-        if (gl.has_shared_expert) {
-          shared.gate_ptr = gl.shared_gate.ptr;
-          shared.up_ptr = gl.shared_up.ptr;
-          shared.down_ptr = gl.shared_down.ptr;
-          shared.gate_scalar_ptr = gl.shared_gate_scalar.ptr;
-          shared.gate_dtype = gl.shared_gate.dtype;
-          shared.up_dtype = gl.shared_up.dtype;
-          shared.down_dtype = gl.shared_down.dtype;
-          shared.gate_scalar_dtype = gl.shared_gate_scalar.dtype;
-          shared.gate_scalar_type = packed_type(gl.shared_gate_scalar);
-          shared.intermediate_size = gl.shared_inter_size;
-          shared.types = {packed_type(gl.shared_gate), packed_type(gl.shared_up),
-                          packed_type(gl.shared_down)};
-          shared_ptr = &shared;
-        }
-        st = moe_streamer_->forward_layer(
-            l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
-            d_swi_, d_exp_out_, d_router_logits_, shared_ptr, expert_scheduler_,
-            packed_type(gl.router_gate));
+        st = run_moe(l, gl, 1);
       } else {
         st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
         if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
@@ -1874,6 +1848,36 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
   return forward_token_impl(token_id, pos, logits_out, true, cancel_flag);
 }
 
+Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch) {
+  auto packed_type = [](const GpuTensor& w) -> uint32_t {
+    if (w.is_gguf_quant) return w.ggml_type;
+    if (w.qfmt == QuantFormat::AQ4_0) return uint32_t(GgmlType::Q4_0);
+    if (w.qfmt == QuantFormat::AQ8_0) return uint32_t(GgmlType::Q8_0);
+    return 0;
+  };
+  SharedExpertGpu shared{};
+  const SharedExpertGpu* shared_ptr = nullptr;
+  if (gl.has_shared_expert) {
+    shared.gate_ptr = gl.shared_gate.ptr;
+    shared.up_ptr = gl.shared_up.ptr;
+    shared.down_ptr = gl.shared_down.ptr;
+    shared.gate_scalar_ptr = gl.shared_gate_scalar.ptr;
+    shared.gate_dtype = gl.shared_gate.dtype;
+    shared.up_dtype = gl.shared_up.dtype;
+    shared.down_dtype = gl.shared_down.dtype;
+    shared.gate_scalar_dtype = gl.shared_gate_scalar.dtype;
+    shared.gate_scalar_type = packed_type(gl.shared_gate_scalar);
+    shared.intermediate_size = gl.shared_inter_size;
+    shared.types = {packed_type(gl.shared_gate), packed_type(gl.shared_up),
+                    packed_type(gl.shared_down)};
+    shared_ptr = &shared;
+  }
+  return moe_streamer_->forward_layer(
+      l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
+      d_swi_, d_exp_out_, d_router_logits_, shared_ptr, expert_scheduler_,
+      packed_type(gl.router_gate), batch);
+}
+
 Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, int32_t base_pos,
                                               std::span<float> logits_out, bool compute_logits,
                                               const std::atomic<bool>* cancel_flag) {
@@ -1957,12 +1961,24 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
         dst, w.ptr, w.dtype, w.qfmt, w.ggml_type, w.is_gguf_quant, x_ptr, batch, out_d, in_d);
   };
 
+  if (engram_) {
+    engram_token_history_.resize(base_pos);
+    engram_token_history_.insert(engram_token_history_.end(), tokens.begin(), tokens.end());
+    for (uint32_t i = 1; i <= batch; ++i) {
+      st = engram_->begin_step_prefetch(std::span(engram_token_history_).first(base_pos + i));
+      if (!st) return st;
+    }
+  }
   for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
       return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
     }
     const auto& gl = layers_[static_cast<size_t>(l)];
 
+    if (engram_ && engram_->has_layer(l)) {
+      st = engram_->apply_layer_cuda(*backend_, l, engram_token_history_, d_x_, batch);
+      if (!st) return st;
+    }
     st = backend_->launch_rms_norm(d_xb_, d_x_, gl.in_ln.ptr, gl.in_ln.dtype, batch, H, cfg_.rms_norm_eps);
     if (st) st = launch_gemm(d_q_, gl.q_proj, d_xb_, Q_DIM, H);
     if (st) st = launch_gemm(d_k_, gl.k_proj, d_xb_, KV_DIM, H);
@@ -1995,10 +2011,14 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, batch * H);
 
     if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, batch, H, cfg_.rms_norm_eps);
-    if (st) st = launch_gemm(d_gate_, gl.gate_proj, d_xb_, INTER, H);
-    if (st) st = launch_gemm(d_up_, gl.up_proj, d_xb_, INTER, H);
-    if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, batch * INTER);
-    if (st) st = launch_gemm(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
+    if (gl.is_moe && moe_streamer_) {
+      if (st) st = run_moe(l, gl, batch);
+    } else {
+      if (st) st = launch_gemm(d_gate_, gl.gate_proj, d_xb_, INTER, H);
+      if (st) st = launch_gemm(d_up_, gl.up_proj, d_xb_, INTER, H);
+      if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, batch * INTER);
+      if (st) st = launch_gemm(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
+    }
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, batch * H);
     if (!st) return st;
   }
@@ -2016,6 +2036,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
     if (!st) return st;
   }
 
+  ++prefill_batches_;
   seq_len_ = base_pos + static_cast<int32_t>(batch);
   return Status::ok();
 }
@@ -2027,7 +2048,7 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
   if (tokens.size() == 1) {
     return forward_token(tokens[0], seq_len_, final_logits_out, cancel_flag);
   }
-  if (is_qwen35_hybrid_ || is_moe_ || engram_ != nullptr) {
+  if (is_qwen35_hybrid_) {
     const int32_t base_pos = seq_len_;
     for (size_t i = 0; i < tokens.size(); ++i) {
       const bool is_last = (i + 1 == tokens.size());

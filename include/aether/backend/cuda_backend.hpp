@@ -125,7 +125,7 @@ class CudaBackend final : public Backend {
                                  uint32_t n);
   Status launch_engram_shortconv_silu_add(CuDevicePtr d_x, CuDevicePtr d_gated, CuDevicePtr d_conv_in,
                                           CuDevicePtr d_conv_state, CuDevicePtr d_conv_w,
-                                          uint32_t dim, uint32_t kernel);
+                                          uint32_t dim, uint32_t kernel, uint32_t batch = 1);
 
  private:
   CudaBackend() = default;
@@ -200,6 +200,7 @@ class CudaModelRunner {
       }
     }
   }
+  uint64_t prefill_batches() const { return prefill_batches_; }
   int32_t seq_len() const { return seq_len_; }
   int32_t max_seq_len() const { return max_seq_len_; }
   uint64_t allocated_vram_bytes() const {
@@ -303,6 +304,8 @@ class CudaModelRunner {
 
   GpuTensor embed_tokens_, final_norm_, lm_head_;
   bool tied_lm_head_ = false;
+  uint64_t prefill_batches_ = 0;
+  Status run_moe(int32_t l, const GpuLayer& gl, uint32_t batch);
   std::vector<GpuLayer> layers_;
 
   CuDevicePtr d_rope_cs_ = 0, d_mrope_cs_ = 0;

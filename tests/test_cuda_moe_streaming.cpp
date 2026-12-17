@@ -14,6 +14,7 @@
 #include "aether/backend/cpu_backend.hpp"
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/core/tensor.hpp"
+#include "aether/memory/engram.hpp"
 #include "aether/format/json.hpp"
 #include "aether/model/hybrid_model.hpp"
 #include "aether/scheduler/schedulers.hpp"
@@ -23,7 +24,8 @@
 namespace {
 
 std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::ModelConfig& cfg_out,
-    aether::QuantFormat format = aether::QuantFormat::None, aether::QuantManifest* manifest = nullptr) {
+    aether::QuantFormat format = aether::QuantFormat::None, aether::QuantManifest* manifest = nullptr,
+    bool dense = false) {
   auto dir = std::filesystem::temp_directory_path() / tag;
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -47,6 +49,11 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
   cfg_out.max_position_embeddings = 128;
   cfg_out.tie_word_embeddings = false;
 
+  if (dense) {
+    cfg_out.model_type = "llama";
+    cfg_out.architectures = {"LlamaForCausalLM"};
+    cfg_out.num_local_experts = cfg_out.num_experts_per_tok = cfg_out.moe_intermediate_size = 0;
+  }
   // Write config.json
   {
     std::ofstream cf(dir / "config.json", std::ios::binary);
@@ -96,6 +103,12 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
     tensors.emplace_back(p + "self_attn.v_proj.weight", make_f32({32, 64}, 0.15f));
     tensors.emplace_back(p + "self_attn.o_proj.weight", make_f32({64, 64}, 0.15f));
     tensors.emplace_back(p + "post_attention_layernorm.weight", make_f32({64}, 0.1f, 1.0f));
+    if (dense) {
+      tensors.emplace_back(p + "mlp.gate_proj.weight", make_f32({128, 64}, 0.1f));
+      tensors.emplace_back(p + "mlp.up_proj.weight", make_f32({128, 64}, 0.1f));
+      tensors.emplace_back(p + "mlp.down_proj.weight", make_f32({64, 128}, 0.1f));
+      continue;
+    }
     tensors.emplace_back(p + "mlp.gate.weight", make_f32({8, 64}, 0.8f));
     tensors.emplace_back(p + "mlp.shared_expert.gate_proj.weight", make_f32({128, 64}, 0.1f));
     tensors.emplace_back(p + "mlp.shared_expert.up_proj.weight", make_f32({128, 64}, 0.1f));
@@ -185,6 +198,108 @@ TEST(CudaMoeStreamingTest, SharedGateScalesOnDeviceAndClearsAbsentBranch) {
   for (float value : result) EXPECT_EQ(value, 0.f);
   ASSERT_TRUE(cuda.free_device(dst.value()).is_ok());
 }
+
+void check_chunked_prefill(bool dense) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  ModelConfig cfg;
+  auto dir = write_synthetic_moe_checkpoint(dense ? "aether_dense_chunk" : "aether_moe_chunk",
+                                             cfg, QuantFormat::None, nullptr, dense);
+  auto archive = SafetensorsArchive::open(dir);
+  ASSERT_TRUE(archive.is_ok());
+  auto gpu = CudaBackend::create(0);
+  ASSERT_TRUE(gpu.is_ok()) << gpu.status().to_string();
+  auto model = CudaModelRunner::create(*gpu.value(), cfg, *archive.value(), 128);
+  ASSERT_TRUE(model.is_ok()) << model.status().to_string();
+  auto& runner = *model.value();
+  std::unique_ptr<StandaloneEngramRuntime> runtime;
+  if (dense) {
+    EngramConfig ec;
+    ec.hidden_size = 64;
+    ec.min_ngram_size = 2;
+    ec.max_ngram_size = 3;
+    ec.num_heads_per_order = 2;
+    ec.head_dim = 4;
+    ec.conv_kernel_size = 3;
+    ec.table_dtype = DType::F32;
+    ec.layer_ids = {0};
+    ec.table_sizes = {17, 19, 23, 29};
+    ec.compressed_vocab_map.resize(32);
+    std::iota(ec.compressed_vocab_map.begin(), ec.compressed_vocab_map.end(), 0);
+    std::vector<float> table(88 * 4);
+    for (size_t i = 0; i < table.size(); ++i) table[i] = 0.2f * std::sin(float(i));
+    std::vector<std::pair<std::string, Tensor>> weights;
+    auto add = [&](std::string name, int cols) {
+      std::vector<int64_t> shape{64};
+      if (cols > 1) shape.push_back(cols);
+      std::vector<float> data(64 * cols, 1.f);
+      if (cols > 1)
+        for (size_t i = 0; i < data.size(); ++i) data[i] = 0.2f * std::cos(float(i));
+      weights.emplace_back("engram.layers.0." + name + ".weight",
+                           Tensor::from_f32(shape, std::move(data)).value());
+    };
+    add("w_k", ec.engram_dim());
+    add("w_v", ec.engram_dim());
+    add("norm_h", 1);
+    add("norm_k", 1);
+    add("conv_norm", 1);
+    add("conv", 3);
+    auto path = dir / "engram";
+    ASSERT_TRUE(StandaloneEngramRuntime::write_standalone_package(path, ec, table, weights).is_ok());
+    auto loaded = StandaloneEngramRuntime::load(path, 0, 0, gpu.value().get());
+    ASSERT_TRUE(loaded.is_ok()) << loaded.status().to_string();
+    runtime = std::move(loaded.value());
+    runner.set_engram_runtime(runtime.get());
+  } else {
+    auto base = runner.allocated_vram_bytes() - runner.moe_streamer_stats().vram_used_bytes;
+    ASSERT_TRUE(runner.resize_moe_budget(base + 102400, 512 * 1024).is_ok());
+  }
+  std::vector<int32_t> prompt(8, 5);
+  std::vector<float> ref(32), got(32), next(32);
+  for (int i = 0; i < 8; ++i) ASSERT_TRUE(runner.forward_token(5, i, ref).is_ok());
+  auto serial = runner.moe_streamer_stats().h2d_transfers;
+  ASSERT_TRUE(runner.forward_token(7, 8, next).is_ok());
+  runner.reset_kv();
+  auto before = runner.moe_streamer_stats();
+  ASSERT_TRUE(runner.forward_sequence(prompt, got).is_ok());
+  EXPECT_EQ(runner.prefill_batches(), 1u);
+  if (!dense) {
+    auto after = runner.moe_streamer_stats();
+    auto copies = after.h2d_transfers - before.h2d_transfers;
+    std::cout << "serial transfers " << serial << " grouped " << copies << std::endl;
+    EXPECT_EQ(copies, 4u);
+    EXPECT_GT(after.d2h_evictions, before.d2h_evictions);
+    EXPECT_LT(copies, serial);
+  }
+  auto compare = [&](const std::vector<float>& expected) {
+    float diff = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      EXPECT_NEAR(got[i], expected[i], 1e-4f);
+      diff = std::max(diff, std::abs(got[i] - expected[i]));
+    }
+    std::cout << "max abs " << diff << std::endl;
+  };
+  compare(ref);
+  ASSERT_TRUE(runner.forward_token(7, 8, got).is_ok());
+  compare(next);
+  runner.reset_kv();
+  prompt.resize(67);
+  for (int i = 0; i < 67; ++i) {
+    prompt[i] = (i * 7) % 32;
+    ASSERT_TRUE(runner.forward_token(prompt[i], i, ref).is_ok());
+  }
+  ASSERT_TRUE(runner.forward_token(4, 67, next).is_ok());
+  runner.reset_kv();
+  ASSERT_TRUE(runner.forward_sequence(prompt, got).is_ok());
+  EXPECT_GE(runner.prefill_batches(), 3u);
+  compare(ref);
+  ASSERT_TRUE(runner.forward_token(4, 67, got).is_ok());
+  compare(next);
+  runner.set_engram_runtime(nullptr);
+}
+
+TEST(CudaMoeStreamingTest, ChunkedEngram) { check_chunked_prefill(true); }
+TEST(CudaMoeStreamingTest, ChunkedMoe) { check_chunked_prefill(false); }
 
 void check_streaming_parity(bool stress) {
   if (aether::testing::aether_skip_gpu_tests()) {
@@ -380,6 +495,11 @@ void check_packed_aq(aether::QuantFormat format, size_t slot) {
   EXPECT_EQ(stats.h2d_transfers, 20u);
   EXPECT_EQ(stats.bytes_h2d, slot * stats.h2d_transfers);
   EXPECT_GT(stats.d2h_evictions, 0u);
+  runner.value()->reset_kv();
+  const std::vector<int32_t> packed_prompt{0, 1, 2, 3, 4};
+  ASSERT_TRUE(runner.value()->forward_sequence(packed_prompt, observed).is_ok());
+  EXPECT_EQ(runner.value()->prefill_batches(), 1u);
+  for (int i = 0; i < cfg.vocab_size; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
   std::cout << tag << " slot=" << stats.vram_used_bytes << " H2D=" << stats.bytes_h2d << '\n';
 }
 
@@ -508,6 +628,11 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
   EXPECT_EQ(stats.bytes_h2d, slot * stats.h2d_transfers);
   EXPECT_EQ(stats.d2h_evictions, 7u);
   EXPECT_GT(stats.ram_hits, 0u);
+  runner.value()->reset_kv();
+  const std::vector<int32_t> packed_prompt{0, 0, 0, 0};
+  ASSERT_TRUE(runner.value()->forward_sequence(packed_prompt, observed).is_ok());
+  EXPECT_EQ(runner.value()->prefill_batches(), 1u);
+  for (int i = 0; i < h; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
   std::cout << path.filename() << " slot=" << stats.vram_used_bytes << " H2D=" << stats.bytes_h2d << '\n';
   runner.value().reset();
   gguf.value().reset();

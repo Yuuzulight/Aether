@@ -106,7 +106,7 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(
 
   streamer->max_expert_bytes_ = max_b;
   if (!max_b) return Status::err(ErrorCode::InvalidArgument, "No MoE experts");
-  auto logits = drv.mem_alloc_host(moe_cfg.num_routed_experts * sizeof(float));
+  auto logits = drv.mem_alloc_host(64ull * moe_cfg.num_routed_experts * sizeof(float));
   if (!logits) return logits.status();
   streamer->logits_ = static_cast<float*>(logits.value());
   auto router_done = drv.create_event();
@@ -382,7 +382,8 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
                                       CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                                       CuDevicePtr d_router_logits_buf,
                                       const SharedExpertGpu* shared_expert,
-                                      ExpertScheduler* scheduler, uint32_t router_type) {
+                                      ExpertScheduler* scheduler, uint32_t router_type, uint32_t batch) {
+  if (!batch || batch > 64) return Status::err(ErrorCode::InvalidArgument, "Invalid MoE batch");
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
 
@@ -397,88 +398,111 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     return type ? backend_->launch_matvec_gguf(dst, w, type, x, rows, cols)
                 : backend_->launch_matvec(dst, w, dtype, x, rows, cols);
   };
-  Status st = matvec(d_router_logits_buf, d_router_gate, router_dtype, router_type, d_x, E_tot, H);
-  if (!st) return st;
-  std::span<float> logits(logits_, E_tot);
-  st = drv.memcpy_dtoh_async(logits_, d_router_logits_buf, logits.size_bytes(), backend_->stream());
+  const size_t stride = H * sizeof(float);
+  Status st;
+  for (uint32_t i = 0; i < batch; ++i) {
+    st = matvec(d_router_logits_buf, d_router_gate, router_dtype, router_type,
+                d_x + i * stride, E_tot, H);
+    if (st) st = drv.memcpy_dtoh_async(logits_ + i * E_tot, d_router_logits_buf,
+                                       E_tot * sizeof(float), backend_->stream());
+    if (!st) return st;
+  }
   if (st) st = drv.event_record(router_done_, backend_->stream());
   if (st) st = drv.event_synchronize(router_done_);
   if (!st) return st;
 
-  const float max_l = *std::max_element(logits.begin(), logits.end());
-  double sum_exp = 0.0;
-  std::vector<float> probs(E_tot);
-  for (uint32_t i = 0; i < E_tot; ++i) {
-    const float p = std::exp(logits[i] - max_l);
-    probs[i] = p;
-    sum_exp += static_cast<double>(p);
-  }
-  const float inv_sum = static_cast<float>(1.0 / sum_exp);
-  for (float& p : probs) p *= inv_sum;
+  struct Assignment { uint32_t row; float weight; };
+  std::vector<std::vector<Assignment>> groups(E_tot);
+  std::vector<int32_t> order;
+  std::vector<ExpertAccessRecord> recs;
+  for (uint32_t row = 0; row < batch; ++row) {
+    std::span<float> logits(logits_ + row * E_tot, E_tot);
+    const float max_l = *std::max_element(logits.begin(), logits.end());
+    double sum_exp = 0.0;
+    std::vector<float> probs(E_tot);
+    for (uint32_t i = 0; i < E_tot; ++i) {
+      const float p = std::exp(logits[i] - max_l);
+      probs[i] = p;
+      sum_exp += static_cast<double>(p);
+    }
+    const float inv_sum = static_cast<float>(1.0 / sum_exp);
+    for (float& p : probs) p *= inv_sum;
 
-  const int32_t top_k = std::min(moe_cfg_.num_experts_per_tok, moe_cfg_.num_routed_experts);
-  std::vector<int32_t> indices(E_tot);
-  std::iota(indices.begin(), indices.end(), 0);
-  std::partial_sort(indices.begin(), indices.begin() + top_k, indices.end(),
-                    [&](int32_t a, int32_t b) {
-                      const float pa = probs[static_cast<size_t>(a)];
-                      const float pb = probs[static_cast<size_t>(b)];
-                      return pa != pb ? (pa > pb) : (a < b);
-                    });
+    const int32_t top_k = std::min(moe_cfg_.num_experts_per_tok, moe_cfg_.num_routed_experts);
+    std::vector<int32_t> indices(E_tot);
+    std::iota(indices.begin(), indices.end(), 0);
+    std::partial_sort(indices.begin(), indices.begin() + top_k, indices.end(),
+                      [&](int32_t a, int32_t b) {
+                        const float pa = probs[static_cast<size_t>(a)];
+                        const float pb = probs[static_cast<size_t>(b)];
+                        return pa != pb ? (pa > pb) : (a < b);
+                      });
 
-  std::vector<RoutedExpert> routed;
-  routed.reserve(static_cast<size_t>(top_k));
-  double top_sum = 0.0;
-  for (int32_t i = 0; i < top_k; ++i) {
-    const int32_t id = indices[static_cast<size_t>(i)];
-    const float w = probs[static_cast<size_t>(id)];
-    routed.push_back({id, w});
-    top_sum += static_cast<double>(w);
-  }
-  if (moe_cfg_.norm_topk_prob && top_sum > 0.0) {
-    const float inv_top = static_cast<float>(1.0 / top_sum);
-    for (auto& r : routed) r.weight *= inv_top;
+    std::vector<RoutedExpert> routed;
+    routed.reserve(static_cast<size_t>(top_k));
+    double top_sum = 0.0;
+    for (int32_t i = 0; i < top_k; ++i) {
+      const int32_t id = indices[static_cast<size_t>(i)];
+      const float w = probs[static_cast<size_t>(id)];
+      routed.push_back({id, w});
+      top_sum += static_cast<double>(w);
+    }
+    if (moe_cfg_.norm_topk_prob && top_sum > 0.0) {
+      const float inv_top = static_cast<float>(1.0 / top_sum);
+      for (auto& r : routed) r.weight *= inv_top;
+    }
+
+    for (const auto& r : routed) {
+      auto& group = groups[r.expert_id];
+      if (group.empty()) order.push_back(r.expert_id);
+      group.push_back({row, r.weight});
+      if (scheduler) recs.push_back({layer_idx, r.expert_id, r.weight});
+    }
   }
 
   // Submit the first transfer before shared compute, even under a one-slot budget.
-  if (!routed.empty()) {
+  if (batch == 1 && !order.empty()) {
     std::lock_guard<std::mutex> lock(mu_);
-    const auto first = flat_id(layer_idx, routed.front().expert_id);
+    const auto first = flat_id(layer_idx, order.front());
     if (entries_[first].tier == MemoryTier::GpuVram) ++vram_hits_;
     st = ensure_locked(first);
     if (!st) return st;
   }
 
   // Shared compute is independent of transfer_done_.
-  if (shared_expert && shared_expert->gate_ptr != 0) {
-    const uint32_t SI = static_cast<uint32_t>(shared_expert->intermediate_size);
-    st = matvec(d_gate_buf, shared_expert->gate_ptr, shared_expert->gate_dtype,
-                shared_expert->types.gate, d_x, SI, H);
-    if (st) {
-      st = matvec(d_up_buf, shared_expert->up_ptr, shared_expert->up_dtype,
-                  shared_expert->types.up, d_x, SI, H);
+  for (uint32_t row = 0; row < batch; ++row) {
+    const auto input = d_x + row * stride;
+    const auto output = d_out + row * stride;
+    if (shared_expert && shared_expert->gate_ptr != 0) {
+      const uint32_t SI = static_cast<uint32_t>(shared_expert->intermediate_size);
+      st = matvec(d_gate_buf, shared_expert->gate_ptr, shared_expert->gate_dtype,
+                  shared_expert->types.gate, input, SI, H);
+      if (st) {
+        st = matvec(d_up_buf, shared_expert->up_ptr, shared_expert->up_dtype,
+                    shared_expert->types.up, input, SI, H);
+      }
+      if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, SI);
+      if (st) {
+        st = matvec(output, shared_expert->down_ptr, shared_expert->down_dtype,
+                    shared_expert->types.down, d_swi_buf, H, SI);
+      }
+      if (st && shared_expert->gate_scalar_ptr != 0) {
+        st = matvec(d_router_logits_buf, shared_expert->gate_scalar_ptr,
+                    shared_expert->gate_scalar_dtype, shared_expert->gate_scalar_type, input, 1, H);
+        if (st) st = backend_->launch_shared_gate(output, d_router_logits_buf, H);
+      }
+    } else {
+      st = backend_->launch_shared_gate(output, 0, H);
     }
-    if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, SI);
-    if (st) {
-      st = matvec(d_out, shared_expert->down_ptr, shared_expert->down_dtype,
-                  shared_expert->types.down, d_swi_buf, H, SI);
-    }
-    if (st && shared_expert->gate_scalar_ptr != 0) {
-      st = matvec(d_router_logits_buf, shared_expert->gate_scalar_ptr,
-                  shared_expert->gate_scalar_dtype, shared_expert->gate_scalar_type, d_x, 1, H);
-      if (st) st = backend_->launch_shared_gate(d_out, d_router_logits_buf, H);
-    }
-  } else {
-    st = backend_->launch_shared_gate(d_out, 0, H);
+    if (!st) return st;
   }
-  if (!st) return st;
 
-  for (const auto& r : routed) {
-    const uint64_t eid = flat_id(layer_idx, r.expert_id);
+  for (auto expert : order) {
+    const uint64_t eid = flat_id(layer_idx, expert);
     // Keep eviction out until the last read has been queued and fenced.
     std::lock_guard<std::mutex> lock(mu_);
     auto& pe = entries_[eid];
-    if (r.expert_id != routed.front().expert_id && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
+    if ((batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
     st = ensure_locked(eid);
     if (!st) return st;
     auto& slot = device_[pe.slot];
@@ -487,13 +511,16 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     const CuDevicePtr w_gate = slot.ptr + pe.off_gate;
     const CuDevicePtr w_up = slot.ptr + pe.off_up;
     const CuDevicePtr w_down = slot.ptr + pe.off_down;
-    st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, d_x, INTER, H);
-    if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, d_x, INTER, H);
-    if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
-    if (st) st = matvec(d_exp_out_buf, w_down, pe.source.down_proj.dtype,
-                        pe.source.types.down, d_swi_buf, H, INTER);
-    if (st) st = backend_->launch_axpy(d_out, d_exp_out_buf, r.weight, H);
-
+    for (const auto& r : groups[expert]) {
+      const auto input = d_x + r.row * stride;
+      st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
+      if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
+      if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
+      if (st) st = matvec(d_exp_out_buf, w_down, pe.source.down_proj.dtype,
+                          pe.source.types.down, d_swi_buf, H, INTER);
+      if (st) st = backend_->launch_axpy(d_out + r.row * stride, d_exp_out_buf, r.weight, H);
+      if (!st) break;
+    }
     Status fence = drv.event_record(slot.consumed, backend_->stream());
     if (!fence) {
       drv.stream_synchronize(backend_->stream());
@@ -503,12 +530,9 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   }
   // Speculation must not displace an expert still needed by this layer.
   if (scheduler) {
-    std::vector<ExpertAccessRecord> recs;
-    recs.reserve(routed.size());
-    for (const auto& r : routed) recs.push_back({layer_idx, r.expert_id, r.weight});
     st = scheduler->observe_routing(recs);
     if (!st) return st;
-    if (layer_idx + 1 < num_layers_) {
+    if (batch == 1 && layer_idx + 1 < num_layers_) {
       for (int32_t cand : scheduler->predict_next_layer(layer_idx, recs)) {
         (void)prefetch_expert_async(layer_idx + 1, cand);
       }
