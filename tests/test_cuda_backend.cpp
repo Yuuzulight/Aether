@@ -14,6 +14,7 @@
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/backend/cuda_ptx.hpp"
 #include "aether/backend/cuda_ptx_batch.hpp"
+#include "../src/backend/cuda/projection_ptx.hpp"
 #include "aether/backend/cuda_ptx_engram.hpp"
 #include "aether/core/dtype.hpp"
 #include "test_utils.hpp"
@@ -223,7 +224,8 @@ namespace {
 using namespace aether;
 
 void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t cols,
-                      uint32_t batch, bool bench = false, bool integral = false) {
+                      uint32_t batch, bool bench = false, bool integral = false,
+                      CuFunction forced_tile = nullptr) {
   SCOPED_TRACE(::testing::Message() << type << " " << rows << "x" << cols << " b" << batch);
   auto& drv = CudaDriver::instance();
   const uint32_t block = type == 2 ? 32 : 256;
@@ -256,6 +258,11 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
   const auto fmt = type == 2 ? QuantFormat::AQ4_0 : QuantFormat::None;
   auto run = [&](bool fast) {
     cuda.enable_dp4a(fast && batch == 1);
+    if (fast && forced_tile) {
+      auto out = dy.value(), weights = dw.value(), input = dx.value();
+      void* args[] = {&out, &weights, &input, &rows, &cols};
+      return drv.launch_kernel(forced_tile, (rows + 7) / 8, 1, 1, 256, 1, 1, 0, cuda.stream(), args);
+    }
     if (fast) return cuda.launch_projection(dy.value(), dw.value(), DType::F32, fmt, type,
                                             type != 2, dx.value(), batch, rows, cols);
     for (uint32_t b = 0; b < batch; b += 8) {
@@ -274,6 +281,25 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
     ASSERT_TRUE(run(fast));
     ASSERT_TRUE(cuda.synchronize());
     ASSERT_TRUE(drv.memcpy_dtoh(out.data(), dy.value(), out.size() * 4));
+  }
+  if (type == 12 && batch == 1) {
+    auto mod = drv.load_ptx((std::string(kAetherCudaBatchPtx) + q4k_decode_ptx()).c_str());
+    ASSERT_TRUE(mod) << mod.status().to_string();
+    auto old = drv.get_function(mod.value(), "matvec_gguf_q4_k");
+    auto exact = drv.get_function(mod.value(), "matvec_q4k_unrolled");
+    ASSERT_TRUE(old && exact);
+    auto out = dy.value(), weights = dw.value(), input = dx.value();
+    void* args[] = {&out, &weights, &input, &rows, &cols};
+    std::vector<float> result(rows);
+    for (auto fn : {old.value(), exact.value()}) {
+      std::fill(result.begin(), result.end(), NAN);
+      ASSERT_TRUE(drv.memcpy_htod(out, result.data(), rows * 4));
+      ASSERT_TRUE(drv.launch_kernel(fn, (rows + 7) / 8, 1, 1, 256, 1, 1, 0, cuda.stream(), args));
+      ASSERT_TRUE(cuda.synchronize());
+      ASSERT_TRUE(drv.memcpy_dtoh(result.data(), out, rows * 4));
+      ASSERT_EQ(std::memcmp(result.data(), ref.data(), rows * 4), 0);
+    }
+    ASSERT_TRUE(drv.unload_module(mod.value()));
   }
   const bool approximate = batch == 1 && cols >= 128;
   float max_delta = 0, max_cpu = 0, max_packed = 0;
@@ -297,7 +323,7 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
       }
     }
     for (auto& t : times) std::sort(t.begin(), t.end());
-    std::cout << "type " << type << " b" << batch << " us " << times[0][4] << " -> "
+    std::cout << (forced_tile ? "forced " : "dispatch ") << rows << "x" << cols << " type " << type << " b" << batch << " us " << times[0][4] << " -> "
               << times[1][4] << " max_delta " << max_delta << " changed " << changed << "\n";
   } else {
     std::vector<float> row(cols), packed = x;
@@ -344,6 +370,9 @@ TEST(CudaBackendTest, QuantizedProjections) {
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
   auto device = CudaBackend::create();
   ASSERT_TRUE(device) << device.status().to_string();
+  // Exercise the production size cutoff and compare the actual default
+  // against both the original entry and the independent CPU reduction.
+  check_projection(*device.value(), 12, 6144, 2048, 1);
   for (uint32_t t : {2u, 12u, 14u}) {
     for (uint32_t b : {1u, 7u, 8u, 9u, 31u, 32u, 33u, 63u, 64u, 65u, 96u})
       check_projection(*device.value(), t, 11, t == 2 ? 160 : 512, b);
@@ -353,6 +382,88 @@ TEST(CudaBackendTest, QuantizedProjections) {
     EXPECT_FALSE(device.value()->launch_projection(0, 0, DType::F32, QuantFormat::None,
                                                   t, true, 0, 32, 1, 255));
   }
+}
+
+// Same resident buffers and stream for all cases. Replay a shared-input
+// triplet to isolate the most that eliminating two pack launches can save.
+void profile_decode(CudaBackend& cuda, uint32_t rows, uint32_t cols) {
+  auto& drv = CudaDriver::instance();
+  auto mod = drv.load_ptx((projection_ptx() + q4k_decode_ptx()).c_str());
+  auto legacy = drv.load_ptx(kAetherCudaBatchPtx);
+  ASSERT_TRUE(mod && legacy);
+  auto pack = drv.get_function(mod.value(), "pack_x");
+  auto dot = drv.get_function(mod.value(), "proj_12_1");
+  auto old = drv.get_function(legacy.value(), "matvec_gguf_q4_k");
+  auto exact = drv.get_function(mod.value(), "matvec_q4k_unrolled");
+  ASSERT_TRUE(pack && dot && old && exact);
+  std::vector<float> x(cols);
+  std::vector<unsigned char> w(size_t(rows) * (cols / 256) * 144);
+  std::mt19937 rng(735);
+  for (auto& a : x) a = std::uniform_real_distribution<float>(-1, 1)(rng);
+  for (auto& b : w) b = rng() & 255;
+  for (size_t i = 0; i < w.size(); i += 144) {
+    w[i+1] = 0x14;
+    w[i+3] = 0x20;
+  }
+  auto dx = cuda.upload_bytes(x.data(), cols * 4);
+  auto dw = cuda.upload_bytes(w.data(), w.size());
+  auto dy = drv.mem_alloc(rows * 4);
+  auto scratch = drv.mem_alloc(cols / 32 * 36);
+  ASSERT_TRUE(dx && dw && dy && scratch);
+  auto out = dy.value(), weights = dw.value(), input = dx.value(), packed = scratch.value();
+  void* convert[] = {&packed, &input};
+  void* mmvq[] = {&out, &weights, &packed, &rows, &cols};
+  void* fp[] = {&out, &weights, &input, &rows, &cols};
+  auto launch = [&](CuFunction fn, void** args) {
+    bool packing = fn == pack.value();
+    return drv.launch_kernel(fn, packing ? cols / 32 : (rows + 7) / 8, 1, 1,
+                             packing ? 32 : 256, 1, 1, 0, cuda.stream(), args);
+  };
+  ASSERT_TRUE(launch(pack.value(), convert));
+  ASSERT_TRUE(cuda.synchronize());
+  std::vector<double> times[6];
+  for (int r = 0; r < 13; ++r) {
+    for (int j = 0; j < 6; ++j) {
+      int mode = (r + j) % 6;
+      auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < 90; ++i) {
+        if (mode == 0 || mode == 3 || (mode == 4 && i % 3 == 0))
+          ASSERT_TRUE(launch(pack.value(), convert));
+        if (mode == 1) ASSERT_TRUE(launch(old.value(), fp));
+        if (mode == 2) ASSERT_TRUE(launch(exact.value(), fp));
+        if (mode >= 3) ASSERT_TRUE(launch(dot.value(), mmvq));
+      }
+      ASSERT_TRUE(cuda.synchronize());
+      auto elapsed = std::chrono::steady_clock::now() - start;
+      if (r) times[mode].push_back(std::chrono::duration<double, std::micro>(elapsed).count() / 90);
+    }
+  }
+  std::cout << rows << "x" << cols << " Q4_K us pack old unrolled pack+dot shared3 dot";
+  for (auto& t : times) {
+    std::sort(t.begin(), t.end());
+    std::cout << " " << (t[5] + t[6]) / 2;
+  }
+  std::cout << "\n";
+  for (auto ptr : {input, weights, out, packed}) ASSERT_TRUE(cuda.free_device(ptr));
+  ASSERT_TRUE(drv.unload_module(mod.value()));
+  ASSERT_TRUE(drv.unload_module(legacy.value()));
+}
+
+TEST(CudaBackendTest, DISABLED_ProjectionProfile) {
+  auto device = CudaBackend::create();
+  ASSERT_TRUE(device) << device.status().to_string();
+  auto& drv = CudaDriver::instance();
+  auto mod = drv.load_ptx(projection_ptx().c_str());
+  ASSERT_TRUE(mod);
+  auto tile = drv.get_function(mod.value(), "proj_12_32");
+  ASSERT_TRUE(tile);
+  for (auto [rows, cols] : {std::pair{1024u, 2048u}, {2048u, 2048u}, {6144u, 2048u},
+                            {2048u, 6144u}, {4096u, 4096u}}) {
+    profile_decode(*device.value(), rows, cols);
+    check_projection(*device.value(), 12, rows, cols, 32, true, false, tile.value());
+    check_projection(*device.value(), 12, rows, cols, 32, true);
+  }
+  ASSERT_TRUE(drv.unload_module(mod.value()));
 }
 
 TEST(CudaBackendTest, DISABLED_ProjectionTiming) {

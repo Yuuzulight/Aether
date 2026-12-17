@@ -4,6 +4,66 @@
 
 namespace aether {
 
+// Decode the metadata once per 256 weights. Each lane reuses its four
+// packed bytes across eight FMAs, in the same order as matvec_gguf_q4_k.
+inline std::string q4k_decode_ptx() {
+  std::ostringstream p;
+  p << R"(
+.visible .entry matvec_q4k_unrolled(
+  .param .u64 dst, .param .u64 weights, .param .u64 src,
+  .param .u32 rows, .param .u32 cols) {
+  .reg .u32 tid,lane,row,n,blocks,warp,scales,mins,high,sc,mn,q,tmp,packed<4>;
+  .reg .u64 w,x,y,off,ptr;
+  .reg .b16 hd,hm;
+  .reg .f32 d,m,a,v,s,b,f,act<8>;
+  .reg .pred done;
+  ld.param.u64 x,[src]; ld.param.u64 w,[weights]; ld.param.u64 y,[dst];
+  ld.param.u32 n,[rows]; ld.param.u32 blocks,[cols]; shr.u32 blocks,blocks,8;
+  mov.u32 tid,%tid.x; and.b32 lane,tid,31; shr.u32 warp,tid,5;
+  mov.u32 row,%ctaid.x; mad.lo.u32 row,row,8,warp;
+  setp.ge.u32 done,row,n; @done ret;
+  mul.lo.u32 tmp,blocks,144; mul.wide.u32 off,row,tmp; add.u64 w,w,off;
+  mul.wide.u32 off,lane,4; add.u64 x,x,off;
+  cvt.u64.u32 off,lane; add.u64 ptr,w,off;
+  mov.f32 a,0f00000000;
+BLOCK:
+  ld.global.b16 hd,[w]; ld.global.b16 hm,[w+2];
+  ld.global.u32 scales,[w+4]; ld.global.u32 mins,[w+8]; ld.global.u32 high,[w+12];
+  cvt.f32.f16 d,hd; cvt.f32.f16 m,hm;
+)";
+  for (int i = 0; i < 4; ++i)
+    p << "  ld.global.u8 packed" << i << ",[ptr+" << 16 + i * 32 << "];\n";
+  for (int i = 0; i < 8; ++i)
+    p << "  ld.global.f32 act" << i << ",[x+" << i * 128 << "];\n";
+  for (int i = 0; i < 8; ++i) {
+    // Upper subblocks combine four low bits with two bits from the first four.
+    if (i == 4) p << R"(
+  shr.u32 scales,scales,2; and.b32 scales,scales,0x30303030;
+  shr.u32 mins,mins,2; and.b32 mins,mins,0x30303030;
+  and.b32 tmp,high,0x0f0f0f0f; or.b32 scales,scales,tmp;
+  shr.u32 high,high,4; and.b32 high,high,0x0f0f0f0f; or.b32 mins,mins,high;
+)";
+    p << "  bfe.u32 sc,scales," << i % 4 * 8 << ",6; bfe.u32 mn,mins," << i % 4 * 8 << ",6;\n"
+      << "  bfe.u32 q,packed" << i / 2 << "," << i % 2 * 4 << ",4;\n"
+      << "  cvt.rn.f32.u32 s,sc; mul.rn.f32 s,s,d; cvt.rn.f32.u32 b,mn; mul.rn.f32 b,b,m;\n"
+      << "  cvt.rn.f32.u32 f,q; mul.rn.f32 f,f,s; sub.rn.f32 f,f,b;\n"
+      << "  fma.rn.f32 a,f,act" << i << ",a;\n";
+  }
+  p << R"(
+  add.u64 w,w,144; add.u64 ptr,ptr,144; add.u64 x,x,1024;
+  sub.u32 blocks,blocks,1; setp.ne.u32 done,blocks,0; @done bra BLOCK;
+)";
+  for (int d = 16; d; d /= 2)
+    p << "  shfl.sync.down.b32 v,a," << d << ",31,0xffffffff; add.f32 a,a,v;\n";
+  p << R"(
+  mul.wide.u32 off,row,4; add.u64 y,y,off;
+  setp.eq.u32 done,lane,0; @done st.global.f32 [y],a;
+  ret;
+}
+)";
+  return p.str();
+}
+
 // Generate specializations before driver JIT so the batch accumulators stay
 // in registers and the inner loop has no format switches. One warp per row.
 inline std::string projection_ptx() {

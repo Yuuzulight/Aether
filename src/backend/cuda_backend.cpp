@@ -24,6 +24,11 @@ namespace aether {
 
 namespace {
 
+// The 5080 sweep found a crossover between 4M and 12M weights.
+bool large_q4k(uint32_t rows, uint32_t cols) {
+  return uint64_t(rows) * cols >= 12ull * 1024 * 1024;
+}
+
 int projection_index(uint32_t type) {
   return type == 2 ? 0 : type == 12 ? 1 : type == 14 ? 2 : -1;
 }
@@ -68,7 +73,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (!mod_res) return mod_res.status();
   backend->mod_ = mod_res.value();
 
-  auto batch_res = drv.load_ptx(kAetherCudaBatchPtx);
+  auto batch_res = drv.load_ptx((std::string(kAetherCudaBatchPtx) + q4k_decode_ptx()).c_str());
   if (!batch_res) return batch_res.status();
   backend->batch_mod_ = batch_res.value();
 
@@ -125,6 +130,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_fn(backend->fn_emb_bf16_, "embed_lookup_bf16");
   if (st) st = load_fn(backend->fn_emb_f16_, "embed_lookup_f16");
   if (st) st = load_fn(backend->fn_gqa_f32_, "gqa_attention_f32");
+  if (st) st = load_batch_fn(backend->fn_mv_q4k_unrolled_, "matvec_q4k_unrolled");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_, "matvec_gguf_q4_k");
   if (st) st = load_batch_fn(backend->fn_mv_q6k_, "matvec_gguf_q6_k");
   if (st) st = load_batch_fn(backend->fn_rope_batch_, "rope_batch_f32");
@@ -251,7 +257,10 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
     return launch_dp4a(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
   if (ggml_type == 2) fn = fn_mv_aq4_;
   else if (ggml_type == 8) fn = fn_mv_aq8_;
-  else if (ggml_type == 12) fn = fn_mv_q4k_;
+  else if (ggml_type == 12) {
+    // The unrolled metadata reads require four-byte alignment.
+    fn = !(d_w & 3) && large_q4k(out_dim, in_dim) ? fn_mv_q4k_unrolled_ : fn_mv_q4k_;
+  }
   else if (ggml_type == 14) fn = fn_mv_q6k_;
   else return Status::err(ErrorCode::Unimplemented, "Unsupported GGUF CUDA weight type");
   void* params[] = {&d_out, &d_w, &d_x, &out_dim, &in_dim};
@@ -318,8 +327,9 @@ Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtyp
   if (!batch || !rows || !cols || (index >= 0 && cols % (index ? 256 : 32)))
     return Status::err(ErrorCode::InvalidArgument, "Invalid projection dimensions");
   while (batch) {
-    const uint32_t b = index >= 0 && batch >= 32 ? (batch >= 64 ? 64 : 32)
-                                                : std::min(batch, 8u);
+    uint32_t b = std::min(batch, 8u);
+    if (index >= 0 && batch >= 64) b = 64;
+    else if (index >= 0 && batch >= 32 && !(index == 1 && large_q4k(rows, cols))) b = 32;
     Status st;
     if (b >= 32) {
       std::lock_guard lock(projection_mutex_);

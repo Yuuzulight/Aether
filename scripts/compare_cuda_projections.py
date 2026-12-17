@@ -17,14 +17,18 @@ def main():
     parser.add_argument("model")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--cpu", action="store_true", help="also compare CPU forward logits")
+    parser.add_argument("--baseline-cli", help="interleave the previous build at b8 and b32")
     args = parser.parse_args()
     modes = [(8, 0), (32, 0), (64, 0), (8, 1)]
+    if args.baseline_cli:
+        modes = [(8, 0, "old"), (8, 0), (32, 0, "old"), (32, 0), (64, 0), (8, 1)]
     tokens = ",".join(map(str, range(1, 98)))
 
     def run(mode, command, *extra, device="cuda"):
         env = dict(os.environ, AETHER_CUDA_PREFILL_BATCH=str(mode[0]),
                    AETHER_CUDA_DP4A=str(mode[1]))
-        cmd = [args.cli, command, "--model", args.model, "--ctx", "256", "--device",
+        cli = args.baseline_cli if len(mode) > 2 else args.cli
+        cmd = [cli, command, "--model", args.model, "--ctx", "256", "--device",
                device, "--tokens", tokens, "--json", *extra]
         return json.loads(subprocess.check_output(cmd, env=env))
 
@@ -48,7 +52,7 @@ def main():
 
         baseline = forward(modes[0])
         if args.cpu:
-            compare(baseline, forward(modes[0], "cpu"))
+            compare(baseline, forward((8, 0), "cpu"))
         for mode in modes[1:]:
             compare(baseline, forward(mode))
 
