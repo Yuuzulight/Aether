@@ -373,6 +373,17 @@ TEST(CudaBackendTest, QuantizedProjections) {
   // Exercise the production size cutoff and compare the actual default
   // against both the original entry and the independent CPU reduction.
   check_projection(*device.value(), 12, 6144, 2048, 1);
+  check_projection(*device.value(), 12, 6144, 2048, 32);
+  const auto fallback = device.value()->projection_stats();
+  EXPECT_EQ(fallback.b8, 4u);
+  EXPECT_EQ(fallback.b32, 0u);
+  EXPECT_EQ(fallback.b64, 0u);
+  EXPECT_GT(fallback.dp4a, 0u);
+  check_projection(*device.value(), 12, 11, 512, 96);
+  const auto tiled = device.value()->projection_stats();
+  EXPECT_EQ(tiled.b8, fallback.b8);
+  EXPECT_EQ(tiled.b32, 1u);
+  EXPECT_EQ(tiled.b64, 1u);
   for (uint32_t t : {2u, 12u, 14u}) {
     for (uint32_t b : {1u, 7u, 8u, 9u, 31u, 32u, 33u, 63u, 64u, 65u, 96u})
       check_projection(*device.value(), t, 11, t == 2 ? 160 : 512, b);

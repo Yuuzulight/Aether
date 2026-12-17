@@ -524,12 +524,12 @@ TEST(CudaMoeStreamingTest, PackedAQ8) { check_packed_aq(aether::QuantFormat::AQ8
 
 
 // Zero attention and an identity LM head expose every residual component as a logit.
-void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
+void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, int tokens = 0) {
   if (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available())
     GTEST_SKIP();
   constexpr int h = 256, m = 512;
   const auto path = std::filesystem::temp_directory_path() /
-      ("aether_slab_" + std::to_string(gate) + "_" + std::to_string(down) + ".gguf");
+      ("aether_slab_" + std::to_string(gate) + "_" + std::to_string(down) + "_" + std::to_string(tokens) + ".gguf");
   std::ofstream file(path, std::ios::binary);
   auto put = [&](auto v) { file.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
   auto str = [&](std::string_view v) {
@@ -538,8 +538,9 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
   };
   file.write("GGUF", 4);
   put(3u);
-  put(uint64_t(13));
-  put(uint64_t(7));
+  constexpr int dense = 3 * h;
+  put(uint64_t(tokens ? 22 : 13));
+  put(uint64_t(tokens ? 8 : 7));
   str("general.architecture");
   put(8u);
   str("qwen3moe");
@@ -548,7 +549,8 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
     put(4u);
     put(value);
   };
-  meta("block_count", 1);
+  meta("block_count", tokens ? 2 : 1);
+  if (tokens) meta("feed_forward_length", dense);
   meta("embedding_length", h);
   meta("attention.head_count", 4);
   meta("expert_count", 2);
@@ -599,6 +601,21 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
   auto g = slab("gate", m, h, gate);
   auto u = slab("up", m, h, up);
   auto d = slab("down", h, m, down);
+  if (tokens) {
+    for (auto name : {"blk.1.attn_norm", "blk.1.ffn_norm"})
+      tensor(name, {h}, 0, std::as_bytes(std::span(ones)));
+    for (auto name : {"attn_q", "attn_k", "attn_v", "attn_output"})
+      tensor(std::string("blk.1.") + name, {h, h}, 0, std::as_bytes(std::span(matrix)));
+    // Select the last h channels to exercise the end of each dense scratch row.
+    std::vector<float> expand(dense * h), reduce(h * dense);
+    for (int i = 0; i < h; ++i) {
+      expand[(dense - h + i) * h + i] = 1;
+      reduce[i * dense + dense - h + i] = 1;
+    }
+    for (auto name : {"blk.1.ffn_gate", "blk.1.ffn_up"})
+      tensor(name, {h, dense}, 0, std::as_bytes(std::span(expand)));
+    tensor("blk.1.ffn_down", {dense, h}, 0, std::as_bytes(std::span(reduce)));
+  }
   while (file && int64_t(file.tellp()) % 32) file.put(0);
   file.write(reinterpret_cast<const char*>(data.data()), data.size());
   file.close();
@@ -620,6 +637,10 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
       swi[i] = a / (1 + std::exp(-a)) * dot(u, e * m + i, input);
     }
     for (int i = 0; i < h; ++i) x[i] += 0.5f * dot(d, e * h + i, swi);
+  }
+  if (tokens) {
+    const auto v = normalize(x);
+    for (int i = 0; i < h; ++i) x[i] += v[i] * v[i] / (1 + std::exp(-v[i]));
   }
   auto expected = normalize(x);
   auto gguf = aether::GgufFile::open(path);
@@ -645,7 +666,7 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
   EXPECT_EQ(stats.d2h_evictions, 7u);
   EXPECT_GT(stats.ram_hits, 0u);
   runner.value()->reset_kv();
-  const std::vector<int32_t> packed_prompt{0, 0, 0, 0};
+  const std::vector<int32_t> packed_prompt(tokens ? tokens : 4, 0);
   ASSERT_TRUE(runner.value()->forward_sequence(packed_prompt, observed).is_ok());
   EXPECT_EQ(runner.value()->prefill_batches(), 1u);
   for (int i = 0; i < h; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
@@ -667,6 +688,8 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot) {
   std::filesystem::remove(path);
 }
 
+TEST(CudaMoeStreamingTest, MixedDenseMoe2) { check_gguf_slabs(12, 12, 12, 221184, 2); }
+TEST(CudaMoeStreamingTest, MixedDenseMoe8) { check_gguf_slabs(12, 12, 12, 221184, 8); }
 TEST(CudaMoeStreamingTest, SlabQ4K) { check_gguf_slabs(12, 12, 12, 221184); }
 TEST(CudaMoeStreamingTest, SlabQ6K) { check_gguf_slabs(14, 14, 14, 322560); }
 TEST(CudaMoeStreamingTest, SlabMixed) { check_gguf_slabs(12, 12, 14, 254976); }

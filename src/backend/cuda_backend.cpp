@@ -316,8 +316,10 @@ Status CudaBackend::launch_dp4a(CuDevicePtr out, CuDevicePtr w, uint32_t type, C
   auto st = drv.launch_kernel(pack_, cols / 32, 1, 1, 32, 1, 1, 0, stream_, pack_args);
   if (!st) return st;
   void* args[] = {&out, &w, &packed_x_, &rows, &cols};
-  return drv.launch_kernel(projections_[projection_index(type)][0], ceil_div(rows, 8),
+  st = drv.launch_kernel(projections_[projection_index(type)][0], ceil_div(rows, 8),
                            1, 1, 256, 1, 1, 0, stream_, args);
+  if (st) ++dp4a_launches_;
+  return st;
 }
 
 Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtype, QuantFormat fmt,
@@ -342,6 +344,10 @@ Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtyp
       st = launch_gemm_b8(out, w, dtype, fmt, type, gguf, x, b, rows, cols);
     }
     if (!st) return st;
+    // Count successful batched launches only. A singleton uses matvec.
+    if (b == 64) ++b64_launches_;
+    else if (b == 32) ++b32_launches_;
+    else if (b > 1) ++b8_launches_;
     batch -= b;
     out += size_t(b) * rows * sizeof(float);
     x += size_t(b) * cols * sizeof(float);
@@ -1082,13 +1088,16 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
     if (std::strcmp(batch, "64") == 0) prefill_batch_ = 64;
   }
   const size_t B = prefill_batch_;
-  const size_t ffn_b = is_moe_ ? 1 : B;
-  int32_t eff_inter = cfg.intermediate_size;
-  if (is_moe_) {
-    eff_inter = std::max(eff_inter,
-                         cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size);
-    for (const auto& gl : layers_) {
-      if (gl.has_shared_expert) eff_inter = std::max(eff_inter, gl.shared_inter_size);
+  // Dense layers process the entire chunk. Routed and shared experts reuse one row.
+  size_t inter_elements = 1;
+  for (const auto& gl : layers_) {
+    if (!gl.is_moe) {
+      inter_elements = std::max(inter_elements, B * static_cast<size_t>(cfg.intermediate_size));
+    } else {
+      const auto routed = cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size;
+      inter_elements = std::max(inter_elements, static_cast<size_t>(routed));
+      if (gl.has_shared_expert)
+        inter_elements = std::max(inter_elements, static_cast<size_t>(gl.shared_inter_size));
     }
   }
   const size_t h_bytes = B * static_cast<size_t>(cfg.hidden_size) * sizeof(float);
@@ -1096,7 +1105,7 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
       B * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(float);
   const size_t kv_bytes =
       B * static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(float);
-  const size_t inter_bytes = ffn_b * static_cast<size_t>(std::max(1, eff_inter)) * sizeof(float);
+  const size_t inter_bytes = inter_elements * sizeof(float);
   const size_t logits_bytes = static_cast<size_t>(cfg.vocab_size) * sizeof(float);
   const size_t scores_bytes =
       B * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(max_seq_len) * sizeof(float);

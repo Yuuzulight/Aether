@@ -27,11 +27,12 @@ try {
   $log | Set-Content "$dir/ctest.log"
   if ($code -or ($log -cmatch 'SKIPPED|Not Run(?! \(Disabled\))')) { throw "CTest failed or skipped tests" }
   $passed = @($log -match '\[       OK \]')
-  if ($passed.Count -lt 67 -or ($log -cmatch 'Not Run' | Where-Object { $_ -notmatch 'CudaBackendTest\.Projection(Profile|Timing) ' })) {
+  if ($passed.Count -lt 69 -or ($log -cmatch 'Not Run' | Where-Object { $_ -notmatch 'CudaBackendTest\.Projection(Profile|Timing) ' })) {
     throw "Incomplete v1.1 suite"
   }
   foreach ($name in 'CudaBackendTest.AllKernelsMatchCpuReference','CudaBackendTest.QuantizedProjections',
     'EngramTest.StandalonePackageCpuCudaParityAndThreeTierPaging','CudaMoeStreamingTest.ChunkedEngram',
+    'CudaMoeStreamingTest.MixedDenseMoe2','CudaMoeStreamingTest.MixedDenseMoe8',
     'CudaMoeStreamingTest.ChunkedMoe','CudaMoeStreamingTest.TightVramBudgetStreamsExpertsMatchesCpuAndResizesLive',
     'CudaMoeStreamingTest.ReusesInFlightSlotsAcrossPredictivePrefetchAndResize') {
     if (!($passed -like "* $name *")) { throw "Missing $name" }
@@ -76,8 +77,19 @@ try {
       $ids = $r.generated_tokens -join ','
       if (!$runs.Count) { $reference = $ids }
       if ($mode -ne 'dp4a' -and $ids -ne $reference) { throw "Greedy mismatch for $mode" }
-      $runs += @{ mode=$mode; round=$round; same_ids=($ids -eq $reference); result=$r }
-      Write-Host $mode $r.prefill_tok_per_sec $r.decode_tok_per_sec ($ids -eq $reference)
+      # Each invocation uses a fresh backend. Count only successful launches of
+      # the requested kernel, even when the 97-token prompt also uses smaller tiles.
+      $counts = $r.cuda_projection_launches
+      $kernel = if ($mode -eq 'dp4a') { 'dp4a' } else { "b$mode" }
+      $coverage = if ($counts.$kernel -eq 0) {
+        'unsupported'
+      } elseif (($mode -eq '32' -or $mode -eq '64') -and $counts.b8 -gt 0) {
+        'partial'
+      } else {
+        'dispatched'
+      }
+      $runs += @{ requested_mode=$mode; coverage=$coverage; round=$round; same_ids=($ids -eq $reference); result=$r }
+      Write-Host $mode $coverage $counts $r.prefill_tok_per_sec $r.decode_tok_per_sec ($ids -eq $reference)
     }
   }
   @{ model=$ModelPath; passed=$passed.Count; fixtures=$fixtures; runs=$runs } |

@@ -23,6 +23,10 @@ namespace aether {
 
 class StandaloneEngramRuntime;
 
+struct CudaProjectionStats {
+  uint64_t b8, b32, b64, dp4a;
+};
+
 // Real CUDA Backend using the CUDA Driver API + PTX JIT (runs without nvcc/cudart).
 class CudaBackend final : public Backend {
  public:
@@ -77,6 +81,9 @@ class CudaBackend final : public Backend {
   Status launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
                             CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
   // DP4A quantizes activations. Enable only when approximate decode is acceptable.
+  CudaProjectionStats projection_stats() const {
+    return {b8_launches_, b32_launches_, b64_launches_, dp4a_launches_};
+  }
   void enable_dp4a(bool enabled) { dp4a_ = enabled; }
   Status launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtype, QuantFormat fmt,
                            uint32_t type, bool gguf, CuDevicePtr x,
@@ -139,6 +146,7 @@ class CudaBackend final : public Backend {
                      uint32_t rows, uint32_t cols);
   Status load_projections();
   std::mutex projection_mutex_;
+  std::atomic<uint64_t> b8_launches_{0}, b32_launches_{0}, b64_launches_{0}, dp4a_launches_{0};
   bool dp4a_ = false;
   CuDevicePtr packed_x_ = 0;
   size_t packed_bytes_ = 0;
