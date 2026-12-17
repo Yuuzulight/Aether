@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -256,19 +257,34 @@ void check_chunked_prefill(bool dense) {
   }
   std::vector<int32_t> prompt(8, 5);
   std::vector<float> ref(32), got(32), next(32);
+  using Clock = std::chrono::steady_clock;
+  auto before = runner.moe_streamer_stats();
+  auto start = Clock::now();
+  auto report = [&](const char* mode) {
+    const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    auto after = runner.moe_streamer_stats();
+    std::cout << "fixture " << (dense ? "engram" : "moe") << " " << mode
+              << " tps=" << prompt.size() / seconds
+              << " h2d=" << after.h2d_transfers - before.h2d_transfers
+              << " bytes=" << after.bytes_h2d - before.bytes_h2d
+              << " evictions=" << after.d2h_evictions - before.d2h_evictions
+              << " vram=" << after.vram_hits - before.vram_hits
+              << " ram=" << after.ram_hits - before.ram_hits
+              << " backing=" << after.nvme_misses - before.nvme_misses << std::endl;
+    return after.h2d_transfers - before.h2d_transfers;
+  };
   for (int i = 0; i < 8; ++i) ASSERT_TRUE(runner.forward_token(5, i, ref).is_ok());
-  auto serial = runner.moe_streamer_stats().h2d_transfers;
+  auto serial = report("serial");
   ASSERT_TRUE(runner.forward_token(7, 8, next).is_ok());
   runner.reset_kv();
-  auto before = runner.moe_streamer_stats();
+  before = runner.moe_streamer_stats();
+  start = Clock::now();
   ASSERT_TRUE(runner.forward_sequence(prompt, got).is_ok());
+  auto copies = report("grouped");
   EXPECT_EQ(runner.prefill_batches(), 1u);
   if (!dense) {
-    auto after = runner.moe_streamer_stats();
-    auto copies = after.h2d_transfers - before.h2d_transfers;
-    std::cout << "serial transfers " << serial << " grouped " << copies << std::endl;
     EXPECT_EQ(copies, 4u);
-    EXPECT_GT(after.d2h_evictions, before.d2h_evictions);
+    EXPECT_GT(runner.moe_streamer_stats().d2h_evictions, before.d2h_evictions);
     EXPECT_LT(copies, serial);
   }
   auto compare = [&](const std::vector<float>& expected) {

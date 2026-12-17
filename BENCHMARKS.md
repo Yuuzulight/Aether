@@ -135,6 +135,30 @@ Clean-room CPU + CUDA PTX 7.5 JIT (`sm_120`) execution of `qwen35` hybrid GGUFs 
 | `Qwen3.5-4B-Q4_K_M.gguf` | `5` / `64` | `76.45` | `65.63` | `71.35` | `2,974,478,848` | `158.27` / `137.25` | **64 / 64 exact match** |
 | `Qwen3.5-4B-Q4_K_M.gguf` + `mmproj-Qwen3.5-4B-BF16.gguf` (`256x256` PNG -> `64` vision tokens) | `89` / `32` max (`--ctx 256`) | `78.96` | `1,127.55` *(ViT + prefill)* | `73.44` | `2,957,505,024` | `llama-mtmd-cli` output match | **Exact (`" red square"`)** |
 
+### v1.1 validation on RTX 5080 (sm_120), 2026-12-18
+
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_gpu_validation_1_1.ps1 -ModelPath <GGUF>` from the repository root. The Release build passed 67/67 enabled CTests in 8.20 s with zero skips. ProjectionProfile and ProjectionTiming are disabled microbenchmarks. The script saves logs and JSON under `benchmarks_out/gpu_1_1_*`.
+
+**Real Qwen3-1.7B-Q4_K_M.gguf** (1,282,439,136 B). Medians of three fresh processes per setting in rotating order, IDs 1 through 97, context 256, 32 greedy tokens, seed 42. All 12 runs returned identical generated IDs. The v1.0 table uses a different workload.
+
+| CUDA setting | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| b8 default | 551.59 | 82.60 |
+| b32 (large Q4_K falls back to b8) | 694.60 | 84.81 |
+| b64 tiled where supported | 846.07 | 82.24 |
+| b8 with opt-in DP4A | 537.10 | 61.07 |
+
+Against b8, b64 improved prefill 53.4% with 0.4% lower median decode. The short run cannot resolve small differences. A separate `python scripts/compare_cuda_projections.py build/Release/aether-cli.exe <GGUF> --rounds 1` check found byte-identical final logits for b32 and b64 versus b8. M3 DP4A changed all 151,936 logits (maximum absolute difference 0.771494) and reduced median decode throughput 26.1%. Matching IDs on one prompt does not establish accuracy parity.
+
+**Synthetic CUDA fixtures** in ChunkedMoe and ChunkedEngram, eight copies of ID 5. Each row times one host call sequence. Serial runs first, then grouped after a continuation and KV reset on the same runner. Warm state and serial per-token logits affect timing.
+
+| Fixture | Serial tok/s | Grouped tok/s | Serial ? grouped H2D uploads | H2D bytes | D2H evictions | VRAM hits / lookups |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One-slot MoE | 568.54 | 1,691.98 | 32 ? 4 | 3,145,728 ? 393,216 | 31 ? 4 | 0/32 ? 0/4 (both 0%) |
+| Dense + standalone Engram | 1,063.00 | 6,168.56 | N/A | N/A | N/A | N/A |
+
+MoE streamer counter deltas count logical expert uploads, without CUDA bus profiling. Lookups sum VRAM hits, RAM hits and backing misses (0+28+4 and 0+2+2). Grouping reduced requests without increasing the hit rate. These fixtures also checked 67-token chunking and continuation parity. No real MoE or trained Engram throughput was measured.
+
 ### 5. Standalone Engram (`arXiv:2601.07372`) & CUDA Dynamic MoE Expert Streaming (RTX 5080) `[MEASURED]`
 
 Verified on synthetic parity benchmarks on RTX 5080 (`sm_120`):

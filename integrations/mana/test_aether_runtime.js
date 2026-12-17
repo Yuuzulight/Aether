@@ -135,3 +135,34 @@ test('AetherServerRuntime HTTP helpers invoke Engram, Vision, Budget, and Memory
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('LoRA helpers send adapter arrays and propagate HTTP errors', async () => {
+  const adapters = [{ id: 0, scale: 0.75 }, { id: 1, scale: 0 }];
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    requests.push([req.method, req.url, req.headers.authorization, raw]);
+    if (requests.length > 2) {
+      res.writeHead(400);
+      res.end(JSON.stringify({ error: { message: 'adapter unavailable' } }));
+      return;
+    }
+    res.end(JSON.stringify(req.method === 'GET' ? adapters : { success: true }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const rt = new AetherServerRuntime({ port: server.address().port, apiKey: 'key' });
+    assert.deepEqual(await rt.getLoraAdapters(), adapters);
+    assert.deepEqual(await rt.setLoraAdapters(adapters), { success: true });
+    assert.deepEqual(requests, [
+      ['GET', '/lora-adapters', 'Bearer key', ''],
+      ['POST', '/lora-adapters', 'Bearer key', JSON.stringify(adapters)],
+    ]);
+    const error = { statusCode: 400, message: 'adapter unavailable' };
+    await assert.rejects(rt.getLoraAdapters(), error);
+    await assert.rejects(rt.setLoraAdapters([]), error);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
