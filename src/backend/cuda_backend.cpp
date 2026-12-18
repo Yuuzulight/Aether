@@ -1158,7 +1158,8 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   if (st && is_moe_) {
     st = alloc_tracked(static_cast<size_t>(std::max(1, cfg.num_local_experts)) * sizeof(float),
                        d_router_logits_);
-    if (st) st = alloc_tracked(static_cast<size_t>(cfg.hidden_size) * sizeof(float), d_exp_out_);
+    if (st) st = alloc_tracked(B * std::max(1, cfg.num_experts_per_tok) *
+                               static_cast<size_t>(cfg.hidden_size) * sizeof(float), d_exp_out_);
   }
   return st;
 }
@@ -1886,6 +1887,17 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
   return st;
 }
 
+Status CudaModelRunner::upload_embeddings(std::span<const float> rows) {
+  auto& drv = CudaDriver::instance();
+  // Finish previous reads of d_x_ before overwriting it. Pageable HtoD may
+  // return after staging, so also fence default-stream DMA before compute
+  // on the nonblocking stream can consume the new rows.
+  Status st = drv.stream_synchronize(backend_->stream());
+  if (st) st = drv.memcpy_htod(d_x_, rows.data(), rows.size_bytes());
+  if (st) st = drv.stream_synchronize(nullptr);
+  return st;
+}
+
 Status CudaModelRunner::forward_embedding(std::span<const float> embedding, int32_t kv_pos,
                                           int32_t pos_t, int32_t pos_h, int32_t pos_w,
                                           std::span<float> logits_out, bool compute_logits,
@@ -1904,8 +1916,7 @@ Status CudaModelRunner::forward_embedding(std::span<const float> embedding, int3
   }
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
-  Status st = drv.stream_synchronize(backend_->stream());
-  if (st) st = drv.memcpy_htod(d_x_, embedding.data(), embedding.size_bytes());
+  Status st = upload_embeddings(embedding);
   if (!st) return st;
   if (static_cast<int32_t>(engram_token_history_.size()) > kv_pos) {
     engram_token_history_.resize(static_cast<size_t>(kv_pos));
@@ -1960,11 +1971,7 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
     st = gguf_dequantize_row(
         host_embed_ggml_type_,
         std::span<const std::byte>(host_embed_view_.data + off, row_bytes), emb_row);
-    if (st) st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_htod(d_x_, emb_row.data(), H * sizeof(float));
-    // Pageable HtoD can return after staging. The nonblocking compute stream
-    // does not implicitly wait for the default stream's DMA.
-    if (st && is_qwen35_hybrid_) st = drv.stream_synchronize(nullptr);
+    if (st) st = upload_embeddings(emb_row);
   } else if (host_embed_qfmt_ != QuantFormat::None) {
     auto rb = quant_row_bytes(host_embed_qfmt_, H);
     if (!rb) return rb.status();
@@ -1973,19 +1980,11 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
     st = dequantize_row(host_embed_qfmt_,
                         std::span<const std::byte>(host_embed_view_.data + off, rb.value()),
                         emb_row);
-    if (st) st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_htod(d_x_, emb_row.data(), H * sizeof(float));
-    // Pageable HtoD can return after staging. The nonblocking compute stream
-    // does not implicitly wait for the default stream's DMA.
-    if (st && is_qwen35_hybrid_) st = drv.stream_synchronize(nullptr);
+    if (st) st = upload_embeddings(emb_row);
   } else {
     st = backend_->launch_embed_lookup(
         d_x_, embed_tokens_.ptr, embed_tokens_.dtype, static_cast<uint32_t>(token_id), H);
   }
-  // Pageable HtoD may return after staging. Finish the default-stream copy
-  // before the nonblocking decode stream consumes this token's embedding.
-  if (st && (host_embed_is_gguf_quant_ || host_embed_qfmt_ != QuantFormat::None))
-    st = drv.stream_synchronize(nullptr);
   if (!st) return st;
   if (static_cast<int32_t>(engram_token_history_.size()) > kv_pos) {
     engram_token_history_.resize(static_cast<size_t>(kv_pos));
@@ -2006,7 +2005,8 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
   return forward_token_impl(token_id, pos, logits_out, true, cancel_flag);
 }
 
-Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch) {
+Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
+                                VerificationStats* verification, uint32_t cap) {
   auto packed_type = [](const GpuTensor& w) -> uint32_t {
     if (w.is_gguf_quant) return w.ggml_type;
     if (w.qfmt == QuantFormat::AQ4_0) return uint32_t(GgmlType::Q4_0);
@@ -2032,13 +2032,32 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch) {
   }
   return moe_streamer_->forward_layer(
       l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
-      d_swi_, d_exp_out_, d_router_logits_, shared_ptr, expert_scheduler_,
-      packed_type(gl.router_gate), batch);
+      d_swi_, d_exp_out_, d_router_logits_, shared_ptr, verification ? nullptr : expert_scheduler_,
+      packed_type(gl.router_gate), batch, verification, cap);
+}
+
+Status CudaModelRunner::verify_draft(std::span<const int32_t> draft,
+                                     std::vector<std::vector<float>>& logits,
+                                     VerificationStats& stats, uint32_t cap,
+                                     const std::atomic<bool>* cancel) {
+  if (draft.empty() || draft.size() > prefill_batch_ || is_qwen35_hybrid_ || engram_)
+    return Status::err(ErrorCode::InvalidArgument, "Unsupported CUDA verification batch");
+  if (moe_streamer_) {
+    auto st = moe_streamer_->synchronize_prefetch();
+    if (!st) return st;
+  }
+  const auto start = logits.size();
+  auto st = forward_prefill_batch(draft, seq_len_, {}, false, cancel, &logits, &stats, cap);
+  if (!st) logits.resize(start);
+  else ++stats.batches;
+  return st;
 }
 
 Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, int32_t base_pos,
                                               std::span<float> logits_out, bool compute_logits,
-                                              const std::atomic<bool>* cancel_flag) {
+                                              const std::atomic<bool>* cancel_flag,
+                                              std::vector<std::vector<float>>* rows,
+                                              VerificationStats* verification, uint32_t cap) {
   const uint32_t batch = static_cast<uint32_t>(tokens.size());
   if (batch == 0 || batch > static_cast<uint32_t>(prefill_batch_)) {
     return Status::err(ErrorCode::InvalidArgument, "Invalid CUDA prefill batch size");
@@ -2096,12 +2115,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       }
       if (!st) return st;
     }
-    // Sync non-blocking compute stream before overwriting d_x_ from legacy default-stream HtoD
-    st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_htod(d_x_, emb_batch.data(), emb_batch.size() * sizeof(float));
-    // Pageable HtoD can return after staging. The nonblocking compute stream
-    // does not implicitly wait for the default stream's DMA.
-    if (st && is_qwen35_hybrid_) st = drv.stream_synchronize(nullptr);
+    st = upload_embeddings(emb_batch);
     if (!st) return st;
   } else {
     for (uint32_t b = 0; b < batch; ++b) {
@@ -2118,6 +2132,16 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
 
   auto launch_gemm = [&](CuDevicePtr dst, const GpuTensor& w, CuDevicePtr x_ptr,
                          uint32_t out_d, uint32_t in_d) -> Status {
+    // Match decode reductions even for packed weights.
+    if (verification) {
+      for (uint32_t i = 0; i < batch; ++i) {
+        auto status = backend_->launch_gemm_b8(dst + sizeof(float) * i * out_d, w.ptr,
+            w.dtype, w.qfmt, w.ggml_type, w.is_gguf_quant,
+            x_ptr + sizeof(float) * i * in_d, 1, out_d, in_d);
+        if (!status) return status;
+      }
+      return Status::ok();
+    }
     return backend_->launch_projection(
         dst, w.ptr, w.dtype, w.qfmt, w.ggml_type, w.is_gguf_quant, x_ptr, batch, out_d, in_d);
   };
@@ -2196,7 +2220,13 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(base_pos), batch, KV_DIM, kv_quant_q8_);
       if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, static_cast<uint32_t>(base_pos), batch, KV_DIM, kv_quant_q8_);
 
-      if (st) {
+      if (verification && !kv_quant_q8_) {
+        for (uint32_t i = 0; st && i < batch; ++i) {
+          const auto offset = sizeof(float) * i * Q_DIM;
+          st = backend_->launch_gqa_attention(d_attn_out_ + offset, d_q_ + offset,
+              gl.k_cache, gl.v_cache, d_scores_, max_seq_len_, QH, KVH, HD, base_pos + i + 1, scale);
+        }
+      } else if (st) {
         st = backend_->launch_gqa_prefill(
             d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
             static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(base_pos), batch,
@@ -2211,7 +2241,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
 
     if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, batch, H, cfg_.rms_norm_eps);
     if (gl.is_moe && moe_streamer_) {
-      if (st) st = run_moe(l, gl, batch);
+      if (st) st = run_moe(l, gl, batch, verification, cap);
     } else {
       if (st) st = launch_gemm(d_gate_, gl.gate_proj, d_xb_, INTER, H);
       if (st) st = launch_gemm(d_up_, gl.up_proj, d_xb_, INTER, H);
@@ -2222,8 +2252,9 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
     if (!st) return st;
   }
 
-  if (compute_logits) {
-    const CuDevicePtr last_x = d_x_ + static_cast<uint64_t>(batch - 1) * H * sizeof(float);
+  for (uint32_t i = rows ? 0 : batch - 1; (rows || compute_logits) && i < batch; ++i) {
+    if (rows) logits_out = rows->emplace_back(VOCAB);
+    const CuDevicePtr last_x = d_x_ + static_cast<uint64_t>(i) * H * sizeof(float);
     st = backend_->launch_rms_norm(d_xb_, last_x, final_norm_.ptr, final_norm_.dtype, 1, H, cfg_.rms_norm_eps);
     if (st) {
       st = backend_->launch_gemm_b8(
@@ -2235,7 +2266,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
     if (!st) return st;
   }
 
-  ++prefill_batches_;
+  if (!verification) ++prefill_batches_;
   seq_len_ = base_pos + static_cast<int32_t>(batch);
   return Status::ok();
 }

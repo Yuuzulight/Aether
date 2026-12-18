@@ -650,7 +650,8 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
   };
 
   int32_t generated_count = 0;
-  const bool spec_greedy = (mrope_delta == 0) && options_.enable_speculative && !hybrid_model_ &&
+  const bool spec_greedy = (mrope_delta == 0) && options_.enable_speculative &&
+                           (!hybrid_model_ || (use_cuda && config_.is_moe())) &&
                            !config_.is_qwen35_hybrid() && !engram_ && constraint == nullptr &&
                            sampling.temperature <= 0.0f && sampling.repeat_penalty == 1.0f;
 
@@ -665,21 +666,36 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
       const int32_t max_draft =
           std::min({options_.speculative_draft_tokens, remaining - 1, ctx_cap - cur_seq - 1});
       if (max_draft > 0) {
-        NgramDrafter drafter(2, 4, max_draft);
+        const bool grouped = use_cuda && config_.is_moe();
+        const int32_t limit = grouped ? std::min<int32_t>(max_draft, cuda_runner_->verification_capacity())
+                                      : max_draft;
+        NgramDrafter drafter(2, 4, limit);
         auto draft = drafter.draft(history);
         if (!draft.empty()) {
           std::vector<std::vector<float>> target_logits;
           target_logits.reserve(draft.size() + 1);
           target_logits.push_back(logits);
-          for (size_t di = 0; di < draft.size(); ++di) {
-            std::vector<float> step_logits(static_cast<size_t>(config_.vocab_size), 0.0f);
-            Status st = forward_one(draft[di], cur_seq + static_cast<int32_t>(di), step_logits);
+          if (grouped) {
+            auto st = cuda_runner_->verify_draft(draft, target_logits, res.verification,
+                options_.speculative_exact ? 0 : options_.speculative_expert_cap, cancel_flag);
             if (!st) return st;
-            target_logits.push_back(std::move(step_logits));
+          } else {
+            for (size_t di = 0; di < draft.size(); ++di) {
+              auto& row = target_logits.emplace_back(config_.vocab_size);
+              Status st = forward_one(draft[di], cur_seq + static_cast<int32_t>(di), row);
+              if (!st) return st;
+            }
           }
 
           auto ver = SpeculativeVerifier::verify_greedy(draft, target_logits);
           res.speculative_drafted += draft.size();
+          // A matching EOS terminates acceptance even if the draft continues.
+          for (size_t i = 0; i < ver.draft_hits; ++i) {
+            if (config_.is_eos(draft[i])) {
+              ver.draft_hits = i + 1;
+              break;
+            }
+          }
           res.speculative_accepted += ver.draft_hits;
 
           const int32_t rollback_len = cur_seq + static_cast<int32_t>(ver.draft_hits);

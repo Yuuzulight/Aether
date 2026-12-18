@@ -28,7 +28,18 @@
 #include "aether/server/http_server.hpp"
 #include "aether/vision/vision_encoder.hpp"
 
+#include <charconv>
+
 namespace {
+
+bool parse_expert_cap(const std::string& text, uint32_t& cap) {
+  const auto end = text.data() + text.size();
+  auto result = std::from_chars(text.data(), end, cap);
+  if (result.ec == std::errc{} && result.ptr == end) return true;
+  std::cerr << "--speculative-expert-cap requires a nonnegative integer\n";
+  return false;
+}
+
 
 std::atomic<bool> g_serve_stop{false};
 void on_serve_signal(int) { g_serve_stop.store(true, std::memory_order_release); }
@@ -64,13 +75,13 @@ void print_usage() {
             << "  aether-cli devices [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
-            << "  aether-cli serve [--model <dir>] [--vision-model <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--no-prefix-cache]\n"
+            << "  aether-cli serve [--model <dir>] [--vision-model <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--no-prefix-cache]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--logits-out <file.f32>] "
                "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda|metal|hip|vulkan] [--kv-quant none|aq8_0|aq4_0] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
                "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
                "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
-               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--speculative] [--speculative-draft 4] [--no-prefix-cache] [--json]\n";
+               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--no-prefix-cache] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -540,6 +551,11 @@ int main(int argc, char** argv) {
         scfg.engine_options.kv_quant = parse_kv_quant_flag(nv("--kv-quant"));
       } else if (arg == "--speculative") {
         scfg.engine_options.enable_speculative = true;
+      } else if (arg == "--speculative-exact") {
+        scfg.engine_options.speculative_exact = true;
+      } else if (arg == "--speculative-expert-cap") {
+        if (!parse_expert_cap(nv("--speculative-expert-cap"), scfg.engine_options.speculative_expert_cap))
+          return 1;
       } else if (arg == "--speculative-draft") {
         scfg.engine_options.speculative_draft_tokens = std::stoi(nv("--speculative-draft"));
       } else if (arg == "--no-prefix-cache") {
@@ -593,6 +609,8 @@ int main(int argc, char** argv) {
   std::string scheduler_policy = "predictive";
   std::string kv_quant_str = "none";
   bool enable_speculative = false;
+  bool speculative_exact = false;
+  uint32_t expert_cap = 0;
   int32_t speculative_draft_tokens = 4;
   bool enable_prefix_cache = true;
   std::filesystem::path vision_model_path;
@@ -636,6 +654,10 @@ int main(int argc, char** argv) {
     else if (arg == "--engram-ram-mb") engram_ram_mb = std::stoull(next_val("--engram-ram-mb"));
     else if (arg == "--engram-vram-mb") engram_vram_mb = std::stoull(next_val("--engram-vram-mb"));
     else if (arg == "--speculative") enable_speculative = true;
+    else if (arg == "--speculative-exact") speculative_exact = true;
+    else if (arg == "--speculative-expert-cap") {
+      if (!parse_expert_cap(next_val("--speculative-expert-cap"), expert_cap)) return 1;
+    }
     else if (arg == "--speculative-draft") speculative_draft_tokens = std::stoi(next_val("--speculative-draft"));
     else if (arg == "--no-prefix-cache") enable_prefix_cache = false;
     else if (arg == "--json") as_json = true;
@@ -659,6 +681,8 @@ int main(int argc, char** argv) {
   opts.scheduler_policy = scheduler_policy;
   opts.kv_quant = parse_kv_quant_flag(kv_quant_str);
   opts.enable_speculative = enable_speculative;
+  opts.speculative_exact = speculative_exact;
+  opts.speculative_expert_cap = expert_cap;
   opts.speculative_draft_tokens = std::max(1, speculative_draft_tokens);
   opts.enable_prefix_cache = enable_prefix_cache;
   opts.engram_path = engram_path;
@@ -882,6 +906,14 @@ int main(int argc, char** argv) {
                 << ",\"nvme_backed_bytes\":" << r.memory_stats.nvme_backed_bytes
                 << ",\"speculative_drafted\":" << r.speculative_drafted
                 << ",\"speculative_accepted\":" << r.speculative_accepted
+                << ",\"verification_batches\":" << r.verification.batches
+                << ",\"verification_expert_cap\":" << (speculative_exact ? 0 : expert_cap)
+                << ",\"verification_dropped_experts\":" << r.verification.dropped_experts
+                << ",\"verification_h2d\":" << r.verification.h2d
+                << ",\"verification_bytes_h2d\":" << r.verification.bytes
+                << ",\"verification_serial_h2d_estimate\":" << r.verification.serial_h2d_estimate
+                << ",\"verification_h2d_saved_estimate\":"
+                << (int64_t(r.verification.serial_h2d_estimate) - int64_t(r.verification.h2d))
                 << ",\"prefix_cache_hit_tokens\":" << r.prefix_cache_hit_tokens
                 << ",\"engram_loaded\":" << (r.engram_stats.loaded ? "true" : "false")
                 << ",\"engram_lookups\":" << r.engram_stats.lookups
