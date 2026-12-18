@@ -1,3 +1,7 @@
+#include "hybrid_cache.hpp"
+#include <iostream>
+#include <cstdlib>
+#include "test_utils.hpp"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -355,6 +359,18 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
     ASSERT_TRUE(cpu_gen.is_ok()) << cpu_gen.status().message;
     EXPECT_EQ(cpu_gen.value().generated_tokens.size(), 4u);
 
+    check_hybrid_cache(*cpu_eng.value());
+    auto disabled = cpu_opts;
+    disabled.enable_prefix_cache = false;
+    disabled.num_threads = 2;
+    auto uncached = aether::InferenceEngine::load(path, disabled);
+    ASSERT_TRUE(uncached);
+    for (int i = 0; i < 2; ++i) {
+      auto gen = uncached.value()->generate(prompt, 4, sp);
+      ASSERT_TRUE(gen);
+      EXPECT_EQ(gen.value().prefix_cache_hit_tokens, 0);
+      EXPECT_EQ(gen.value().generated_tokens, cpu_gen.value().generated_tokens);
+    }
     auto cb = aether::CudaBackend::create(0);
     if (cb.is_ok()) {
       aether::EngineOptions cuda_opts = cpu_opts;
@@ -371,6 +387,7 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
       auto gpu_gen = gpu_eng.value()->generate(prompt, 4, sp);
       ASSERT_TRUE(gpu_gen.is_ok()) << gpu_gen.status().message;
       EXPECT_EQ(gpu_gen.value().generated_tokens, cpu_gen.value().generated_tokens);
+      check_hybrid_cache(*gpu_eng.value());
     }
   }
   std::filesystem::remove(path);

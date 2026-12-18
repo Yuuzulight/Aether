@@ -303,6 +303,7 @@ Result<GenerationResult> InferenceEngine::generate(
     std::span<const int32_t> prompt_tokens, int32_t max_new_tokens, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
     const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+  const auto t_start = std::chrono::steady_clock::now();
   if (prompt_tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "generate requires non-empty prompt_tokens");
   }
@@ -332,7 +333,16 @@ Result<GenerationResult> InferenceEngine::generate(
       !use_cuda && !hybrid_model_ && cpu_kv_state_ && cpu_kv_state_->capacity() >= total_needed &&
       cpu_kv_state_->kv_quant() == options_.kv_quant;
 
+  // Keep the first prompt pinned across divergent turns. A shorter match is
+  // a miss: recurrent state cannot be rolled back to an arbitrary KV row.
+  const bool cache_hybrid = is_hybrid_q35 && !engram_ && options_.enable_prefix_cache &&
+                            (use_cuda || (hybrid_model_ && total_needed <= options_.context_limit));
   int32_t lcp = 0;
+  if (cache_hybrid && !kv_tokens_.empty() && hybrid_cuda_ == use_cuda &&
+      prompt_tokens.size() >= kv_tokens_.size() &&
+      std::equal(kv_tokens_.begin(), kv_tokens_.end(), prompt_tokens.begin())) {
+    lcp = static_cast<int32_t>(kv_tokens_.size());
+  }
   if (!hybrid_model_ && !is_hybrid_q35 && !engram_ && options_.enable_prefix_cache &&
       !kv_tokens_.empty() && prompt_tokens.size() > 1) {
     const int32_t cached_len =
@@ -349,8 +359,26 @@ Result<GenerationResult> InferenceEngine::generate(
   std::unique_ptr<SequenceState> hybrid_state;
   SequenceState* active_cpu_state = nullptr;
   if (use_cuda) {
+    if (lcp && cache_hybrid) {
+      auto restored = cuda_runner_->copy_delta_checkpoint(true);
+      if (!restored) return restored;
+    }
     if (lcp > 0) cuda_runner_->rollback_kv(lcp);
     else cuda_runner_->reset_kv();
+  } else if (cache_hybrid) {
+    if (lcp) {
+      size_t idx = 0;
+      for (size_t i = 0; i < cpu_kv_state_->num_layers(); ++i) {
+        if (auto* delta = cpu_kv_state_->delta_layer(i)) *delta = hybrid_delta_[idx++];
+      }
+      cpu_kv_state_->set_seq_len(lcp);
+    } else {
+      auto state = hybrid_model_->create_state(ctx_cap);
+      if (!state) return state.status();
+      cpu_kv_state_ = std::make_unique<SequenceState>(std::move(state.value()));
+      memory_manager_.record_ram_state(cpu_kv_state_->total_byte_size());
+    }
+    active_cpu_state = cpu_kv_state_.get();
   } else if (hybrid_model_) {
     kv_tokens_.clear();
     auto state_res = hybrid_model_->create_state(ctx_cap);
@@ -379,18 +407,42 @@ Result<GenerationResult> InferenceEngine::generate(
   Sampler sampler(sampling);
 
   const auto prompt_tail = prompt_tokens.subspan(static_cast<size_t>(lcp));
-  const auto t_start = std::chrono::steady_clock::now();
   Status st;
-  if (use_cuda) {
+  if (cache_hybrid && prompt_tail.empty()) {
+    if (cancel_flag && cancel_flag->load()) return Status::err(ErrorCode::Cancelled, "Cancelled");
+    logits = hybrid_logits_;
+  } else if (use_cuda) {
     st = cuda_runner_->forward_sequence(prompt_tail, logits, cancel_flag);
   } else if (hybrid_model_) {
-    st = hybrid_model_->forward_sequence(*backend_, prompt_tokens, *active_cpu_state, logits,
+    st = hybrid_model_->forward_sequence(*backend_, prompt_tail, *active_cpu_state, logits,
                                          scheduler_.get(), cancel_flag, engram_.get());
   } else {
     st = model_.forward_sequence(*backend_, prompt_tail, *active_cpu_state, logits, cancel_flag,
                                  nullptr, engram_.get());
   }
   if (!st) return st;
+  if (cache_hybrid && !lcp) {
+    kv_tokens_.clear();
+    hybrid_delta_.clear();
+    if (use_cuda) {
+      st = cuda_runner_->copy_delta_checkpoint(false);
+      if (!st && st.code != ErrorCode::OutOfMemory) return st;
+    } else {
+      for (size_t i = 0; i < active_cpu_state->num_layers(); ++i) {
+        if (auto* delta = active_cpu_state->delta_layer(i)) hybrid_delta_.push_back(*delta);
+      }
+    }
+    if (st) {
+      hybrid_cuda_ = use_cuda;
+      hybrid_logits_ = logits;
+      kv_tokens_ = res.prompt_tokens;
+    }
+  }
+  if (cache_hybrid && !use_cuda) {
+    uint64_t bytes = active_cpu_state->total_byte_size();
+    for (const auto& delta : hybrid_delta_) bytes += delta.byte_size();
+    memory_manager_.record_ram_state(bytes);
+  }
   const auto t_prefill_done = std::chrono::steady_clock::now();
   res.prefill_ms =
       std::chrono::duration<double, std::milli>(t_prefill_done - t_start).count();
@@ -400,7 +452,7 @@ Result<GenerationResult> InferenceEngine::generate(
 
   std::vector<int32_t> history(prompt_tokens.begin(), prompt_tokens.end());
   auto out_res = run_decode_loop(
-      std::move(res), std::move(history), std::move(logits), max_new_tokens, /*mrope_delta=*/0,
+      t_start, std::move(res), std::move(history), std::move(logits), max_new_tokens, /*mrope_delta=*/0,
       ctx_cap, use_cuda, active_cpu_state, sampling, on_token, cancel_flag, constraint);
   if (!out_res) return out_res.status();
 
@@ -413,7 +465,7 @@ Result<GenerationResult> InferenceEngine::generate(
                                          static_cast<size_t>(std::max(0, final_len)));
     full_hist.resize(keep);
     kv_tokens_ = std::move(full_hist);
-  } else {
+  } else if (!cache_hybrid) {
     kv_tokens_.clear();
   }
   cache_guard.committed = true;
@@ -424,6 +476,7 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
     const MultimodalInput& input, int32_t max_new_tokens, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
     const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+  const auto t_start = std::chrono::steady_clock::now();
   if (input.tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "generate_multimodal requires non-empty tokens");
   }
@@ -486,7 +539,6 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
   res.device_name = use_cuda ? cuda_backend_->device_info().name : backend_->device_info().name;
   std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
 
-  const auto t_start = std::chrono::steady_clock::now();
   int32_t cur_mrope = 0;
   size_t tok_i = 0;
   while (tok_i < N) {
@@ -551,13 +603,14 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
 
   const int32_t mrope_delta = cur_mrope - static_cast<int32_t>(N);
   std::vector<int32_t> history = input.tokens;
-  return run_decode_loop(std::move(res), std::move(history), std::move(logits), max_new_tokens,
+  return run_decode_loop(t_start, std::move(res), std::move(history), std::move(logits), max_new_tokens,
                          mrope_delta, ctx_cap, use_cuda, active_cpu_state, sampling, on_token,
                          cancel_flag, constraint);
 }
 
 Result<GenerationResult> InferenceEngine::run_decode_loop(
-    GenerationResult res, std::vector<int32_t> history, std::vector<float> logits,
+    std::chrono::steady_clock::time_point t_start, GenerationResult res,
+    std::vector<int32_t> history, std::vector<float> logits,
     int32_t max_new_tokens, int32_t mrope_delta, int32_t ctx_cap, bool use_cuda,
     SequenceState* active_cpu_state, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
@@ -582,9 +635,7 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
   auto emit_token = [&](int32_t tok) -> bool {
     if (res.generated_tokens.empty()) {
       const auto t_first = std::chrono::steady_clock::now();
-      res.ttft_ms =
-          res.prefill_ms +
-          std::chrono::duration<double, std::milli>(t_first - t_decode_start).count();
+      res.ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
     }
     res.generated_tokens.push_back(tok);
     history.push_back(tok);

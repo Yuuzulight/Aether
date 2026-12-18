@@ -28,7 +28,7 @@ try {
   Remove-Item Env:AETHER_SKIP_GPU_TESTS -ErrorAction SilentlyContinue
 
   Write-Host "=== [1/4] Full CTest (CUDA PTX, Batched GEMM, Q4_K/Q6_K, Vulkan SPIR-V) ==="
-  ctest --test-dir $BuildDir -C Release --output-on-failure
+  ctest -j 1 --test-dir $BuildDir -C Release --output-on-failure
   if ($LASTEXITCODE -ne 0) { throw "CTest GPU validation failed with code $LASTEXITCODE" }
 
   Write-Host "=== [2/4] Device Enumeration ==="

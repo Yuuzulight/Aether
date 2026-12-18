@@ -406,6 +406,7 @@ TEST(CudaBackendTest, ExactDecodeBlockTails) {
   EXPECT_FALSE(device.value()->launch_matvec_quant(0, 0, true, 0, 9, 31));
   EXPECT_FALSE(device.value()->launch_matvec_gguf(0, 0, 12, 0, 9, 255));
 }
+
 TEST(CudaBackendTest, QuantizedProjections) {
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
   auto device = CudaBackend::create();

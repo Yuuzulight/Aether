@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 
 #include <atomic>
 #include <cstdint>
@@ -143,7 +144,8 @@ class InferenceEngine {
 
  private:
   Result<GenerationResult> run_decode_loop(
-      GenerationResult res, std::vector<int32_t> history, std::vector<float> logits,
+      std::chrono::steady_clock::time_point t_start, GenerationResult res,
+      std::vector<int32_t> history, std::vector<float> logits,
       int32_t max_new_tokens, int32_t mrope_delta, int32_t ctx_cap, bool use_cuda,
       SequenceState* active_cpu_state, SamplingParams sampling,
       const std::function<void(int32_t, std::string_view)>& on_token,
@@ -162,6 +164,9 @@ class InferenceEngine {
   std::optional<BpeTokenizer> tokenizer_;
   std::string chat_template_raw_;
   std::vector<int32_t> kv_tokens_;
+  std::vector<float> hybrid_logits_;
+  std::vector<RecurrentDeltaLayerState> hybrid_delta_;
+  bool hybrid_cuda_ = false;
   std::unique_ptr<SequenceState> cpu_kv_state_;
   std::unique_ptr<StandaloneEngramRuntime> engram_;
   MemoryManager memory_manager_;

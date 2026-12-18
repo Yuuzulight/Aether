@@ -8,11 +8,11 @@ try {
     cmake -S . -B build -A x64
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    cmake --build build --config Release --parallel
+    cmake --build build --config Release --parallel 2
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "=== Running C++ GoogleTest Suite ==="
-    ctest --test-dir build -C Release --output-on-failure
+    ctest -j 1 --test-dir build -C Release --output-on-failure
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "=== Running Python PyTorch Parity Suite ==="
