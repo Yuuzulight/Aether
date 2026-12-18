@@ -1,3 +1,6 @@
+#include <iostream>
+#include <cstdlib>
+#include "test_utils.hpp"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -199,6 +202,45 @@ TEST(Qwen35HybridTest, MRopeAndPartialRopeMath) {
   }
 }
 
+class TraceLogits final : public aether::TokenConstraint {
+ public:
+  mutable std::vector<float> values;
+  bool is_complete() const override { return false; }
+  aether::Status accept_token(int32_t) override { return aether::Status::ok(); }
+  void mask_logits(std::span<float> row, std::span<const int32_t>) const override {
+    values.insert(values.end(), row.begin(), row.end());
+  }
+};
+
+void check_hybrid_cache(aether::InferenceEngine& engine) {
+  auto trace = [&](std::vector<int32_t> ids, int hits) {
+    TraceLogits log;
+    auto result = engine.generate(ids, 3, {}, nullptr, nullptr, &log);
+    EXPECT_TRUE(result.is_ok());
+    if (result) EXPECT_EQ(result.value().prefix_cache_hit_tokens, hits);
+    EXPECT_FALSE(log.values.empty());
+    return log.values;
+  };
+  const std::vector<int32_t> prefix{2, 1, 3, 4, 2, 3, 1, 2, 4};
+  auto left = prefix, right = prefix;
+  left.insert(left.end(), {3,4,1});
+  right.insert(right.end(), {2,1,3});
+  const auto cold_left = trace(left, 0);
+  const auto cold_right = trace(right, 0);
+  const auto cold = trace(prefix, 0);
+  EXPECT_EQ(trace(prefix, 9), cold);
+  EXPECT_EQ(trace(left, 9), cold_left);
+  EXPECT_EQ(trace(right, 9), cold_right);
+  EXPECT_EQ(trace(left, 9), cold_left);
+  trace({4,2,1}, 0);
+  EXPECT_EQ(trace(prefix, 0), cold);
+  ASSERT_TRUE(engine.forward(prefix).is_ok());
+  EXPECT_EQ(trace(prefix, 0), cold);
+  std::atomic<bool> cancelled{true};
+  EXPECT_FALSE(engine.generate(prefix, 1, {}, nullptr, &cancelled));
+  EXPECT_EQ(trace(prefix, 0), cold);
+}
+
 TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
   const auto path = std::filesystem::temp_directory_path() / "aether_synth_qwen35.gguf";
   std::filesystem::remove(path);
@@ -355,6 +397,18 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
     ASSERT_TRUE(cpu_gen.is_ok()) << cpu_gen.status().message;
     EXPECT_EQ(cpu_gen.value().generated_tokens.size(), 4u);
 
+    check_hybrid_cache(*cpu_eng.value());
+    auto disabled = cpu_opts;
+    disabled.enable_prefix_cache = false;
+    disabled.num_threads = 2;
+    auto uncached = aether::InferenceEngine::load(path, disabled);
+    ASSERT_TRUE(uncached);
+    for (int i = 0; i < 2; ++i) {
+      auto gen = uncached.value()->generate(prompt, 4, sp);
+      ASSERT_TRUE(gen);
+      EXPECT_EQ(gen.value().prefix_cache_hit_tokens, 0);
+      EXPECT_EQ(gen.value().generated_tokens, cpu_gen.value().generated_tokens);
+    }
     auto cb = aether::CudaBackend::create(0);
     if (cb.is_ok()) {
       aether::EngineOptions cuda_opts = cpu_opts;
@@ -371,9 +425,83 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
       auto gpu_gen = gpu_eng.value()->generate(prompt, 4, sp);
       ASSERT_TRUE(gpu_gen.is_ok()) << gpu_gen.status().message;
       EXPECT_EQ(gpu_gen.value().generated_tokens, cpu_gen.value().generated_tokens);
+      check_hybrid_cache(*gpu_eng.value());
     }
   }
   std::filesystem::remove(path);
 }
 
 }  // namespace
+
+TEST(Qwen35HybridTest, RealCudaChunkAndRestoreParity) {
+  using namespace aether;
+  const char* path = std::getenv("AETHER_TEST_QWEN35_Q4_K_M");
+  if (!path || aether::testing::aether_skip_gpu_tests()) GTEST_SKIP();
+  {
+    auto gpu = CudaBackend::create();
+    ASSERT_TRUE(gpu);
+    auto file = GgufFile::open(path);
+    ASSERT_TRUE(file);
+    auto cfg = ModelConfig::load_from_gguf(*file.value());
+    ASSERT_TRUE(cfg);
+    ASSERT_TRUE(cfg.value().is_qwen35_hybrid());
+    auto model = CudaModelRunner::create_from_gguf(*gpu.value(), cfg.value(), *file.value(), 64);
+    ASSERT_TRUE(model);
+    auto& runner = *model.value();
+    for (int n : {7, 8, 9, 17}) {
+      std::vector<int32_t> ids(n);
+      std::iota(ids.begin(), ids.end(), 1000);
+      std::vector<float> ref(cfg.value().vocab_size), got(ref), next(ref);
+      runner.reset_kv();
+      for (int i = 0; i < n; ++i)
+        ASSERT_TRUE(runner.forward_token_pos(ids[i], i, i, i, i, ref, i == n-1));
+      ASSERT_TRUE(runner.forward_token(2000, n, next));
+      runner.reset_kv();
+      auto before = runner.prefill_batches();
+      auto launches = gpu.value()->projection_stats().b8;
+      ASSERT_TRUE(runner.forward_sequence(ids, got));
+      EXPECT_EQ(runner.prefill_batches() - before, (n + 7) / 8);
+      const auto batched = gpu.value()->projection_stats().b8 - launches;
+      EXPECT_GT(batched, 0u);
+      std::cout << "b8 launches " << batched << std::endl;
+      auto compare = [&](const auto& expected) {
+        float err = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(got[i] - expected[i]));
+          err = std::max(err, std::abs(got[i] - expected[i]));
+        }
+        std::cout << "length " << n << " max_abs " << err << std::endl;
+        EXPECT_LT(err, 1e-3f);
+      };
+      compare(ref);
+      ASSERT_TRUE(runner.forward_token(2000, n, got));
+      compare(next);
+    }
+  }
+  EngineOptions opts;
+  opts.device = DeviceSelection::Cuda;
+  opts.context_limit = 128;
+  opts.num_threads = 2;
+  auto engine = InferenceEngine::load(path, opts);
+  ASSERT_TRUE(engine);
+  ASSERT_TRUE(engine.value()->using_cuda());
+  check_hybrid_cache(*engine.value());
+
+  // Match the benchmark's unaligned checkpoint and multi-chunk suffix.
+  std::vector<int32_t> prefix(65), suffix(11);
+  std::iota(prefix.begin(), prefix.end(), 1002);
+  std::iota(suffix.begin(), suffix.end(), 2011);
+  auto full = prefix;
+  full.insert(full.end(), suffix.begin(), suffix.end());
+  TraceLogits cold;
+  ASSERT_TRUE(engine.value()->generate(full, 3, {}, nullptr, nullptr, &cold));
+  ASSERT_EQ(cold.values.size(), 3u * engine.value()->config().vocab_size);
+  ASSERT_TRUE(engine.value()->generate(prefix, 3));
+  for (int i = 0; i < 2; ++i) {
+    TraceLogits warm;
+    auto result = engine.value()->generate(full, 3, {}, nullptr, nullptr, &warm);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result.value().prefix_cache_hit_tokens, 65);
+    EXPECT_EQ(warm.values, cold.values);
+  }
+}

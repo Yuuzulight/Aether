@@ -162,6 +162,9 @@ class InferenceEngine {
   std::optional<BpeTokenizer> tokenizer_;
   std::string chat_template_raw_;
   std::vector<int32_t> kv_tokens_;
+  std::vector<float> hybrid_logits_;
+  std::vector<RecurrentDeltaLayerState> hybrid_delta_;
+  bool hybrid_cuda_ = false;
   std::unique_ptr<SequenceState> cpu_kv_state_;
   std::unique_ptr<StandaloneEngramRuntime> engram_;
   MemoryManager memory_manager_;

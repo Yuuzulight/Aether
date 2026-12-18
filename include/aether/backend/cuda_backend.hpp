@@ -247,6 +247,10 @@ class CudaModelRunner {
                           const std::atomic<bool>* cancel_flag = nullptr);
 
  private:
+  friend class InferenceEngine;
+  Status copy_delta_checkpoint(bool restore);
+  CuDevicePtr delta_checkpoint_ = 0;
+  uint64_t checkpoint_budget_ = 0;
   uint32_t prefill_batch_ = 8;
   CudaModelRunner() = default;
   struct GpuTensor {
