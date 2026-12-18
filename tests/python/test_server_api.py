@@ -556,34 +556,39 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         parsed_c = json.loads(c_schema["choices"][0]["message"]["content"])
         assert isinstance(parsed_c["ok"], bool)
 
-        _, c_tool = _http_json(
-            f"{base}/v1/chat/completions",
-            method="POST",
-            body={
-                "messages": [{"role": "user", "content": "hello"}],
-                "tools": [{
-                    "type": "function",
-                    "function": {
-                        "name": "ping",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"n": {"type": "boolean"}},
-                            "required": ["n"],
-                            "additionalProperties": False,
-                        },
+        required_body = {
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"n": {"type": "boolean"}},
+                        "required": ["n"],
+                        "additionalProperties": False,
                     },
-                }],
-                "tool_choice": "required",
-                "max_tokens": 64,
-                "temperature": 0.0,
-            },
-            headers=auth,
-        )
-        assert c_tool["choices"][0]["finish_reason"] == "tool_calls"
-        tcs = c_tool["choices"][0]["message"]["tool_calls"]
-        assert len(tcs) >= 1 and tcs[0]["function"]["name"] == "ping"
-        assert isinstance(json.loads(tcs[0]["function"]["arguments"])["n"], bool)
-
+                },
+            }],
+            "tool_choice": "required",
+            "max_tokens": 64,
+            "temperature": 0.0,
+        }
+        url = f"{base}/v1/chat/completions"
+        named = {"type": "function", "function": {"name": "ping"}}
+        for mode in ("required", named):
+            request = dict(required_body, tool_choice=mode)
+            _, response = _http_json(url, "POST", request, auth)
+            assert response["choices"][0]["finish_reason"] == "tool_calls"
+            fn = response["choices"][0]["message"]["tool_calls"][0]["function"]
+            assert fn["name"] == "ping" and isinstance(json.loads(fn["arguments"])["n"], bool)
+            events = _strict_sse(url, dict(request, stream=True), auth)
+            assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+            deltas = [e["choices"][0]["delta"] for e in events]
+            assert not any(d.get("content", "").strip() for d in deltas)
+            calls = [c for d in deltas for c in d.get("tool_calls", [])]
+            assert len(calls) == 1 and calls[0]["function"]["name"] == "ping"
+            assert isinstance(json.loads(calls[0]["function"]["arguments"])["n"], bool)
         _, unl = _http_json(f"{base}/aether/unload", method="POST", body={}, headers=auth)
         assert unl["status"] == "unloaded"
 
@@ -696,5 +701,68 @@ def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int,
             with pytest.raises(urllib.error.HTTPError) as exc:
                 urllib.request.urlopen(req, timeout=5)
             assert exc.value.code == 400
+    finally:
+        _stop_server(proc)
+
+@pytest.mark.parametrize("pieces,count", [
+    ([b"<thi", b"nk>plan</think><tool_", b'call>{"name":"ping","arg',
+      b'uments":{"n":true}}</tool_', b"call>"], 1),
+    ([b"<think>plan</think><tool_call>", b'{"name":"ping","arguments":{"n":true}}',
+      b'</tool_call><tool_call>{"arguments":"{}",', b'"name":"pong"}</tool_call>'], 2),
+    ([b"<think>plan</think><tool_call>bad</tool_call>", b'<tool_call>{"name":"ping"'], 0),
+])
+def test_function_tools_loopback(tmp_path, pieces, count):
+    model = tmp_path / "calls"
+    _write_mini_model(model, pieces=pieces)
+    port = _pick_free_port()
+    base = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen([str(_find_cli()), "serve", "--model", str(model), "--device", "cpu",
+                             "--host", "127.0.0.1", "--ctx", "1024", "--port", str(port)])
+    try:
+        _wait_ready(base, proc)
+        url = base + "/v1/chat/completions"
+        tools = [{"type": "function", "function": {"name": name, "description": "Test",
+                  "parameters": {"type": "object"}}} for name in ("ping", "pong")]
+        body = {"messages": [{"role": "user", "content": "hello"}], "tools": tools,
+                "temperature": 0, "max_tokens": 12}
+        for mode in ("auto", "none"):
+            expected = count if mode == "auto" else 0
+            request = dict(body, tool_choice=mode)
+            _, plain = _http_json(url, "POST", request)
+            choice = plain["choices"][0]
+            message = choice["message"]
+            events = _strict_sse(url, dict(request, stream=True), {})
+            deltas = [e["choices"][0]["delta"] for e in events]
+            finish = "tool_calls" if expected else "stop"
+            assert choice["finish_reason"] == events[-1]["choices"][0]["finish_reason"] == finish
+            assert not message["content"] and not any(d.get("content") for d in deltas)
+            assert message["reasoning_content"] == "".join(d.get("reasoning_content", "")
+                                                            for d in deltas) == "plan"
+            calls = message.get("tool_calls", [])
+            streamed = [c for d in deltas for c in d.get("tool_calls", [])]
+            assert len(calls) == len(streamed) == expected
+            assert len({c["id"] for c in calls}) == expected
+            for i, call in enumerate(calls):
+                assert streamed[i]["index"] == i
+                for item in (call, streamed[i]):
+                    assert item["type"] == "function" and item["id"].startswith("call_")
+                    assert item["function"]["name"] == ("ping", "pong")[i]
+                    assert json.loads(item["function"]["arguments"]) == ({"n": True}, {})[i]
+            if calls:
+                results = [{"role": "tool", "tool_call_id": c["id"],
+                            "name": c["function"]["name"], "content": "done"} for c in calls]
+                history = body["messages"] + [message] + results
+                assert _http_json(url, "POST", dict(body, messages=history))[0] == 200
+        if count == 1:
+            for bad in ({"tools": {}}, {"tools": [tools[0]] * 2}, {"tools": [{"type": "bad"}]},
+                        {"tools": [{"type": "function", "function": {"name": "x", "parameters": []}}]},
+                        {"tool_choice": "unknown"}, {"tool_choice": "required", "tools": []},
+                        {"tool_choice": {"type": "function", "function": {"name": "missing"}}},
+                        {"messages": [{"role": "tool", "tool_call_id": "unknown", "content": "x"}]},
+                        {"messages": [{"role": "assistant", "tool_calls": [{}]}]}):
+                with pytest.raises(urllib.error.HTTPError) as err:
+                    _http_json(url, "POST", dict(body, **bad))
+                assert err.value.code == 400
+                assert json.load(err.value)["error"]["type"] == "invalid_request_error"
     finally:
         _stop_server(proc)

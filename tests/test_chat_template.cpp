@@ -1,10 +1,32 @@
 #include <gtest/gtest.h>
 
 #include "aether/server/chat_template.hpp"
+#include "aether/server/http_server.hpp"
 
 namespace {
 
 using namespace aether;
+
+TEST(ChatTemplateTest, ParsesCallsOutsideReasoningAndEscapedArguments) {
+  for (auto arch : {"qwen3", "qwen3_5"})
+    EXPECT_EQ(detect_chat_template("", arch), ChatTemplateFamily::ChatML);
+  auto out = parse_assistant_output(
+      R"(a<think><tool_call>secret</tool_call></think><tool_call>{"arguments":{"x":"</tool_call>"},"name":"one"}</tool_call>)"
+      R"(<tool_call>{"name":"two","arguments":"{}"}</tool_call>b)");
+  EXPECT_EQ(out.content, "ab");
+  EXPECT_EQ(out.reasoning_content, "<tool_call>secret</tool_call>");
+  ASSERT_EQ(out.tool_calls.size(), 2u);
+  EXPECT_NE(out.tool_calls[0].id, out.tool_calls[1].id);
+  EXPECT_EQ(out.tool_calls[0].arguments_json, R"({"x":"</tool_call>"})");
+  EXPECT_EQ(out.tool_calls[1].arguments_json, "{}");
+}
+
+TEST(ChatTemplateTest, DiscardsBrokenPayloads) {
+  auto out = parse_assistant_output(
+      R"(safe<tool_call>{"name":"one","arguments":[]}</tool_call><tool_call>bad</tool_call>!<tool_call>{"name":)");
+  EXPECT_EQ(out.content, "safe!");
+  EXPECT_TRUE(out.tool_calls.empty());
+}
 
 TEST(ChatTemplateTest, DetectsAllSixFamiliesFromJinjaAndFallback) {
   EXPECT_EQ(detect_chat_template("...<|start_header_id|>...", ""), ChatTemplateFamily::Llama3);

@@ -154,7 +154,7 @@ std::string serialize_json_compact(const JsonValue& v) {
   if (v.is_int()) return std::to_string(v.as_int());
   if (v.is_double()) {
     std::ostringstream oss;
-    oss << v.as_double();
+    oss << std::setprecision(17) << v.as_double();
     return oss.str();
   }
   if (v.is_string()) return json_escape(v.as_string());
@@ -182,27 +182,118 @@ std::string serialize_json_compact(const JsonValue& v) {
   return "null";
 }
 
-std::string format_tools_instruction(const JsonArray& tools) {
-  if (tools.empty()) return {};
-  std::ostringstream oss;
-  oss << "You have access to the following tools. To call a tool, emit "
-      << "<tool_call>{\"name\":\"<name>\",\"arguments\":{...}}</tool_call>.\nTools:\n";
-  for (const auto& t : tools) {
-    if (!t.is_object()) continue;
-    const JsonValue* fn = t.get("function");
-    if (!fn || !fn->is_object()) fn = &t;
-    const JsonValue* name = fn->get("name");
-    const JsonValue* desc = fn->get("description");
-    if (name && name->is_string()) {
-      oss << "- " << name->as_string();
-      if (desc && desc->is_string() && !desc->as_string().empty()) {
-        oss << ": " << desc->as_string();
-      }
-      oss << "\n";
-    }
-  }
-  return oss.str();
+std::string field(const JsonValue& obj, std::string_view key) {
+  const auto* v = obj.get(key);
+  return v ? v->as_string() : "";
 }
+
+bool valid_name(const std::string& name) {
+  return !name.empty() && name.size() <= 64 &&
+         name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+             std::string::npos;
+}
+
+struct ToolPolicy {
+  std::map<std::string, const JsonValue*> functions;
+  bool required = false;
+  std::string forced;
+  std::string instruction;
+
+  bool allows(const std::string& name) const {
+    return functions.contains(name) && (forced.empty() || name == forced);
+  }
+
+  std::string configure(const JsonValue& request) {
+    if (auto* tools = request.get("tools")) {
+      if (!tools->is_array()) return "tools must be an array";
+      for (const auto& tool : tools->as_array()) {
+        auto* fn = tool.get("function");
+        if (field(tool, "type") != "function" || !fn || !valid_name(field(*fn, "name")))
+          return "Expected a function tool with a valid name";
+        if (!functions.emplace(field(*fn, "name"), fn).second) return "Duplicate function name";
+        if (auto* d = fn->get("description"); d && !d->is_string()) return "Invalid description";
+        if (auto* p = fn->get("parameters"); p &&
+            (!p->is_object() || (p->get("type") && field(*p, "type") != "object") ||
+             (p->get("properties") && !p->get("properties")->is_object())))
+          return "parameters must be an object schema";
+      }
+    }
+    if (auto* choice = request.get("tool_choice")) {
+      if (choice->as_string() == "none") {
+        functions.clear();
+        instruction = "Do not call tools.";
+        return {};
+      }
+      if (choice->as_string() == "required") {
+        required = true;
+      } else if (choice->as_string() != "auto") {
+        auto* fn = choice->get("function");
+        if (field(*choice, "type") != "function" || !fn ||
+            !functions.contains(field(*fn, "name"))) return "Invalid or unknown tool_choice";
+        forced = field(*fn, "name");
+        required = true;
+      }
+    }
+    if (required && functions.empty()) return "tool_choice requires tools";
+    if (functions.empty()) return {};
+    instruction = "# Tools\n<tools>\n";
+    for (const auto& [name, fn] : functions)
+      if (allows(name))
+        instruction += "{\"type\":\"function\",\"function\":" + serialize_json_compact(*fn) + "}\n";
+    instruction += "</tools>\n";
+    if (required) {
+      instruction += forced.empty() ? "Call one listed function" : "Call " + forced;
+      instruction += " using only JSON: {\"name\":\"...\",\"arguments\":{}}";
+    } else {
+      instruction += "For each optional call emit <tool_call>{\"name\":\"...\",\"arguments\":{}}</tool_call>";
+    }
+    return {};
+  }
+};
+
+struct ToolHistory {
+  std::map<std::string, std::string> pending;
+
+  std::string append(const JsonValue& m, std::string role, std::string content,
+                     std::vector<ChatMessage>& messages) {
+    auto* calls = m.get("tool_calls");
+    auto* body = m.get("content");
+    if (role != "tool" && (!pending.empty() || m.get("tool_call_id")))
+      return "Expected tool results after assistant calls";
+    if (calls) {
+      if (role != "assistant" || calls->as_array().empty() ||
+          (body && !body->is_null() && !body->is_string() && !body->is_array()))
+        return "Invalid assistant tool_calls";
+      for (const auto& call : calls->as_array()) {
+        auto* fn = call.get("function");
+        auto id = field(call, "id");
+        if (!fn || field(call, "type") != "function" || trim_ascii(id).empty() ||
+            !valid_name(field(*fn, "name")) || !pending.emplace(id, field(*fn, "name")).second)
+          return "Invalid assistant function call";
+        auto args = parse_json(field(*fn, "arguments"));
+        if (!args || !args.value().is_object()) return "Expected JSON object string in arguments";
+        if (!content.empty()) content += "\n";
+        content += "<tool_call>\n{\"id\":" + json_escape(id) + ",\"name\":" +
+                   json_escape(field(*fn, "name")) + ",\"arguments\":" +
+                   serialize_json_compact(args.value()) + "}\n</tool_call>";
+      }
+    } else if (role == "tool") {
+      auto id = field(m, "tool_call_id");
+      auto it = pending.find(id);
+      if (it == pending.end() || (m.get("name") && field(m, "name") != it->second) ||
+          !body || (!body->is_string() && !body->is_array())) return "Invalid tool result";
+      for (const auto& part : body->as_array())
+        if (field(part, "type") != "text" || !part.get("text") || !part.get("text")->is_string())
+          return "Expected tool result text";
+      content = "<tool_response>\n{\"tool_call_id\":" + json_escape(id) + ",\"name\":" +
+                json_escape(it->second) + ",\"content\":" + json_escape(content) + "}\n</tool_response>";
+      pending.erase(it);
+      role = "user";
+    }
+    messages.push_back({std::move(role), std::move(content)});
+    return {};
+  }
+};
 
 int64_t unix_timestamp_now() {
   return std::chrono::duration_cast<std::chrono::seconds>(
@@ -261,111 +352,119 @@ std::string consume_utf8(std::string_view& input, bool final) {
 
 // Stop matching happens on raw bytes first. This parser receives only bytes
 // cleared for output, so a stop prefix may split a tag at any position.
-class ReasoningStream {
+class AssistantStream {
  public:
-  template <class Emit>
-  void feed(std::string_view bytes, bool final, Emit emit) {
+  explicit AssistantStream(const ToolPolicy* policy = nullptr) : policy_(policy) {}
+
+  template <class Emit, class Call>
+  void feed(std::string_view bytes, bool final, Emit emit, Call call) {
     buffer_.append(bytes);
     std::string_view rest(buffer_);
+    constexpr std::string_view open = "<tool_call>", close = "</tool_call>";
     while (!rest.empty()) {
+      if (in_call_) {
+        // Scan once across token boundaries. A closing tag inside a JSON string is data.
+        while (cursor_ < rest.size()) {
+          char c = rest[cursor_];
+          if (!quoted_ && c == '<' && !bare_) {
+            auto tail = rest.substr(cursor_);
+            if (tail.starts_with(close)) {
+              accept(rest.substr(0, cursor_), call);
+              rest.remove_prefix(cursor_ + close.size());
+              cursor_ = 0;
+              in_call_ = false;
+              break;
+            }
+            if (close.starts_with(tail)) break;
+          }
+          if (escaped_) escaped_ = false;
+          else if (quoted_ && c == '\\') escaped_ = true;
+          else if (c == '"') quoted_ = !quoted_;
+          ++cursor_;
+        }
+        if (!in_call_) continue;
+        break;
+      }
       const std::string_view marker = thinking_ ? "</think>" : "<think>";
-      const auto pos = rest.find(marker);
-      if (pos != std::string_view::npos) {
+      auto pos = rest.find(marker);
+      const auto tool = thinking_ ? rest.npos : rest.find(open);
+      const auto raw = !thinking_ && policy_ && policy_->required ? rest.find('{') : rest.npos;
+      pos = std::min({pos, tool, raw});
+      if (pos != rest.npos) {
         auto before = rest.substr(0, pos);
         emit(consume_utf8(before, true), thinking_);
-        rest.remove_prefix(pos + marker.size());
-        thinking_ = !thinking_;
+        if (pos == tool || pos == raw) {
+          in_call_ = true;
+          bare_ = pos == raw;
+          rest.remove_prefix(pos + (bare_ ? 0 : open.size()));
+        } else {
+          rest.remove_prefix(pos + marker.size());
+          thinking_ = !thinking_;
+        }
         continue;
       }
-      size_t hold = final ? 0 : std::min(rest.size(), marker.size() - 1);
-      while (hold && !rest.ends_with(marker.substr(0, hold))) --hold;
+      size_t hold = std::min(rest.size(), open.size() - 1);
+      while (hold && !marker.starts_with(rest.substr(rest.size() - hold)) &&
+             (thinking_ || !open.starts_with(rest.substr(rest.size() - hold)))) --hold;
+      if (final && (hold < 3 || thinking_ || !open.starts_with(rest.substr(rest.size() - hold))))
+        hold = 0;
       auto ready = rest.substr(0, rest.size() - hold);
       emit(consume_utf8(ready, final || hold != 0), thinking_);
       rest.remove_prefix(rest.size() - hold - ready.size());
       break;
     }
-    buffer_.erase(0, buffer_.size() - rest.size());
+    if (final && in_call_ && bare_) accept(rest, call);
+    buffer_.erase(0, final ? buffer_.size() : buffer_.size() - rest.size());
   }
 
+  size_t count() const { return count_; }
+
  private:
-  bool thinking_ = false;
+  template <class Call>
+  void accept(std::string_view payload, Call call) {
+    auto parsed = parse_json(consume_utf8(payload, true));
+    if (!parsed) return;
+    auto name = field(parsed.value(), "name");
+    auto* args = parsed.value().get("arguments");
+    if (!valid_name(name) || !args || (policy_ && !policy_->allows(name))) return;
+    std::string arguments;
+    if (args->is_string()) {
+      auto decoded = parse_json(args->as_string());
+      if (!decoded || !decoded.value().is_object()) return;
+      arguments = serialize_json_compact(decoded.value());
+    } else if (args->is_object()) {
+      arguments = serialize_json_compact(*args);
+    } else return;
+    const auto index = count_++;
+    call(ParsedAssistantOutput::ToolCall{"call_aether_" + std::to_string(next_id++), name, arguments},
+         index);
+  }
+
+  inline static std::atomic<uint64_t> next_id{0};
+  const ToolPolicy* policy_;
+  bool thinking_ = false, in_call_ = false, bare_ = false, quoted_ = false, escaped_ = false;
+  size_t cursor_ = 0, count_ = 0;
   std::string buffer_;
 };
 
-ParsedAssistantOutput parse_assistant_output(std::string_view raw_text) {
+static ParsedAssistantOutput collect_output(std::string_view text, const ToolPolicy* policy) {
   ParsedAssistantOutput out;
-  std::string text = consume_utf8(raw_text, true);
-
-  // 1. Extract <think>...</think> reasoning span(s).
-  size_t pos = 0;
-  std::string without_think;
-  while (pos < text.size()) {
-    const size_t open = text.find("<think>", pos);
-    if (open == std::string::npos) {
-      without_think.append(text, pos, text.size() - pos);
-      break;
-    }
-    without_think.append(text, pos, open - pos);
-    const size_t content_start = open + 7;
-    const size_t close = text.find("</think>", content_start);
-    if (close == std::string::npos) {
-      out.reasoning_content.append(text, content_start, text.size() - content_start);
-      pos = text.size();
-      break;
-    }
-    if (!out.reasoning_content.empty()) out.reasoning_content.push_back('\n');
-    out.reasoning_content.append(text, content_start, close - content_start);
-    pos = close + 8;
-  }
-
-  // 2. Extract <tool_call>{...}</tool_call> spans.
-  pos = 0;
-  std::string final_content;
-  int call_idx = 0;
-  while (pos < without_think.size()) {
-    const size_t open = without_think.find("<tool_call>", pos);
-    if (open == std::string::npos) {
-      final_content.append(without_think, pos, without_think.size() - pos);
-      break;
-    }
-    final_content.append(without_think, pos, open - pos);
-    const size_t body_start = open + 11;
-    const size_t close = without_think.find("</tool_call>", body_start);
-    if (close == std::string::npos) {
-      final_content.append(without_think, open, without_think.size() - open);
-      break;
-    }
-    const std::string payload = trim_ascii(std::string_view(without_think).substr(body_start, close - body_start));
-    auto parsed = parse_json(payload);
-    if (parsed && parsed.value().is_object()) {
-      const JsonValue* name_v = parsed.value().get("name");
-      const JsonValue* args_v = parsed.value().get("arguments");
-      if (name_v && name_v->is_string()) {
-        ParsedAssistantOutput::ToolCall tc;
-        tc.id = "call_aether_" + std::to_string(call_idx++);
-        tc.name = name_v->as_string();
-        if (args_v && args_v->is_string()) {
-          tc.arguments_json = args_v->as_string();
-        } else {
-          // Preserve raw JSON object substring for arguments if present cleanly
-          const size_t ak = payload.find("\"arguments\"");
-          const size_t ob = (ak != std::string::npos) ? payload.find('{', ak) : std::string::npos;
-          const size_t oe = (ob != std::string::npos) ? payload.rfind('}') : std::string::npos;
-          if (ob != std::string::npos && oe != std::string::npos && oe > ob) {
-            tc.arguments_json = payload.substr(ob, oe - ob + 1);
-          } else {
-            tc.arguments_json = "{}";
-          }
-        }
-        out.tool_calls.push_back(std::move(tc));
-      }
-    }
-    pos = close + 12;
-  }
-
+  AssistantStream parser(policy);
+  parser.feed(text, true, [&](std::string_view piece, bool thinking) {
+    (thinking ? out.reasoning_content : out.content).append(piece);
+  }, [&](auto call, size_t) { out.tool_calls.push_back(std::move(call)); });
   out.reasoning_content = trim_ascii(out.reasoning_content);
-  out.content = trim_ascii(final_content);
+  out.content = trim_ascii(out.content);
   return out;
+}
+
+ParsedAssistantOutput parse_assistant_output(std::string_view raw_text) {
+  return collect_output(raw_text, nullptr);
+}
+
+static std::string call_json(const ParsedAssistantOutput::ToolCall& call) {
+  return "\"id\":" + json_escape(call.id) + ",\"type\":\"function\",\"function\":{\"name\":" +
+         json_escape(call.name) + ",\"arguments\":" + json_escape(call.arguments_json) + "}";
 }
 
 HttpServer::HttpServer(ServerConfig config) : config_(std::move(config)) {}
@@ -1184,34 +1283,13 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       }
     }
 
-    std::string extra_system;
-    const JsonValue* tools_v = j.get("tools");
-    const bool has_tools_array = (tools_v && tools_v->is_array() && !tools_v->as_array().empty());
-    bool tool_required = false;
-    std::string forced_tool_name;
-    if (has_tools_array) {
-      if (const auto* tc_v = j.get("tool_choice")) {
-        if (tc_v->is_string() && tc_v->as_string() == "required") {
-          tool_required = true;
-        } else if (tc_v->is_object()) {
-          const auto* fn_v = tc_v->get("function");
-          const auto* nm_v = fn_v ? fn_v->get("name") : nullptr;
-          if (nm_v && nm_v->is_string() && !nm_v->as_string().empty()) {
-            tool_required = true;
-            forced_tool_name = nm_v->as_string();
-          }
-        }
-      }
-      if (tool_required) {
-        extra_system += "You must call one of the following tools by replying strictly with a single JSON object matching "
-                        "{\"name\":\"<tool_name>\",\"arguments\":{...}}:\n";
-        for (const auto& t : tools_v->as_array()) {
-          extra_system += "- " + serialize_json_compact(t) + "\n";
-        }
-      } else {
-        extra_system += format_tools_instruction(tools_v->as_array());
-      }
-    }
+    ToolPolicy policy;
+    auto reject = [&](const std::string& error) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", error);
+      close_guard();
+    };
+    if (auto error = policy.configure(j); !error.empty()) return reject(error);
+    std::string extra_system = policy.instruction;
     bool json_mode = false;
     bool json_schema_mode = false;
     const JsonValue* schema_v = nullptr;
@@ -1231,6 +1309,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       }
     }
 
+    if (policy.required && json_mode) return reject("Conflicting response_format and tool_choice");
     std::lock_guard<std::mutex> lk(engine_mu_);
     if (!engine_ || !engine_->has_tokenizer()) {
       send_json_error(sock, 503, "Service Unavailable", "server_error",
@@ -1257,22 +1336,16 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         return;
       }
       active_constraint = std::move(cres.value());
-    } else if (tool_required && has_tools_array) {
+    } else if (policy.required) {
       std::vector<std::string> allowed_names;
       std::string matched_params_json = "{\"type\":\"object\"}";
-      for (const auto& t : tools_v->as_array()) {
-        if (!t.is_object()) continue;
-        const auto* fn = t.get("function");
-        const JsonValue& fobj = (fn && fn->is_object()) ? *fn : t;
-        const auto* nm = fobj.get("name");
-        if (!nm || !nm->is_string()) continue;
-        if (!forced_tool_name.empty() && nm->as_string() != forced_tool_name) continue;
-        allowed_names.push_back(nm->as_string());
-        if (const auto* params = fobj.get("parameters"); params && params->is_object()) {
-          if (allowed_names.size() == 1) matched_params_json = serialize_json_compact(*params);
-          else matched_params_json = "{\"type\":\"object\"}";
-        }
+      for (const auto& [name, fn] : policy.functions) {
+        if (!policy.allows(name)) continue;
+        allowed_names.push_back(name);
+        if (auto* params = fn->get("parameters"); params && params->get("type"))
+          matched_params_json = serialize_json_compact(*params);
       }
+      if (allowed_names.size() > 1) matched_params_json = "{\"type\":\"object\"}";
       if (!allowed_names.empty()) {
         std::ostringstream ss;
         ss << "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"enum\":[";
@@ -1283,11 +1356,13 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         ss << "]},\"arguments\":" << matched_params_json
            << "},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false}";
         auto parsed_schema = parse_json(ss.str());
-        if (parsed_schema) {
+        if (!parsed_schema) return reject("Invalid tool schema");
+        {
           synthesized_tool_schema = std::move(parsed_schema.value());
           auto cres =
               JsonConstraint::from_json_schema(engine_->tokenizer(), *synthesized_tool_schema);
-          if (cres) active_constraint = std::move(cres.value());
+          if (!cres) return reject(cres.status().message);
+          active_constraint = std::move(cres.value());
         }
       }
     }
@@ -1306,8 +1381,9 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     if (!extra_system.empty()) {
       chat_msgs.push_back(ChatMessage{"system", extra_system});
     }
+    ToolHistory history;
     for (const auto& m : msgs_v->as_array()) {
-      if (!m.is_object()) continue;
+      if (!m.is_object()) return reject("Invalid message");
       const auto* rv = m.get("role");
       const std::string role = (rv && rv->is_string()) ? rv->as_string() : "user";
       auto cres = extract_message_text_multimodal(m, vision_, use_vit_embeds, &attached_visions);
@@ -1316,8 +1392,10 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         close_guard();
         return;
       }
-      chat_msgs.push_back(ChatMessage{role, std::move(cres.value())});
+      if (auto error = history.append(m, role, std::move(cres.value()), chat_msgs); !error.empty())
+        return reject(error);
     }
+    if (!history.pending.empty()) return reject("Missing tool results");
     const std::string prompt_str = format_chat_prompt(chat_template_family_, chat_msgs, true);
 
     auto enc_res = engine_->tokenizer().encode(prompt_str);
@@ -1408,25 +1486,30 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
 
       bool disconnected = false;
       bool stop_hit = false;
-      ReasoningStream reasoning;
+      AssistantStream parser(&policy);
       std::string pending;
       int32_t emitted_tokens = 0;
 
-      auto emit = [&](std::string_view piece_str, bool in_think) {
+      auto send_delta = [&](const std::string& fields) {
         if (disconnected) return;
-        if (piece_str.empty()) return;
-
         std::ostringstream chunk;
         chunk << "data: {\"id\":" << json_escape(req_id)
               << ",\"object\":\"chat.completion.chunk\",\"created\":" << created_ts
               << ",\"model\":" << json_escape(model_name)
-              << ",\"choices\":[{\"index\":0,\"delta\":{\""
-              << (in_think ? "reasoning_content" : "content") << "\":" << json_escape(piece_str)
+              << ",\"choices\":[{\"index\":0,\"delta\":{" << fields
               << "},\"finish_reason\":null}]}\n\n";
         if (!send_all(sock, chunk.str())) {
           disconnected = true;
           cancel_flag.store(true, std::memory_order_release);
         }
+      };
+
+      auto emit = [&](std::string_view piece, bool thinking) {
+        if (!piece.empty())
+          send_delta(std::string(thinking ? "\"reasoning_content\":" : "\"content\":") + json_escape(piece));
+      };
+      auto emit_call = [&](const auto& call, size_t index) {
+        send_delta("\"tool_calls\":[{\"index\":" + std::to_string(index) + "," + call_json(call) + "}]");
       };
 
       auto on_tok = [&](int32_t tok, std::string_view piece) {
@@ -1449,12 +1532,12 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         if (cut != std::string::npos) {
           stop_hit = true;
           cancel_flag.store(true, std::memory_order_release);
-          reasoning.feed(std::string_view(pending).substr(0, cut), true, emit);
+          parser.feed(std::string_view(pending).substr(0, cut), true, emit, emit_call);
           pending.clear();
           return;
         }
         const size_t ready = pending.size() - hold;
-        reasoning.feed(std::string_view(pending).substr(0, ready), false, emit);
+        parser.feed(std::string_view(pending).substr(0, ready), false, emit, emit_call);
         pending.erase(0, ready);
       };
 
@@ -1464,7 +1547,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
                                              active_constraint.get())
               : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
                                   active_constraint.get());
-      if (gen_res && !disconnected && !stop_hit) reasoning.feed(pending, true, emit);
+      if (gen_res && !disconnected && !stop_hit) parser.feed(pending, true, emit, emit_call);
       clear_cancel();
 
       if (disconnected) {
@@ -1488,6 +1571,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         finish_reason = "length";
       }
 
+      if (parser.count()) finish_reason = "tool_calls";
       const size_t completion_tok_n =
           gen_res ? gen_res.value().generated_tokens.size() : static_cast<size_t>(emitted_tokens);
       const double prefill_ms = gen_res ? gen_res.value().prefill_ms : 0.0;
@@ -1558,24 +1642,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       if (cut != std::string::npos) raw_output.resize(cut);
     }
 
-    ParsedAssistantOutput parsed = parse_assistant_output(raw_output);
-    if (tool_required && parsed.tool_calls.empty()) {
-      auto pj = parse_json(trim_ascii(raw_output));
-      if (pj && pj.value().is_object()) {
-        const JsonValue* nm = pj.value().get("name");
-        const JsonValue* args = pj.value().get("arguments");
-        if (nm && nm->is_string()) {
-          ParsedAssistantOutput::ToolCall tc;
-          tc.id = "call_aether_0";
-          tc.name = nm->as_string();
-          if (args && args->is_string()) tc.arguments_json = args->as_string();
-          else if (args) tc.arguments_json = serialize_json_compact(*args);
-          else tc.arguments_json = "{}";
-          parsed.tool_calls.push_back(std::move(tc));
-          parsed.content.clear();
-        }
-      }
-    }
+    auto parsed = collect_output(raw_output, &policy);
     const bool has_tools = !parsed.tool_calls.empty();
     const char* finish_reason = has_tools ? "tool_calls" : "stop";
     const bool constraint_closed = (active_constraint != nullptr && active_constraint->is_closed());
@@ -1612,10 +1679,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       resp << ",\"tool_calls\":[";
       for (size_t i = 0; i < parsed.tool_calls.size(); ++i) {
         if (i > 0) resp << ",";
-        resp << "{\"id\":" << json_escape(parsed.tool_calls[i].id)
-             << ",\"type\":\"function\",\"function\":{\"name\":"
-             << json_escape(parsed.tool_calls[i].name) << ",\"arguments\":"
-             << json_escape(parsed.tool_calls[i].arguments_json) << "}}";
+        resp << "{" << call_json(parsed.tool_calls[i]) << "}";
       }
       resp << "]";
     }
