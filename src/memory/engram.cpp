@@ -27,8 +27,8 @@ std::string normalize_token_for_engram(std::string_view raw) {
   bool last_space = false;
   while (i < raw.size()) {
     const uint8_t c0 = static_cast<uint8_t>(raw[i]);
-    // GPT-2 BPE byte markers: U+0120 ('Ġ' = C4 A0 -> space), U+010A ('Ċ' = C4 8A -> space),
-    // U+0109 ('ĉ' = C4 89 -> space)
+    // GPT-2 BPE byte markers: U+0120 ('Ä ' = C4 A0 -> space), U+010A ('ÄŠ' = C4 8A -> space),
+    // U+0109 ('Ä‰' = C4 89 -> space)
     if (c0 == 0xC4u && i + 1 < raw.size()) {
       const uint8_t c1 = static_cast<uint8_t>(raw[i + 1]);
       if (c1 == 0xA0u || c1 == 0x8Au || c1 == 0x89u) {
@@ -951,6 +951,9 @@ Status StandaloneEngramRuntime::apply_layer_cuda(CudaBackend& backend, int32_t l
   drv.set_current_context(backend.context());
   st = drv.stream_synchronize(backend.stream());
   if (st) st = drv.memcpy_htod(d_e_, features.data(), features.size_bytes());
+  // Pageable uploads can return after staging. The nonblocking projection
+  // stream needs the completed feature rows, including for single-token steps.
+  if (st) st = drv.stream_synchronize(nullptr);
   auto project = [&](CuDevicePtr out, CuDevicePtr w, DType dtype) {
     if (batch == 1) return backend.launch_matvec(out, w, dtype, d_e_, H, E);
     return backend.launch_projection(out, w, dtype, QuantFormat::None, 0, false, d_e_, batch, H, E);

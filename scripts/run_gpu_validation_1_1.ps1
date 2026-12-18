@@ -7,11 +7,13 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 $ModelPath = (Resolve-Path -LiteralPath $ModelPath).Path
+$clOptions = $env:CL
 $skip = $env:AETHER_SKIP_GPU_TESTS
 $batch = $env:AETHER_CUDA_PREFILL_BATCH
 $dot = $env:AETHER_CUDA_DP4A
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
+  $env:CL = "$clOptions /MP1"
   $env:AETHER_SKIP_GPU_TESTS = $null
   $env:AETHER_CUDA_PREFILL_BATCH = "8"
   $env:AETHER_CUDA_DP4A = "0"
@@ -19,15 +21,15 @@ try {
   Write-Host $dir
   cmake -S . -B $BuildDir -DCMAKE_BUILD_TYPE=Release | Tee-Object "$dir/configure.log"
   if ($LASTEXITCODE) { throw "Configure failed" }
-  cmake --build $BuildDir --config Release --parallel 6 | Tee-Object "$dir/build.log"
+  cmake --build $BuildDir --config Release --parallel 2 | Tee-Object "$dir/build.log"
   if ($LASTEXITCODE) { throw "Build failed" }
   $cli = Join-Path $BuildDir "Release/aether-cli.exe"
-  $log = ctest --test-dir $BuildDir -C Release -V --no-tests=error
+  $log = ctest --test-dir $BuildDir -C Release -j 1 -V --no-tests=error
   $code = $LASTEXITCODE
   $log | Set-Content "$dir/ctest.log"
   if ($code -or ($log -cmatch 'SKIPPED|Not Run(?! \(Disabled\))')) { throw "CTest failed or skipped tests" }
   $passed = @($log -match '\[       OK \]')
-  if ($passed.Count -lt 69 -or ($log -cmatch 'Not Run' | Where-Object { $_ -notmatch 'CudaBackendTest\.Projection(Profile|Timing) ' })) {
+  if ($passed.Count -lt 71 -or ($log -cmatch 'Not Run' | Where-Object { $_ -notmatch 'CudaBackendTest\.Projection(Profile|Timing) ' })) {
     throw "Incomplete v1.1 suite"
   }
   foreach ($name in 'CudaBackendTest.AllKernelsMatchCpuReference','CudaBackendTest.QuantizedProjections',
@@ -38,6 +40,35 @@ try {
     if (!($passed -like "* $name *")) { throw "Missing $name" }
   }
 
+  $parity = @{ qwen3='not applicable'; qwen35='not applicable' }
+  if ($ModelPath -like '*.gguf') {
+    $metadata = & $cli inspect $ModelPath --json | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw "Model inspection failed" }
+    # GGUF general.file_type 15 is MOSTLY_Q4_K_M.
+    $arch = $metadata.architecture
+    if ($arch -cin 'qwen3','qwen35' -and $metadata.file_type -eq 15) {
+      $test = if ($arch -ceq 'qwen35') {
+        'Qwen35HybridTest.RealCudaChunkAndRestoreParity'
+      } else {
+        'CudaBackendTest.Qwen3GroupedGraphMatchesEager'
+      }
+      $key = "AETHER_TEST_$($arch.ToUpperInvariant())_Q4_K_M"
+      $previous = [Environment]::GetEnvironmentVariable($key)
+      try {
+        [Environment]::SetEnvironmentVariable($key, $ModelPath)
+        $result = & (Join-Path $BuildDir "Release/test_cuda_$arch.exe")
+        $code = $LASTEXITCODE
+        $result | Set-Content "$dir/parity.log"
+        if ($code -or ($result -cmatch 'SKIPPED') -or !($result -cmatch ('^\[       OK \] ' + [regex]::Escape($test) + ' '))) {
+          throw "Missing or failed $test"
+        }
+        $parity[$arch] = 'passed'
+      } finally {
+        [Environment]::SetEnvironmentVariable($key, $previous)
+      }
+    }
+  }
+  Write-Host "Qwen3 graph parity $($parity.qwen3), Qwen3.5 hybrid parity $($parity.qwen35)"
   $fixtures = @{}
   foreach ($key in 'moe serial','moe grouped','engram serial','engram grouped') {
     $lines = @($log -match "fixture $key ")
@@ -92,9 +123,10 @@ try {
       Write-Host $mode $coverage $counts $r.prefill_tok_per_sec $r.decode_tok_per_sec ($ids -eq $reference)
     }
   }
-  @{ model=$ModelPath; passed=$passed.Count; fixtures=$fixtures; runs=$runs } |
+  @{ model=$ModelPath; passed=$passed.Count; qwen3_q4_k_m_parity=$parity.qwen3; qwen35_q4_k_m_parity=$parity.qwen35; fixtures=$fixtures; runs=$runs } |
     ConvertTo-Json -Depth 8 | Set-Content "$dir/report.json" -Encoding UTF8
 } finally {
+  $env:CL = $clOptions
   $env:AETHER_SKIP_GPU_TESTS = $skip
   $env:AETHER_CUDA_PREFILL_BATCH = $batch
   $env:AETHER_CUDA_DP4A = $dot

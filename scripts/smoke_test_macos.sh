@@ -9,13 +9,13 @@ bash "$SCRIPT_DIR/check_env.sh"
 
 echo "=== Configuring & Building Aether (Release) ==="
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
+cmake --build build --parallel 2
 
 echo "=== Enumerating Backends (CPU & Apple Metal Unified Memory) ==="
 ./build/aether-cli devices --json
 
 echo "=== Running C++ GoogleTest Suite ==="
-ctest --test-dir build --output-on-failure
+ctest -j 1 --test-dir build --output-on-failure
 
 echo "=== Running Python PyTorch Parity Suite ==="
 python3 -m pytest tests/python/test_pytorch_parity.py -v

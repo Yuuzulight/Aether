@@ -34,7 +34,8 @@ int main(int argc, char** argv) {
       }
       auto& r = result.value();
       std::cout << run << " len " << ids.size() << " hits " << r.prefix_cache_hit_tokens
-                << " prefill_tps " << r.prefill_tok_per_sec << " first_ms " << first << " ids";
+                << " prefill_tps " << r.prefill_tok_per_sec << " first_ms " << first
+                << " engine_ms " << r.ttft_ms << " ids";
       for (int id : r.generated_tokens) std::cout << ' ' << id;
       std::cout << std::endl;
     }

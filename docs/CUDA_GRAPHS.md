@@ -34,15 +34,16 @@ Run from a VS x64 developer PowerShell. Use the same harness source in both tree
 
 ```powershell
 cmake -S . -B build
-cmake --build build --config Release -j 6
+cmake --build build --config Release --parallel 2
 $env:AETHER_SKIP_GPU_TESTS='0'
 $env:AETHER_TEST_QWEN3_Q4_K_M='D:/models/qwen3/Qwen3-1.7B-Q4_K_M.gguf'
-ctest --test-dir build -C Release --output-on-failure
+ctest --test-dir build -C Release -j 1 --output-on-failure
 build/Release/test_cuda_backend.exe
+build/Release/test_cuda_qwen3.exe
 build/Release/test_cuda_moe_streaming.exe
 build/Release/test_cuda_backend.exe --gtest_filter=CudaBackendTest.QuantizedProjections --gtest_repeat=20
 $env:AETHER_TEST_QWEN3_Q4_K_M='D:/models/qwen3/Qwen3-14B-Q4_K_M.gguf'
-build/Release/test_cuda_backend.exe --gtest_filter=CudaBackendTest.Qwen3GroupedGraphMatchesEager
+build/Release/test_cuda_qwen3.exe
 cl /EHsc /std:c++20 /MD /O2 /arch:AVX2 /Iinclude /DGRAPH_STATS scripts/cuda_decode.cpp build/Release/aether_core.lib build/_deps/libwebp-build/Release/libwebpdecoder.lib ws2_32.lib /Fobuild/bench.obj /Febuild/after.exe
 foreach ($name in 'base','after') {
   foreach ($size in '1.7','14') {

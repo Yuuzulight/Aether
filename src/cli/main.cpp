@@ -88,8 +88,12 @@ int cmd_inspect(const std::filesystem::path& path, bool as_json) {
     }
     const auto& gf = *gf_res.value();
     if (as_json) {
+      const auto arch = gf.get_string("general.architecture");
+      const auto type = gf.get_int("general.file_type");
       std::cout << "{"
                 << "\"format\":\"gguf\","
+                << "\"architecture\":" << (arch ? aether::json_escape(arch.value()) : "null") << ","
+                << "\"file_type\":" << (type ? std::to_string(type.value()) : "null") << ","
                 << "\"version\":" << gf.version() << ","
                 << "\"alignment\":" << gf.alignment() << ","
                 << "\"data_offset\":" << gf.data_offset() << ","

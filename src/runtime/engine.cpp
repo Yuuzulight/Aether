@@ -303,6 +303,7 @@ Result<GenerationResult> InferenceEngine::generate(
     std::span<const int32_t> prompt_tokens, int32_t max_new_tokens, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
     const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+  const auto t_start = std::chrono::steady_clock::now();
   if (prompt_tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "generate requires non-empty prompt_tokens");
   }
@@ -406,7 +407,6 @@ Result<GenerationResult> InferenceEngine::generate(
   Sampler sampler(sampling);
 
   const auto prompt_tail = prompt_tokens.subspan(static_cast<size_t>(lcp));
-  const auto t_start = std::chrono::steady_clock::now();
   Status st;
   if (cache_hybrid && prompt_tail.empty()) {
     if (cancel_flag && cancel_flag->load()) return Status::err(ErrorCode::Cancelled, "Cancelled");
@@ -452,7 +452,7 @@ Result<GenerationResult> InferenceEngine::generate(
 
   std::vector<int32_t> history(prompt_tokens.begin(), prompt_tokens.end());
   auto out_res = run_decode_loop(
-      std::move(res), std::move(history), std::move(logits), max_new_tokens, /*mrope_delta=*/0,
+      t_start, std::move(res), std::move(history), std::move(logits), max_new_tokens, /*mrope_delta=*/0,
       ctx_cap, use_cuda, active_cpu_state, sampling, on_token, cancel_flag, constraint);
   if (!out_res) return out_res.status();
 
@@ -476,6 +476,7 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
     const MultimodalInput& input, int32_t max_new_tokens, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
     const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+  const auto t_start = std::chrono::steady_clock::now();
   if (input.tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "generate_multimodal requires non-empty tokens");
   }
@@ -538,7 +539,6 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
   res.device_name = use_cuda ? cuda_backend_->device_info().name : backend_->device_info().name;
   std::vector<float> logits(static_cast<size_t>(config_.vocab_size), 0.0f);
 
-  const auto t_start = std::chrono::steady_clock::now();
   int32_t cur_mrope = 0;
   size_t tok_i = 0;
   while (tok_i < N) {
@@ -603,13 +603,14 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
 
   const int32_t mrope_delta = cur_mrope - static_cast<int32_t>(N);
   std::vector<int32_t> history = input.tokens;
-  return run_decode_loop(std::move(res), std::move(history), std::move(logits), max_new_tokens,
+  return run_decode_loop(t_start, std::move(res), std::move(history), std::move(logits), max_new_tokens,
                          mrope_delta, ctx_cap, use_cuda, active_cpu_state, sampling, on_token,
                          cancel_flag, constraint);
 }
 
 Result<GenerationResult> InferenceEngine::run_decode_loop(
-    GenerationResult res, std::vector<int32_t> history, std::vector<float> logits,
+    std::chrono::steady_clock::time_point t_start, GenerationResult res,
+    std::vector<int32_t> history, std::vector<float> logits,
     int32_t max_new_tokens, int32_t mrope_delta, int32_t ctx_cap, bool use_cuda,
     SequenceState* active_cpu_state, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
@@ -634,9 +635,7 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
   auto emit_token = [&](int32_t tok) -> bool {
     if (res.generated_tokens.empty()) {
       const auto t_first = std::chrono::steady_clock::now();
-      res.ttft_ms =
-          res.prefill_ms +
-          std::chrono::duration<double, std::milli>(t_first - t_decode_start).count();
+      res.ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
     }
     res.generated_tokens.push_back(tok);
     history.push_back(tok);
