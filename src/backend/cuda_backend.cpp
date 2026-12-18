@@ -1780,12 +1780,16 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
         if (st) ++decode_stats_.qkv;
       } else if (gl.is_gated_attn) {
         st = launch_linear(d_q_gate_, gl.q_proj, d_xb_, Q_DIM * 2, H);
+        if (st && lora_) st = apply_lora(l, Projection::Q, d_xb_, d_q_gate_, H, Q_DIM * 2, 1);
         if (st) st = backend_->launch_split_q_gate(d_q_, d_attn_gate_, d_q_gate_, QH, HD);
       } else {
         st = launch_linear(d_q_, gl.q_proj, d_xb_, Q_DIM, H);
+        if (st && lora_) st = apply_lora(l, Projection::Q, d_xb_, d_q_, H, Q_DIM, 1);
       }
       if (st && !fuse) st = launch_linear(d_k_, gl.k_proj, d_xb_, KV_DIM, H);
+      if (st && lora_) st = apply_lora(l, Projection::K, d_xb_, d_k_, H, KV_DIM, 1);
       if (st && !fuse) st = launch_linear(d_v_, gl.v_proj, d_xb_, KV_DIM, H);
+      if (st && lora_) st = apply_lora(l, Projection::V, d_xb_, d_v_, H, KV_DIM, 1);
       if (st && gl.q_bias.ptr && !gl.is_gated_attn) {
         st = backend_->launch_add_bias_inplace(d_q_, gl.q_bias.ptr, gl.q_bias.dtype, Q_DIM);
       }
@@ -1829,6 +1833,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
         st = backend_->launch_mul_sigmoid_inplace(d_attn_out_, d_attn_gate_, Q_DIM);
       }
       if (st) st = launch_linear(d_proj_out_, gl.o_proj, d_attn_out_, H, Q_DIM);
+      if (st && lora_) st = apply_lora(l, Projection::O, d_attn_out_, d_proj_out_, Q_DIM, H, 1);
       if (st && gl.o_bias.ptr) st = backend_->launch_add_bias_inplace(d_proj_out_, gl.o_bias.ptr, gl.o_bias.dtype, H);
     }
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
@@ -1844,10 +1849,13 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
           if (st) ++decode_stats_.gate_up;
         } else {
           st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
+          if (st && lora_) st = apply_lora(l, Projection::Gate, d_xb_, d_gate_, H, INTER, 1);
           if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
+          if (st && lora_) st = apply_lora(l, Projection::Up, d_xb_, d_up_, H, INTER, 1);
         }
         if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, INTER);
         if (st) st = launch_linear(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
+        if (st && lora_) st = apply_lora(l, Projection::Down, d_swi_, d_proj_out_, INTER, H, 1);
       }
     }
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
@@ -1857,6 +1865,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
   if (compute_logits) {
     st = backend_->launch_rms_norm(d_xb_, d_x_, final_norm_.ptr, final_norm_.dtype, 1, H, cfg_.rms_norm_eps);
     if (st) st = launch_linear(d_logits_, lm_head_, d_xb_, VOCAB, H);
+    if (st && lora_) st = apply_lora(-1, Projection::Output, d_xb_, d_logits_, H, VOCAB, 1);
     if (pos) return st;  // Capture ends before host synchronization and readback.
     if (st) st = drv.stream_synchronize(backend_->stream());
     if (st) st = read_logits(logits_out);
@@ -1972,7 +1981,7 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
     st = engram_->begin_step_prefetch(engram_token_history_);
     if (!st) return st;
   }
-  if (compute_logits && graph_enabled_ && d_decode_pos_ && !engram_ && !backend_->dp4a_ &&
+  if (compute_logits && !lora_ && graph_enabled_ && d_decode_pos_ && !engram_ && !backend_->dp4a_ &&
       kv_pos == pos_t && kv_pos == pos_h && kv_pos == pos_w)
     return decode(kv_pos, logits_out, cancel_flag);
   return forward_x_device(kv_pos, pos_t, pos_h, pos_w, logits_out, compute_logits, cancel_flag);
@@ -1985,12 +1994,70 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
 
 Status CudaModelRunner::read_logits(std::span<float> logits) {
   auto& drv = CudaDriver::instance();
-  auto st = drv.memcpy_dtoh(logits.data(), d_logits_, logits.size_bytes());
-  if (!st || adapters_.empty()) return st;
-  std::vector<float> hidden(cfg_.hidden_size);
-  st = drv.memcpy_dtoh(hidden.data(), d_xb_, hidden.size() * sizeof(float));
-  if (st) for (const auto& adapter : adapters_) adapter.apply(hidden, logits);
-  return st;
+  return drv.memcpy_dtoh(logits.data(), d_logits_, logits.size_bytes());
+}
+
+CudaModelRunner::DeviceLora::~DeviceLora() {
+  for (auto& p : pairs) {
+    if (p.a) backend->free_device(p.a);
+    if (p.b) backend->free_device(p.b);
+  }
+  if (low) backend->free_device(low);
+  if (delta) backend->free_device(delta);
+}
+
+Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
+                                     std::span<const float> scales) {
+  // Stage a complete replacement before publishing it. Old weights remain usable on failure.
+  auto st = backend_->synchronize();
+  if (!st) return st;
+  auto next = std::make_unique<DeviceLora>();
+  next->backend = backend_;
+  size_t scratch = 0;
+  auto upload = [&](CuDevicePtr& ptr, const std::vector<float>& data) {
+    auto result = backend_->upload_bytes(data.data(), data.size() * sizeof(float));
+    if (!result) return result.status();
+    ptr = result.value();
+    return Status::ok();
+  };
+  for (size_t i = 0; i < adapters.size(); ++i) {
+    if (!scales[i]) continue;
+    for (const auto& p : adapters[i].pairs()) {
+      auto& d = next->pairs.emplace_back(DevicePair{p.layer, p.target, p.rank, 0, 0});
+      auto b = p.b;
+      for (float& v : b) v *= scales[i] * p.multiplier;
+      st = upload(d.a, p.a);
+      if (st) st = upload(d.b, b);
+      if (!st) return st;
+      scratch = std::max({scratch, size_t(p.rank), b.size() / p.rank});
+    }
+  }
+  if (scratch) {
+    std::vector<float> zeros(scratch);
+    st = upload(next->low, zeros);
+    if (st) st = upload(next->delta, zeros);
+    if (!st) return st;
+  } else {
+    next.reset();
+  }
+  lora_.swap(next);
+  reset_kv();
+  return Status::ok();
+}
+
+Status CudaModelRunner::apply_lora(int layer, Projection target, CuDevicePtr x, CuDevicePtr out,
+                                   uint32_t in, uint32_t rows, uint32_t batch) {
+  for (const auto& p : lora_->pairs) {
+    if (p.layer != layer || p.target != target) continue;
+    for (uint32_t i = 0; i < batch; ++i) {
+      auto st = backend_->launch_matvec(lora_->low, p.a, DType::F32,
+                                        x + sizeof(float) * i * in, p.rank, in);
+      if (st) st = backend_->launch_matvec(lora_->delta, p.b, DType::F32, lora_->low, rows, p.rank);
+      if (st) st = backend_->launch_add_inplace(out + sizeof(float) * i * rows, lora_->delta, rows);
+      if (!st) return st;
+    }
+  }
+  return Status::ok();
 }
 
 Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
@@ -2198,12 +2265,16 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
     } else {
       if (gl.is_gated_attn) {
         if (st) st = launch_gemm(d_q_gate_, gl.q_proj, d_xb_, 2 * Q_DIM, H);
+        if (st && lora_) st = apply_lora(l, Projection::Q, d_xb_, d_q_gate_, H, 2 * Q_DIM, batch);
         if (st) st = backend_->launch_split_q_gate(d_q_, d_attn_gate_, d_q_gate_, batch * QH, HD);
       } else if (st) {
         st = launch_gemm(d_q_, gl.q_proj, d_xb_, Q_DIM, H);
+        if (st && lora_) st = apply_lora(l, Projection::Q, d_xb_, d_q_, H, Q_DIM, batch);
       }
       if (st) st = launch_gemm(d_k_, gl.k_proj, d_xb_, KV_DIM, H);
+      if (st && lora_) st = apply_lora(l, Projection::K, d_xb_, d_k_, H, KV_DIM, batch);
       if (st) st = launch_gemm(d_v_, gl.v_proj, d_xb_, KV_DIM, H);
+      if (st && lora_) st = apply_lora(l, Projection::V, d_xb_, d_v_, H, KV_DIM, batch);
       if (st && !gl.is_gated_attn && gl.q_bias.ptr) st = backend_->launch_add_bias_batch(d_q_, gl.q_bias.ptr, gl.q_bias.dtype, batch, Q_DIM);
       if (st && gl.k_bias.ptr) st = backend_->launch_add_bias_batch(d_k_, gl.k_bias.ptr, gl.k_bias.dtype, batch, KV_DIM);
       if (st && gl.v_bias.ptr) st = backend_->launch_add_bias_batch(d_v_, gl.v_bias.ptr, gl.v_bias.dtype, batch, KV_DIM);
@@ -2244,6 +2315,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       if (st && gl.is_gated_attn)
         st = backend_->launch_mul_sigmoid_inplace(d_attn_out_, d_attn_gate_, batch * Q_DIM);
       if (st) st = launch_gemm(d_proj_out_, gl.o_proj, d_attn_out_, H, Q_DIM);
+      if (st && lora_) st = apply_lora(l, Projection::O, d_attn_out_, d_proj_out_, Q_DIM, H, batch);
       if (st && gl.o_bias.ptr) st = backend_->launch_add_bias_batch(d_proj_out_, gl.o_bias.ptr, gl.o_bias.dtype, batch, H);
     }
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, batch * H);
@@ -2253,9 +2325,12 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       if (st) st = run_moe(l, gl, batch, verification, cap);
     } else {
       if (st) st = launch_gemm(d_gate_, gl.gate_proj, d_xb_, INTER, H);
+      if (st && lora_) st = apply_lora(l, Projection::Gate, d_xb_, d_gate_, H, INTER, batch);
       if (st) st = launch_gemm(d_up_, gl.up_proj, d_xb_, INTER, H);
+      if (st && lora_) st = apply_lora(l, Projection::Up, d_xb_, d_up_, H, INTER, batch);
       if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, batch * INTER);
       if (st) st = launch_gemm(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
+      if (st && lora_) st = apply_lora(l, Projection::Down, d_swi_, d_proj_out_, INTER, H, batch);
     }
     if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, batch * H);
     if (!st) return st;
@@ -2270,6 +2345,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
           d_logits_, lm_head_.ptr, lm_head_.dtype, lm_head_.qfmt, lm_head_.ggml_type,
           lm_head_.is_gguf_quant, d_xb_, 1, VOCAB, H);
     }
+    if (st && lora_) st = apply_lora(-1, Projection::Output, d_xb_, d_logits_, H, VOCAB, 1);
     if (st) st = drv.stream_synchronize(backend_->stream());
     if (st) st = read_logits(logits_out);
     if (!st) return st;

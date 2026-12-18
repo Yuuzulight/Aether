@@ -204,6 +204,8 @@ if(AETHER_BUILD_TESTS)
   endforeach()
 
   # External GGUF fixtures run explicitly via run_gpu_validation_1_1.ps1.
+  add_executable(lora_probe tests/lora_probe.cpp)
+  target_link_libraries(lora_probe PRIVATE aether_core)
   foreach(test_name IN ITEMS test_cuda_qwen3 test_cuda_qwen35)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE aether_core GTest::gtest_main)

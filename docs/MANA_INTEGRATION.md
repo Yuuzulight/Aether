@@ -88,13 +88,19 @@ return 400. Unknown IDs or an unloaded model return 404 on POST. Requests
 cannot supply paths. Switching waits for generation to finish and clears
 prefix, recurrent and logits caches.
 
-Supported GGUF adapters have `adapter.type=lora` and exactly two F32, F16 or
-BF16 tensors, `output.weight.lora_a` with GGML dimensions [hidden, rank] and
-`output.weight.lora_b` with [rank, vocab]. Choose files trained on the loaded
-base model. Shape checks cannot verify training provenance. A positive
-`adapter.lora.alpha` multiplies the scale by alpha/rank. The CPU applies
-the low-rank update to each logits row. CUDA reads back the normalized hidden
-row when enabled. Attention, MLP and multi-target adapters are unsupported.
+Supported GGUF adapters have `adapter.type=lora` and one or more F32, F16 or
+BF16 pairs. Append `.weight.lora_a` and `.weight.lora_b` to `output` or
+`blk.L.{attn_q,attn_k,attn_v,attn_output,ffn_gate,ffn_up,ffn_down}`.
+Each projection must exist on that layer. Expert and recurrent matrices are
+unsupported. GGML dimensions are [input, rank] for A and [rank, output] for B.
+A positive `adapter.lora.alpha` multiplies the selected scale by alpha/rank
+for each pair. Zero or absent alpha leaves the scale unchanged. Shape checks
+cannot verify training provenance.
+
+CPU and CUDA add each scaled low-rank product before subsequent operations.
+CUDA stages replacement weights in VRAM before switching and runs eager
+per-row adapter matvecs during prefill and decode. Allow VRAM for both sets
+during a change. Disabling all adapters restores the baseline graph path.
 
 ## CUDA MoE streaming
 

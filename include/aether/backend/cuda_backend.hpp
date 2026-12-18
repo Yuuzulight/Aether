@@ -190,7 +190,22 @@ class CudaBackend final : public Backend {
 // buffers in VRAM across decode steps (zero intermediate host copies).
 class CudaModelRunner {
   friend class InferenceEngine;
-  std::span<const OutputLora> adapters_;
+  struct DevicePair {
+    int layer;
+    Projection target;
+    uint32_t rank;
+    CuDevicePtr a, b;
+  };
+  struct DeviceLora {
+    CudaBackend* backend;
+    std::vector<DevicePair> pairs;
+    CuDevicePtr low = 0, delta = 0;
+    ~DeviceLora();
+  };
+  std::unique_ptr<DeviceLora> lora_;
+  Status select_loras(std::span<const OutputLora> adapters, std::span<const float> scales);
+  Status apply_lora(int layer, Projection target, CuDevicePtr x, CuDevicePtr out,
+                    uint32_t in, uint32_t rows, uint32_t batch);
 
  public:
   static Result<std::unique_ptr<CudaModelRunner>> create(

@@ -118,6 +118,9 @@ class InferenceEngine {
     return cuda_runner_ ? cuda_runner_->moe_streamer_stats() : MoeStreamerStats{};
   }
   const Backend& backend() const { return *backend_; }
+  CudaModelRunner::DecodeStats decode_stats() const {
+    return cuda_runner_ ? cuda_runner_->decode_stats() : CudaModelRunner::DecodeStats{};
+  }
   bool using_cuda() const { return cuda_runner_ != nullptr; }
   Status register_loras(const std::vector<std::filesystem::path>& paths);
   std::span<const OutputLora> loras() const { return adapters_; }
