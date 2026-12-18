@@ -494,6 +494,20 @@ def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int,
         client = Path(__file__).resolve().parents[2] / "integrations/mana/native_lora_client.js"
         subprocess.run(["node", str(client), str(port)], check=True, timeout=30)
         auth = {"Authorization": "Bearer local-test"}
+        if device == "cuda":
+            def usage():
+                _, telemetry = _http_json(base + "/aether/telemetry", headers=auth)
+                return telemetry["residency"]["vram_allocated_bytes"]
+
+            initial = usage()
+            assert initial > 0
+            for count in (1, 2, 0):
+                selected = [{"id": i, "scale": 1} for i in range(count)]
+                _http_json(base + "/lora-adapters", "POST", selected, auth)
+                # Rank-one pairs share two output-sized scratch buffers.
+                extra = 4 * (count * (cols + rows) + 2 * rows) if count else 0
+                assert usage() == initial + extra
+
         for bad in [b'[{"id":0,"scale":1,"scale":0}]', b'[{"id":0,"scale":1e999}]',
                     b'[{"id":0.0,"scale":1}]', b'[] junk']:
             req = urllib.request.Request(base + "/lora-adapters", data=bad, headers=auth)

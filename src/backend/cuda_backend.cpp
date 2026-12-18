@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "cuda/projection_ptx.hpp"
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -816,10 +817,12 @@ void CudaModelRunner::release_all() {
 }
 
 Status CudaModelRunner::resize_moe_budget(uint64_t vram_budget_bytes, uint64_t ram_budget_bytes) {
+  vram_budget_ = vram_budget_bytes;
   if (!moe_streamer_) return Status::ok();
   uint64_t avail_vram = 0;
   if (vram_budget_bytes > 0) {
-    avail_vram = (vram_budget_bytes > total_vram_bytes_) ? (vram_budget_bytes - total_vram_bytes_) : 1;
+    const auto fixed = total_vram_bytes_ + (lora_ ? lora_->bytes : 0);
+    avail_vram = vram_budget_bytes > fixed ? vram_budget_bytes - fixed : 1;
   }
   return moe_streamer_->resize_budget(avail_vram, ram_budget_bytes);
 }
@@ -1071,6 +1074,7 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor_f32(
 
 Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg,
                                                  int32_t max_seq_len, uint64_t vram_budget_bytes) {
+  vram_budget_ = vram_budget_bytes;
   auto& drv = CudaDriver::instance();
   auto alloc_tracked = [&](size_t bytes, CuDevicePtr& dst) -> Status {
     if (bytes == 0) return Status::ok();
@@ -1559,7 +1563,6 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
     if (!st) return st;
   }
   if (runner->is_qwen35_hybrid_) {
-    runner->checkpoint_budget_ = vram_budget_bytes;
     runner->reset_kv();
   }
   return runner;
@@ -1574,7 +1577,8 @@ Status CudaModelRunner::copy_delta_checkpoint(bool restore) {
   if (!delta_checkpoint_) {
     size_t bytes = 0;
     for (const auto& gl : layers_) bytes += gl.delta_s_bytes + gl.conv_state_bytes;
-    if (restore || !bytes || (checkpoint_budget_ && total_vram_bytes_ + bytes > checkpoint_budget_))
+    const auto used = allocated_vram_bytes();
+    if (restore || !bytes || (vram_budget_ && (used >= vram_budget_ || bytes > vram_budget_ - used)))
       return Status::err(ErrorCode::OutOfMemory, "No space for hybrid checkpoint");
     auto ptr = drv.mem_alloc(bytes);
     if (!ptr) return ptr.status();
@@ -1998,6 +2002,8 @@ Status CudaModelRunner::read_logits(std::span<float> logits) {
 }
 
 CudaModelRunner::DeviceLora::~DeviceLora() {
+  // A partial upload or a failed publication fence still owns all staged allocations.
+  if (uploads_pending) (void)CudaDriver::instance().stream_synchronize(nullptr);
   for (auto& p : pairs) {
     if (p.a) backend->free_device(p.a);
     if (p.b) backend->free_device(p.b);
@@ -2011,9 +2017,32 @@ Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
   // Stage a complete replacement before publishing it. Old weights remain usable on failure.
   auto st = backend_->synchronize();
   if (!st) return st;
+  // Both selections must fit concurrently, including both scratch vectors.
+  const uint64_t limit = vram_budget_ ? vram_budget_ : std::numeric_limits<uint64_t>::max();
+  const uint64_t used = allocated_vram_bytes();
+  const uint64_t available = used < limit ? limit - used : 0;
+  uint64_t bytes = 0;
+  auto reserve_floats = [&](size_t count) {
+    if (count > (available - bytes) / sizeof(float)) return false;
+    bytes += count * sizeof(float);
+    return true;
+  };
+  size_t scratch = 0;
+  for (size_t i = 0; i < adapters.size(); ++i) {
+    if (!scales[i]) continue;
+    for (const auto& p : adapters[i].pairs()) {
+      if (!reserve_floats(p.a.size()) || !reserve_floats(p.b.size()))
+        return Status::err(ErrorCode::OutOfMemory, "LoRA weights exceed peak VRAM budget");
+      scratch = std::max({scratch, size_t(p.rank), p.b.size() / p.rank});
+    }
+  }
+  if (!reserve_floats(scratch) || !reserve_floats(scratch))
+    return Status::err(ErrorCode::OutOfMemory, "LoRA scratch exceeds peak VRAM budget");
+
   auto next = std::make_unique<DeviceLora>();
   next->backend = backend_;
-  size_t scratch = 0;
+  next->bytes = bytes;
+  next->uploads_pending = scratch != 0;
   auto upload = [&](CuDevicePtr& ptr, const std::vector<float>& data) {
     auto result = backend_->upload_bytes(data.data(), data.size() * sizeof(float));
     if (!result) return result.status();
@@ -2029,7 +2058,6 @@ Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
       st = upload(d.a, p.a);
       if (st) st = upload(d.b, b);
       if (!st) return st;
-      scratch = std::max({scratch, size_t(p.rank), b.size() / p.rank});
     }
   }
   if (scratch) {
@@ -2037,6 +2065,11 @@ Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
     st = upload(next->low, zeros);
     if (st) st = upload(next->delta, zeros);
     if (!st) return st;
+    // Pageable HtoD can return after staging. The nonblocking inference stream
+    // does not implicitly wait for the default stream to finish those copies.
+    st = CudaDriver::instance().stream_synchronize(nullptr);
+    if (!st) return st;
+    next->uploads_pending = false;
   } else {
     next.reset();
   }

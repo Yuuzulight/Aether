@@ -18,7 +18,7 @@ $env:AETHER_TEST_CUDA='1'
 python -m pytest -q -s tests/python/test_full_lora.py tests/python/test_server_api.py --tb=short
 ```
 
-CTest passed 83 of 83 enabled tests in 13.56 s with zero failures or skips.
+CTest passed 83 of 83 enabled tests in 12.91 s with zero failures or skips.
 The existing CudaBackendTest.ProjectionProfile and ProjectionTiming remain
 disabled. Focused CUDA passed 4/4, Node passed 4/4 and pytest passed 12/12
 with zero skips. The pytest suite runs the native lora_probe separately from CTest.
@@ -37,6 +37,19 @@ preserved active logits byte for byte. Two deactivations restored all baseline
 bits. CUDA recorded one capture and three baseline graph launches. Invalid layer,
 orientation, rank, missing pair and negative alpha were rejected.
 
+## CUDA publication and peak VRAM
+
+The F32 device-embedding probe alternated 64 empty-to-active switches. Each
+immediate first decode matched its reference bitwise, with no intervening host
+fence or release of a previous selection. Reported base usage was 70,980 bytes.
+Rank 2 added 6,400 bytes and rank 3 added 8,544 bytes including both scratch
+buffers. Rank 3 alone fit at 79,524 bytes. Replacing rank 2 with rank 3 at
+85,923 bytes returned OutOfMemory and preserved the old scales, 77,380-byte
+usage and logits bitwise. The same switch succeeded at 85,924 bytes.
+Deactivation restored 70,980 bytes. HTTP telemetry also matched single,
+double and disabled adapter usage before inference. The budget failure was
+deterministic. No CUDA driver synchronization error was injected.
+
 ## Native localhost evidence
 
 Mana AetherServerRuntime used authenticated GET and POST against isolated
@@ -47,8 +60,8 @@ active selection intact.
 
 | Target | CPU / CUDA ports | Baseline | +0.75 | -0.75 | Both +0.75 | Disabled |
 |---|---|---|---|---|---|---|
-| output | 51201 / 51242 | (((( | BBBB | AAAA | AAAA | (((( |
-| blk.0.ffn_down | 51287 / 51327 | (((( | NbNb | bbbb | bbbb | (((( |
+| output | 54085 / 54130 | (((( | BBBB | AAAA | AAAA | (((( |
+| blk.0.ffn_down | 54180 / 54223 | (((( | NbNb | bbbb | bbbb | (((( |
 
 These are synthetic fixtures with printable output weights for the transcript.
 No trained adapter, real-model qualification, hybrid or MoE adapter parity,

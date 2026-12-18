@@ -285,6 +285,7 @@ Status InferenceEngine::set_lora_scales(std::span<const float> scales) {
   if (cuda_runner_) {
     auto st = cuda_runner_->select_loras(adapters_, scales);
     if (!st) return st;
+    memory_manager_.record_vram_allocation(cuda_runner_->allocated_vram_bytes());
   }
   for (size_t i = 0; i < scales.size(); ++i) adapters_[i].scale = scales[i];
   std::span<const OutputLora> selected;
