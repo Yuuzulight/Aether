@@ -1,5 +1,6 @@
 #include "aether/format/gguf.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -195,6 +196,7 @@ GgmlLayout ggml_layout(uint32_t type_id) {
     case GgmlType::Q8_1: return {32, 36};
     case GgmlType::Q2_K: return {256, 84};
     case GgmlType::Q3_K: return {256, 110};
+    case GgmlType::AQ2_0: return {32, 12};
     case GgmlType::Q4_K: return {256, 144};
     case GgmlType::Q5_K: return {256, 176};
     case GgmlType::Q6_K: return {256, 210};
@@ -226,6 +228,7 @@ const char* ggml_type_name(uint32_t type_id) {
     case GgmlType::Q8_1: return "Q8_1";
     case GgmlType::Q2_K: return "Q2_K";
     case GgmlType::Q3_K: return "Q3_K";
+    case GgmlType::AQ2_0: return "AQ2_0";
     case GgmlType::Q4_K: return "Q4_K";
     case GgmlType::Q5_K: return "Q5_K";
     case GgmlType::Q6_K: return "Q6_K";
@@ -347,7 +350,8 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::filesystem::path& pa
       info.byte_size = blocks * layout.type_bytes;
     }
 
-    gf->tensor_index_.emplace(info.name, gf->tensors_.size());
+    if (!gf->tensor_index_.emplace(info.name, gf->tensors_.size()).second)
+      return Status::err(ErrorCode::ParseError, "Duplicate GGUF tensor: " + info.name);
     gf->tensors_.push_back(std::move(info));
   }
 
@@ -370,6 +374,7 @@ const GgufTensorInfo* GgufFile::find_tensor(std::string_view name) const {
 
 Status GgufFile::verify_bounds() const {
   const uint64_t fsize = static_cast<uint64_t>(mmap_.size());
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
   for (const auto& t : tensors_) {
     if (t.offset > fsize - data_offset_) {
       return Status::err(ErrorCode::BoundsError, "GGUF tensor offset exceeds file size: " + t.name);
@@ -377,7 +382,12 @@ Status GgufFile::verify_bounds() const {
     if (t.byte_size > (fsize - data_offset_ - t.offset)) {
       return Status::err(ErrorCode::BoundsError, "GGUF tensor data exceeds file size: " + t.name);
     }
+    if (t.byte_size) ranges.emplace_back(t.offset, t.offset + t.byte_size);
   }
+  std::sort(ranges.begin(), ranges.end());
+  for (size_t i = 1; i < ranges.size(); ++i)
+    if (ranges[i].first < ranges[i - 1].second)
+      return Status::err(ErrorCode::BoundsError, "Overlapping GGUF tensors");
   return Status::ok();
 }
 

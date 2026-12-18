@@ -1,4 +1,5 @@
 #include "aether/runtime/engine.hpp"
+#include <cmath>
 #include "aether/format/json.hpp"
 
 #include <algorithm>
@@ -164,6 +165,7 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());
+        engine->cuda_runner_->enable_expert_prefetch(options.prefetch_experts);
         engine->cuda_runner_->set_expert_scheduler(engine->scheduler_.get());
         engine->memory_manager_.record_vram_allocation(engine->cuda_runner_->allocated_vram_bytes());
       } else if (options.device == DeviceSelection::Cuda || (is_gguf && engine->config_.is_moe())) {
@@ -233,6 +235,39 @@ Status InferenceEngine::attach_engram(const std::filesystem::path& path, uint64_
   if (cuda_runner_) cuda_runner_->set_engram_runtime(engram_.get());
   kv_tokens_.clear();
   if (cpu_kv_state_) cpu_kv_state_->set_seq_len(0);
+  return Status::ok();
+}
+
+Status InferenceEngine::register_loras(const std::vector<std::filesystem::path>& paths) {
+  std::vector<OutputLora> candidates(paths.size());
+  for (size_t i = 0; i < paths.size(); ++i) {
+    auto st = candidates[i].load(paths[i], config_.hidden_size, config_.vocab_size);
+    if (!st) return st;
+  }
+  adapters_ = std::move(candidates);
+  return set_lora_scales(std::vector<float>(paths.size(), 0));
+}
+
+Status InferenceEngine::set_lora_scales(std::span<const float> scales) {
+  if (scales.size() != adapters_.size())
+    return Status::err(ErrorCode::InvalidArgument, "Invalid adapter count");
+  bool active = false;
+  for (float scale : scales) {
+    if (!std::isfinite(scale)) return Status::err(ErrorCode::InvalidArgument, "Invalid adapter scale");
+    active |= scale != 0;
+  }
+  for (size_t i = 0; i < scales.size(); ++i) adapters_[i].scale = scales[i];
+  auto selected = std::span<const OutputLora>(adapters_).first(active ? adapters_.size() : 0);
+  model_.adapters_ = selected;
+  if (hybrid_model_) hybrid_model_->adapters_ = selected;
+  if (cuda_runner_) {
+    cuda_runner_->adapters_ = selected;
+    cuda_runner_->reset_kv();
+  }
+  kv_tokens_.clear();
+  hybrid_logits_.clear();
+  hybrid_delta_.clear();
+  cpu_kv_state_.reset();
   return Status::ok();
 }
 

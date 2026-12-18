@@ -21,6 +21,7 @@ struct ServerConfig {
   std::string host = "127.0.0.1";
   uint16_t port = 8080;
   std::string api_key;  // Required whenever host is non-loopback; optional on loopback.
+  std::vector<std::filesystem::path> lora_paths;
   std::filesystem::path model_path;
   std::filesystem::path vision_model_path;
   std::filesystem::path models_dir;

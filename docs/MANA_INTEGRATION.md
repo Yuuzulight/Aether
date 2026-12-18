@@ -35,7 +35,7 @@ aether-cli serve \
 | `GET` | `/health` | Readiness probe (`status`, `model_loaded`, `device`) |
 | `GET` | `/props` | Context limit, ChatML template metadata, loaded `model_path` (for Mana process adoption), and `vision_loaded` |
 | `GET` | `/v1/models` | Loaded model plus discoverable models in `--models-dir` |
-| `GET` | `/lora-adapters` | Compatibility stub (`[]`) |
+| `GET`, `POST` | `/lora-adapters` | List or replace local adapter scales |
 | `POST` | `/tokenize` | BPE tokenization (`{"content": "..."}`) |
 | `POST` | `/v1/chat/completions` | Chat completions (SSE streaming + JSON, multimodal `image_url`, `<think>` -> `reasoning_content`, `<tool_call>` parsing, `response_format` JSON validation, `timings`, socket-disconnect cancellation) |
 | `POST` | `/aether/load` | Hot-load / switch active model & device (`auto`, `cpu`, `cuda`, `metal`, `hip`, `vulkan`) |
@@ -74,3 +74,42 @@ await aether.stop();
 - OpenAI multimodal `messages[].content` arrays containing `type: "text"` and `type: "image_url"` (`data:image/...;base64,...` PNG/JPEG/GIF/WebP/BMP/PPM/PGM payloads) are decoded and encoded cleanly via `VisionEncoder`, with runtime attach/detach via `POST /aether/vision`.
 - Standalone DeepSeek Engram conditional memory packages (`engram_config.json`, `engram_weights.safetensors`, `engram_tables.bin`) can be attached/detached without restarting via `aether.attachEngram(path, { ramBudgetMb, vramBudgetMb })` / `aether.detachEngram()` (`POST /aether/engram`) while keeping large embedding tables in System RAM / NVMe.
 - On Mana builds carrying the `aether-backend.js` adapter, setting `MANA_INFERENCE_ENGINE=aether` + `MANA_AETHER_BIN=/path/to/aether-cli` switches Mana cleanly to Aether (defaulting to `llama.cpp` when unset), with optional `MANA_AETHER_ENGRAM_PATH`, `MANA_AETHER_ENGRAM_RAM_MB`, and `MANA_AETHER_ENGRAM_VRAM_MB` environment controls.
+
+## Local LoRA adapters
+
+Pass `serve --model MODEL --lora first.gguf --lora second.gguf` or configure
+`loraPaths` in the JS runtime. IDs start at zero in registration order. Each
+model load validates all registered files before replacing the engine and starts
+with scales zero. Use `getLoraAdapters()` to list IDs and scales, then
+`setLoraAdapters([{ id: 0, scale: 0.75 }])` to replace the complete selection.
+Omitted IDs are disabled and `[]` disables all. POST returns `{"success":true}`.
+Malformed entries, duplicate IDs or keys, extra fields and nonfinite scales
+return 400. Unknown IDs or an unloaded model return 404 on POST. Requests
+cannot supply paths. Switching waits for generation to finish and clears
+prefix, recurrent and logits caches.
+
+Supported GGUF adapters have `adapter.type=lora` and exactly two F32, F16 or
+BF16 tensors, `output.weight.lora_a` with GGML dimensions [hidden, rank] and
+`output.weight.lora_b` with [rank, vocab]. Choose files trained on the loaded
+base model. Shape checks cannot verify training provenance. A positive
+`adapter.lora.alpha` multiplies the scale by alpha/rank. The CPU applies
+the low-rank update to each logits row. CUDA reads back the normalized hidden
+row when enabled. Attention, MLP and multi-target adapters are unsupported.
+
+## CUDA MoE streaming
+
+`--prefetch-experts` or JS `prefetchExperts: true` queues scheduler predictions or the previous top-k
+of the next routed layer on the transfer worker. The demand path still executes
+the actual router selection. Inspect `moe_streamer.prefetch_*` in
+`/aether/telemetry`. Predictions may miss or be skipped under memory pressure.
+
+The single-file GGUF path slices contiguous `blk.L.ffn_{gate,up,down}_exps.weight`
+matrices by expert, or accepts `ffn_gate_up_exps.weight` with gate rows followed
+by up rows inside each expert. Packed layouts include GGML Q4_0 (AQ4_0, ID 2),
+Q4_K (12), Q6_K (14) and Aether private AQ2_0 (0x80000002, distinct from Q2_K).
+Slices borrow the mapping. Staging copies packed bytes without expanding weights.
+Qwen3-Coder-30B-A3B and Qwen3.5-35B-A3B remain real-model qualification targets.
+GGUF MoE requires CUDA, supported router and projection layouts, and sufficient
+VRAM for non-streamed weights and KV. Qwen3.5 also depends on compatible SSM
+geometry, separate alpha/beta projections and shared expert tensors. Synthetic
+slab tests do not establish tokenizer, long-context or full-model parity.

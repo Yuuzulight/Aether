@@ -1,5 +1,7 @@
 #pragma once
 
+#include "aether/model/output_lora.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -79,6 +81,9 @@ struct HybridLayerWeights {
 };
 
 class HybridTransformerModel {
+  friend class InferenceEngine;
+  std::span<const OutputLora> adapters_;
+
  public:
   HybridTransformerModel(HybridModelConfig cfg, TensorView embed_tokens, TensorView final_norm,
                          TensorView lm_head, std::vector<HybridLayerWeights> layers);

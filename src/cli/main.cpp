@@ -75,13 +75,13 @@ void print_usage() {
             << "  aether-cli devices [--json]\n"
             << "  aether-cli eval-schedulers [--json]\n"
             << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
-            << "  aether-cli serve [--model <dir>] [--vision-model <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--no-prefix-cache]\n"
+            << "  aether-cli serve [--prefetch-experts] [--lora <adapter.gguf>] [--model <dir>] [--vision-model <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--no-prefix-cache]\n"
             << "  aether-cli forward --model <dir> --tokens <csv> [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--logits-out <file.f32>] "
                "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda|metal|hip|vulkan] [--kv-quant none|aq8_0|aq4_0] [--json]\n"
             << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
                "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
                "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
-               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--no-prefix-cache] [--json]\n";
+               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--prefetch-experts] [--no-prefix-cache] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -558,6 +558,10 @@ int main(int argc, char** argv) {
           return 1;
       } else if (arg == "--speculative-draft") {
         scfg.engine_options.speculative_draft_tokens = std::stoi(nv("--speculative-draft"));
+      } else if (arg == "--prefetch-experts") {
+        scfg.engine_options.prefetch_experts = true;
+      } else if (arg == "--lora") {
+        scfg.lora_paths.emplace_back(nv("--lora"));
       } else if (arg == "--no-prefix-cache") {
         scfg.engine_options.enable_prefix_cache = false;
       } else if (arg == "--device") {
@@ -612,6 +616,7 @@ int main(int argc, char** argv) {
   bool speculative_exact = false;
   uint32_t expert_cap = 0;
   int32_t speculative_draft_tokens = 4;
+  bool prefetch_experts = false;
   bool enable_prefix_cache = true;
   std::filesystem::path vision_model_path;
   std::filesystem::path image_path;
@@ -659,6 +664,7 @@ int main(int argc, char** argv) {
       if (!parse_expert_cap(next_val("--speculative-expert-cap"), expert_cap)) return 1;
     }
     else if (arg == "--speculative-draft") speculative_draft_tokens = std::stoi(next_val("--speculative-draft"));
+    else if (arg == "--prefetch-experts") prefetch_experts = true;
     else if (arg == "--no-prefix-cache") enable_prefix_cache = false;
     else if (arg == "--json") as_json = true;
     else {
@@ -684,6 +690,7 @@ int main(int argc, char** argv) {
   opts.speculative_exact = speculative_exact;
   opts.speculative_expert_cap = expert_cap;
   opts.speculative_draft_tokens = std::max(1, speculative_draft_tokens);
+  opts.prefetch_experts = prefetch_experts;
   opts.enable_prefix_cache = enable_prefix_cache;
   opts.engram_path = engram_path;
   opts.engram_ram_budget_bytes = engram_ram_mb * 1024ull * 1024ull;

@@ -26,6 +26,7 @@ enum class GgmlType : uint32_t {
   Q8_1 = 9,
   Q2_K = 10,
   Q3_K = 11,
+  AQ2_0 = 0x80000002u,  // Aether private extension, distinct from GGML Q2_K.
   Q4_K = 12,
   Q5_K = 13,
   Q6_K = 14,

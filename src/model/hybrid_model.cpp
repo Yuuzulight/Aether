@@ -265,6 +265,7 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
   if (compute_logits) {
     st = backend.rms_norm(xb, x, final_norm_, cfg_.base.rms_norm_eps);
     if (st) st = eval_linear_weight(backend, logits_out, lm_head_, xb);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(xb, logits_out);
   }
   if (st) state.set_seq_len(kv_pos + 1);
   return st;
