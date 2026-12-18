@@ -30,6 +30,8 @@ An initial standalone QuantizedProjections run and one of six isolated repeats s
 
 ## Reproduction
 
+The 71-test result above predates the split into 70 general tests and one external-model test. Run `scripts/run_gpu_validation_1_1.ps1 -ModelPath <model.gguf>` to run the general suite and benchmarks. For Qwen3 Q4_K_M, the script also requires `test_cuda_qwen3.exe` to pass and saves its output in `parity.log`. It checks GGUF architecture and file type independently of the filename. BF16 reports this parity check as inapplicable.
+
 Run from a VS x64 developer PowerShell. Use the same harness source in both trees. Compile the baseline without /DGRAPH_STATS and with /Febuild/base.exe. Use each tree's own headers and libraries. Keep baseline and final outputs separate.
 
 ```powershell
