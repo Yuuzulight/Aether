@@ -50,6 +50,8 @@ struct EngineOptions {
   QuantFormat kv_quant = QuantFormat::None;     // None | AQ8_0 | AQ4_0
   bool enable_speculative = false;
   int32_t speculative_draft_tokens = 4;
+  uint32_t speculative_expert_cap = 0;
+  bool speculative_exact = false;
   bool enable_prefix_cache = true;
   std::filesystem::path engram_path;
   uint64_t engram_ram_budget_bytes = 0;
@@ -81,6 +83,7 @@ struct GenerationResult {
   double decode_tok_per_sec = 0.0;
   int32_t prefix_cache_hit_tokens = 0;
   ResidencyStats memory_stats;
+  VerificationStats verification;
   uint64_t speculative_drafted = 0;
   uint64_t speculative_accepted = 0;
   SchedulerTelemetry scheduler_telemetry{};

@@ -52,6 +52,14 @@ struct SharedExpertGpu {
   ExpertTypes types;
 };
 
+struct VerificationStats {
+  uint64_t batches = 0;
+  uint64_t h2d = 0;
+  uint64_t bytes = 0;
+  uint64_t serial_h2d_estimate = 0;
+  uint64_t dropped_experts = 0;
+};
+
 struct MoeStreamerStats {
   bool active = false;
   uint64_t vram_experts = 0;
@@ -92,7 +100,8 @@ class CudaMoeStreamer {
                        CuDevicePtr d_x, CuDevicePtr d_out, CuDevicePtr d_gate_buf,
                        CuDevicePtr d_up_buf, CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                        CuDevicePtr d_router_logits_buf, const SharedExpertGpu* shared_expert,
-                       ExpertScheduler* scheduler, uint32_t router_type = 0, uint32_t batch = 1);
+                       ExpertScheduler* scheduler, uint32_t router_type = 0, uint32_t batch = 1,
+                       VerificationStats* verification = nullptr, uint32_t cap = 0);
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;

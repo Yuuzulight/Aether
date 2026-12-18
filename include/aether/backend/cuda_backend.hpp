@@ -211,6 +211,12 @@ class CudaModelRunner {
   CudaModelRunner& operator=(const CudaModelRunner&) = delete;
 
   void reset_kv();
+  uint32_t verification_capacity() const { return prefill_batch_; }
+  // Append one next-token distribution per draft token. Caller owns rollback.
+  Status verify_draft(std::span<const int32_t> draft, std::vector<std::vector<float>>& logits,
+                      VerificationStats& stats, uint32_t cap = 0,
+                      const std::atomic<bool>* cancel = nullptr);
+
   void rollback_kv(int32_t new_seq_len) {
     if (new_seq_len >= 0 && new_seq_len <= seq_len_) {
       seq_len_ = new_seq_len;
@@ -306,7 +312,9 @@ class CudaModelRunner {
                                 const std::atomic<bool>* cancel_flag);
   Status forward_prefill_batch(std::span<const int32_t> tokens, int32_t base_pos,
                                std::span<float> logits_out, bool compute_logits,
-                               const std::atomic<bool>* cancel_flag);
+                               const std::atomic<bool>* cancel_flag,
+                               std::vector<std::vector<float>>* rows = nullptr,
+                               VerificationStats* verification = nullptr, uint32_t cap = 0);
   void release_all();
 
   CudaBackend* backend_ = nullptr;
@@ -333,7 +341,8 @@ class CudaModelRunner {
   GpuTensor embed_tokens_, final_norm_, lm_head_;
   bool tied_lm_head_ = false;
   uint64_t prefill_batches_ = 0;
-  Status run_moe(int32_t l, const GpuLayer& gl, uint32_t batch);
+  Status run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
+                 VerificationStats* verification = nullptr, uint32_t cap = 0);
   std::vector<GpuLayer> layers_;
 
   CuDevicePtr d_rope_cs_ = 0, d_mrope_cs_ = 0;

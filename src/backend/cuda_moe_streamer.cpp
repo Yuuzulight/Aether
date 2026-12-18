@@ -382,7 +382,8 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
                                       CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                                       CuDevicePtr d_router_logits_buf,
                                       const SharedExpertGpu* shared_expert,
-                                      ExpertScheduler* scheduler, uint32_t router_type, uint32_t batch) {
+                                      ExpertScheduler* scheduler, uint32_t router_type, uint32_t batch,
+                                      VerificationStats* verification, uint32_t cap) {
   if (!batch || batch > 64) return Status::err(ErrorCode::InvalidArgument, "Invalid MoE batch");
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
@@ -411,7 +412,9 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   if (st) st = drv.event_synchronize(router_done_);
   if (!st) return st;
 
-  struct Assignment { uint32_t row; float weight; };
+  struct Assignment { uint32_t row; float weight; size_t index; };
+  std::vector<int32_t> routes;
+  std::vector<double> mass(E_tot);
   std::vector<std::vector<Assignment>> groups(E_tot);
   std::vector<int32_t> order;
   std::vector<ExpertAccessRecord> recs;
@@ -455,13 +458,58 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     for (const auto& r : routed) {
       auto& group = groups[r.expert_id];
       if (group.empty()) order.push_back(r.expert_id);
-      group.push_back({row, r.weight});
+      group.push_back({row, r.weight, routes.size()});
+      if (verification) {
+        routes.push_back(r.expert_id);
+        mass[r.expert_id] += r.weight;
+      }
       if (scheduler) recs.push_back({layer_idx, r.expert_id, r.weight});
     }
   }
 
+  // Freeze residency through the last read. Consume hits before any miss can evict them.
+  std::unique_lock<std::mutex> snapshot(mu_, std::defer_lock);
+  if (verification) {
+    snapshot.lock();
+    auto resident = [&](int id) {
+      return entries_[flat_id(layer_idx, id)].tier == MemoryTier::GpuVram;
+    };
+    auto misses = std::stable_partition(order.begin(), order.end(), resident);
+    // Estimate serial demand with a layer-local LRU replay. Other layers and
+    // predictive prefetch can change actual serial traffic.
+    std::vector<uint64_t> ages(E_tot);
+    size_t occupied = 0;
+    for (int id : order) {
+      if (resident(id)) {
+        ages[id] = entries_[flat_id(layer_idx, id)].last_use;
+        ++occupied;
+      }
+    }
+    auto tick = clock_;
+    for (int id : routes) {
+      if (!ages[id]) {
+        ++verification->serial_h2d_estimate;
+        if (occupied == device_.size()) {
+          auto victim = std::min_element(ages.begin(), ages.end(), [](auto a, auto b) {
+            return a && (!b || a < b);
+          });
+          *victim = 0;
+        } else ++occupied;
+      }
+      ages[id] = ++tick;
+    }
+    if (cap && static_cast<size_t>(order.end() - misses) > cap) {
+      std::sort(misses, order.end(), [&](int a, int b) {
+        return mass[a] == mass[b] ? a < b : mass[a] > mass[b];
+      });
+      verification->dropped_experts += order.end() - misses - cap;
+      for (auto it = misses + cap; it != order.end(); ++it) groups[*it].clear();
+      order.erase(misses + cap, order.end());
+    }
+  }
+
   // Submit the first transfer before shared compute, even under a one-slot budget.
-  if (batch == 1 && !order.empty()) {
+  if (!verification && batch == 1 && !order.empty()) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto first = flat_id(layer_idx, order.front());
     if (entries_[first].tier == MemoryTier::GpuVram) ++vram_hits_;
@@ -500,11 +548,17 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   for (auto expert : order) {
     const uint64_t eid = flat_id(layer_idx, expert);
     // Keep eviction out until the last read has been queued and fenced.
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (!verification) lock.lock();
     auto& pe = entries_[eid];
-    if ((batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
+    if ((verification || batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
+    const auto before = h2d_transfers_;
     st = ensure_locked(eid);
     if (!st) return st;
+    if (verification && before != h2d_transfers_) {
+      ++verification->h2d;
+      verification->bytes += pe.packed_bytes;
+    }
     auto& slot = device_[pe.slot];
     st = drv.stream_wait_event(backend_->stream(), transfer_done_);
     if (!st) return st;
@@ -516,9 +570,10 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
       if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
       if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
-      if (st) st = matvec(d_exp_out_buf, w_down, pe.source.down_proj.dtype,
+      const auto result = d_exp_out_buf + r.index * stride;
+      if (st) st = matvec(result, w_down, pe.source.down_proj.dtype,
                           pe.source.types.down, d_swi_buf, H, INTER);
-      if (st) st = backend_->launch_axpy(d_out + r.row * stride, d_exp_out_buf, r.weight, H);
+      if (st && !verification) st = backend_->launch_axpy(d_out + r.row * stride, d_exp_out_buf, r.weight, H);
       if (!st) break;
     }
     Status fence = drv.event_record(slot.consumed, backend_->stream());
@@ -527,6 +582,18 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       return fence;
     }
     if (!st) return st;
+  }
+  if (verification) {
+    snapshot.unlock();
+    // Restore serial top-k addition order independently of device slot reuse.
+    std::vector<size_t> cursor(E_tot);
+    for (int id : routes) {
+      if (groups[id].empty()) continue;
+      const auto& r = groups[id][cursor[id]++];
+      st = backend_->launch_axpy(d_out + r.row * stride, d_exp_out_buf + r.index * stride,
+                                 r.weight, H);
+      if (!st) return st;
+    }
   }
   // Speculation must not displace an expert still needed by this layer.
   if (scheduler) {

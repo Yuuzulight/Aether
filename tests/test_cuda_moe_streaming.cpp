@@ -18,6 +18,7 @@
 #include "aether/memory/engram.hpp"
 #include "aether/format/json.hpp"
 #include "aether/model/hybrid_model.hpp"
+#include "aether/model/speculative.hpp"
 #include "aether/scheduler/schedulers.hpp"
 #include "aether/runtime/engine.hpp"
 #include "test_utils.hpp"
@@ -245,6 +246,138 @@ TEST(CudaMoeStreamingTest, DenseDecodeGraphReuseAndFallback) {
   ASSERT_TRUE(runner.forward_token(ids[0], 0, out).is_ok());
   EXPECT_EQ(out, ref[0]);
   EXPECT_EQ(runner.decode_stats().launches, stats.launches);
+}
+
+TEST(CudaMoeStreamingTest, VerifyDraft) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  ModelConfig cfg;
+  auto dir = write_synthetic_moe_checkpoint("aether_moe_verify", cfg);
+  auto archive = SafetensorsArchive::open(dir);
+  ASSERT_TRUE(archive.is_ok());
+  auto gpu = CudaBackend::create(0);
+  ASSERT_TRUE(gpu.is_ok());
+  auto model = CudaModelRunner::create(*gpu.value(), cfg, *archive.value(), 32);
+  ASSERT_TRUE(model.is_ok());
+  auto& runner = *model.value();
+  auto base = runner.allocated_vram_bytes() - runner.moe_streamer_stats().vram_used_bytes;
+  ASSERT_TRUE(runner.resize_moe_budget(base + 102400, 512 * 1024).is_ok());
+
+  // The identical prefix leaves the same final layer expert in the single slot.
+  std::vector<int32_t> repeated(8, 5);
+  std::vector<std::vector<float>> serial(9, std::vector<float>(32));
+  ASSERT_TRUE(runner.forward_token(5, 0, serial[0]).is_ok());
+  auto before = runner.moe_streamer_stats();
+  for (int i = 1; i <= 8; ++i)
+    ASSERT_TRUE(runner.forward_token(5, i, serial[i]).is_ok());
+  auto after = runner.moe_streamer_stats();
+  runner.reset_kv();
+  std::vector<std::vector<float>> rows(1, std::vector<float>(32));
+  ASSERT_TRUE(runner.forward_token(5, 0, rows[0]).is_ok());
+  auto start = runner.moe_streamer_stats();
+  VerificationStats stats;
+  ASSERT_TRUE(runner.verify_draft(repeated, rows, stats).is_ok());
+  auto end = runner.moe_streamer_stats();
+  EXPECT_EQ(rows, serial);
+  EXPECT_EQ(stats.batches, 1u);
+  EXPECT_EQ(stats.h2d, 4u);
+  EXPECT_EQ(stats.h2d, end.h2d_transfers - start.h2d_transfers);
+  EXPECT_EQ(stats.bytes, end.bytes_h2d - start.bytes_h2d);
+  EXPECT_LT(stats.h2d, after.h2d_transfers - before.h2d_transfers);
+  EXPECT_LT(stats.bytes, after.bytes_h2d - before.bytes_h2d);
+  std::cout << "K=8 serial copies=" << after.h2d_transfers - before.h2d_transfers
+            << " bytes=" << after.bytes_h2d - before.bytes_h2d
+            << " grouped copies=" << stats.h2d << " bytes=" << stats.bytes
+            << " serial estimate=" << stats.serial_h2d_estimate << std::endl;
+
+  runner.rollback_kv(1);
+  VerificationStats capped;
+  rows.resize(1);
+  ASSERT_TRUE(runner.verify_draft(repeated, rows, capped, 1).is_ok());
+  EXPECT_EQ(capped.h2d, 2u);
+  EXPECT_EQ(capped.dropped_experts, 2u);
+  EXPECT_NE(rows, serial);
+
+  std::vector<int32_t> greedy;
+  runner.reset_kv();
+  ASSERT_TRUE(runner.forward_token(3, 0, serial[0]).is_ok());
+  for (int i = 0; i < 5; ++i) {
+    auto& l = serial[i];
+    greedy.push_back(static_cast<int32_t>(std::max_element(l.begin(), l.end()) - l.begin()));
+    ASSERT_TRUE(runner.forward_token(greedy.back(), i + 1, serial[i + 1]).is_ok());
+  }
+  for (int hits = 0; hits <= 4; ++hits) {
+    auto draft = std::vector<int32_t>(greedy.begin(), greedy.begin() + 4);
+    if (hits < 4) draft[hits] = (draft[hits] + 1) % 32;
+    runner.rollback_kv(1);
+    rows.assign(1, serial[0]);
+    ASSERT_TRUE(runner.verify_draft(draft, rows, stats).is_ok());
+    ASSERT_EQ(runner.seq_len(), 5);
+    auto result = SpeculativeVerifier::verify_greedy(draft, rows);
+    ASSERT_EQ(result.draft_hits, hits);
+    EXPECT_EQ(result.accepted_tokens, std::vector<int32_t>(greedy.begin(), greedy.begin() + hits + 1));
+    runner.rollback_kv(1 + hits);
+    std::vector<float> continuation(32);
+    ASSERT_TRUE(runner.forward_token(result.accepted_tokens.back(), 1 + hits, continuation).is_ok());
+    EXPECT_EQ(continuation, serial[hits + 1]);
+  }
+
+  // With all experts resident a cap must leave all selected contributions intact.
+  ASSERT_TRUE(runner.resize_moe_budget(0, 0).is_ok());
+  for (int pass = 0; pass < 2; ++pass) {
+    runner.reset_kv();
+    rows.assign(1, std::vector<float>(32));
+    ASSERT_TRUE(runner.forward_token(3, 0, rows[0]).is_ok());
+    VerificationStats warm;
+    ASSERT_TRUE(runner.verify_draft(greedy, rows, warm, pass).is_ok());
+    if (pass) {
+      EXPECT_EQ(warm.h2d, 0u);
+      EXPECT_EQ(warm.dropped_experts, 0u);
+      EXPECT_TRUE(std::equal(rows.begin(), rows.end(), serial.begin()));
+    }
+  }
+}
+
+TEST(CudaMoeStreamingTest, EngineSpeculativeGreedy) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  ModelConfig cfg;
+  auto dir = write_synthetic_moe_checkpoint("aether_engine_verify", cfg);
+  EngineOptions opts;
+  opts.device = DeviceSelection::Cuda;
+  opts.context_limit = 32;
+  SamplingParams sampling;
+  sampling.temperature = 0;
+  sampling.repeat_penalty = 1;
+  std::vector<int32_t> prompt(8, 5), reference;
+  for (int mode = 0; mode < 4; ++mode) {
+    opts.enable_speculative = mode != 0;
+    opts.speculative_expert_cap = mode >= 2 ? 1 : 0;
+    opts.speculative_exact = mode == 3;
+    auto engine = InferenceEngine::load(dir, opts);
+    ASSERT_TRUE(engine.is_ok()) << engine.status().to_string();
+    ASSERT_TRUE(engine.value()->using_cuda());
+    TierBudget budget{};
+    budget.vram_bytes = 1;  // Force a single streaming slot after loading dense weights.
+    engine.value()->set_tier_budget(budget);
+    auto result = engine.value()->generate(prompt, 12, sampling);
+    ASSERT_TRUE(result.is_ok()) << result.status().to_string();
+    const auto& r = result.value();
+    if (!mode) {
+      reference = r.generated_tokens;
+      EXPECT_EQ(r.verification.batches, 0u);
+      continue;
+    }
+    EXPECT_GT(r.verification.batches, 0u);
+    EXPECT_GE(r.speculative_drafted, 4u);
+    if (mode == 2) {
+      EXPECT_GT(r.verification.dropped_experts, 0u);
+      EXPECT_LE(r.verification.h2d, 2 * r.verification.batches);
+    } else {
+      EXPECT_EQ(r.verification.dropped_experts, 0u);
+      EXPECT_EQ(r.generated_tokens, reference);
+    }
+  }
 }
 
 void check_chunked_prefill(bool dense) {
@@ -678,6 +811,7 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
     return float(std::inner_product(v.begin(), v.end(), w.begin() + row * v.size(), 0.));
   };
   auto input = normalize(x);
+  std::vector<float> first_only;
   for (int e = 0; e < 2; ++e) {
     std::vector<float> swi(m);
     for (int i = 0; i < m; ++i) {
@@ -685,6 +819,7 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
       swi[i] = a / (1 + std::exp(-a)) * dot(u, e * m + i, input);
     }
     for (int i = 0; i < h; ++i) x[i] += 0.5f * dot(d, e * h + i, swi);
+    if (!e) first_only = normalize(x);
   }
   if (tokens) {
     const auto v = normalize(x);
@@ -702,9 +837,11 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   ASSERT_TRUE(runner.is_ok()) << runner.status().to_string();
   ASSERT_TRUE(runner.value()->resize_moe_budget(1, 2 * slot).is_ok());
   std::vector<float> observed(h);
+  std::vector<std::vector<float>> serial;
   for (int pos = 0; pos < 4; ++pos) {
     auto status = runner.value()->forward_token(0, pos, observed);
     ASSERT_TRUE(status.is_ok()) << status.to_string();
+    serial.push_back(observed);
     for (int i = 0; i < h; ++i) ASSERT_NEAR(expected[i], observed[i], 1e-3f) << i;
   }
   const auto stats = runner.value()->moe_streamer_stats();
@@ -714,12 +851,34 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   EXPECT_EQ(stats.d2h_evictions, 7u);
   EXPECT_GT(stats.ram_hits, 0u);
   runner.value()->reset_kv();
+  // The last serial expert is still in the only slot. Consume it first,
+  // then load the other expert without losing either contribution.
+  aether::VerificationStats verification;
+  std::vector<std::vector<float>> rows;
+  ASSERT_TRUE(runner.value()->verify_draft(std::vector<int32_t>(4, 0), rows, verification, 1).is_ok());
+  EXPECT_EQ(rows, serial);
+  EXPECT_EQ(verification.h2d, 1u);
+  EXPECT_EQ(verification.dropped_experts, 0u);
+  runner.value()->reset_kv();
   const std::vector<int32_t> packed_prompt(tokens ? tokens : 4, 0);
   ASSERT_TRUE(runner.value()->forward_sequence(packed_prompt, observed).is_ok());
   EXPECT_EQ(runner.value()->prefill_batches(), 1u);
   for (int i = 0; i < h; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
   std::cout << path.filename() << " slot=" << stats.vram_used_bytes << " H2D=" << stats.bytes_h2d << '\n';
   runner.value().reset();
+  if (!tokens) {
+    // Both router logits are zero. A cold cap of one must pick expert 0
+    // and retain its original half weight.
+    auto cold = aether::CudaModelRunner::create_from_gguf(*cuda.value(), cfg.value(), *gguf.value(), 8);
+    ASSERT_TRUE(cold.is_ok());
+    rows.clear();
+    verification = {};
+    ASSERT_TRUE(cold.value()->verify_draft(packed_prompt, rows, verification, 1).is_ok());
+    EXPECT_EQ(verification.h2d, 1u);
+    EXPECT_EQ(verification.dropped_experts, 1u);
+    for (const auto& row : rows)
+      for (int i = 0; i < h; ++i) ASSERT_NEAR(first_only[i], row[i], 1e-3f);
+  }
   gguf.value().reset();
   if (gate != down) {
     aether::EngineOptions opts;
