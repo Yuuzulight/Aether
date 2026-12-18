@@ -7,6 +7,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <span>
+#include <atomic>
 #include <unordered_set>
 #include <vector>
 
@@ -22,8 +24,9 @@ namespace aether {
 
 class CudaBackend;
 
-// Nonzero types select the packed GGML layout (AQ4_0/AQ8_0 use Q4_0/Q8_0).
+// Except for the private AQ2 tag, nonzero types select the packed GGML layout (AQ4_0/AQ8_0 use Q4_0/Q8_0).
 struct ExpertTypes {
+  static constexpr uint32_t aq2 = 0x80000002u;
   uint32_t gate = 0, up = 0, down = 0;
 };
 
@@ -75,6 +78,9 @@ struct MoeStreamerStats {
   uint64_t d2h_evictions = 0;
   uint64_t bytes_h2d = 0;
   uint64_t bytes_read_backing = 0;
+  uint64_t bytes_aq2 = 0, bytes_aq4 = 0, bytes_other = 0, bytes_padding = 0;
+  uint64_t prefetch_hits = 0, prefetch_misses = 0, prefetch_unused = 0;
+  uint64_t prefetch_skipped = 0, prefetch_submitted = 0;
   uint64_t prefetch_requests = 0;
   uint64_t prefetch_completed = 0;
 };
@@ -92,6 +98,8 @@ class CudaMoeStreamer {
   CudaMoeStreamer(const CudaMoeStreamer&) = delete;
   CudaMoeStreamer& operator=(const CudaMoeStreamer&) = delete;
 
+  Status prefetch_experts(int32_t layer_idx, std::span<const int32_t> expert_ids);
+  void cancel_prefetch();
   Status prefetch_expert_async(int32_t layer_idx, int32_t expert_id);
   Status synchronize_prefetch();
   Status resize_budget(uint64_t new_vram_budget_bytes, uint64_t new_ram_budget_bytes);
@@ -131,6 +139,8 @@ class CudaMoeStreamer {
   struct DeviceSlot {
     CuDevicePtr ptr = 0;
     CuEvent consumed = nullptr;
+    CuEvent ready = nullptr;
+    bool predicted = false;
     uint64_t owner = empty;
   };
   struct HostSlot {
@@ -145,7 +155,7 @@ class CudaMoeStreamer {
   float* logits_ = nullptr;
   CuEvent router_done_ = nullptr;
   Status resize_slots_locked(size_t devices, size_t hosts);
-  Status ensure_locked(uint64_t eid);
+  Status ensure_locked(uint64_t eid, bool speculative = false);
   size_t take_host_locked();
   CudaBackend* backend_ = nullptr;
   MoeConfig moe_cfg_{};
@@ -155,7 +165,12 @@ class CudaMoeStreamer {
   size_t max_expert_bytes_ = 0;
 
   CuStream transfer_stream_ = nullptr;
-  CuEvent transfer_done_ = nullptr;
+  MoeStreamerStats counters_;
+  std::atomic<int32_t> active_layer_{-1};
+  std::atomic<uint64_t> generation_{0};
+  // Optional caller-owned timing events for isolated profiling.
+  friend struct MoeTransferProbe;
+  CuEvent profile_start_ = nullptr, profile_end_ = nullptr;
 
   mutable std::mutex mu_;
   std::vector<ExpertEntry> entries_;

@@ -65,7 +65,9 @@ class CudaDriver {
 
   Status stream_synchronize(CuStream stream);
 
-  Result<CuEvent> create_event();
+  Result<CuEvent> create_event(bool timing = false);
+  bool event_ready(CuEvent ev);
+  Result<float> elapsed_ms(CuEvent start, CuEvent end);
   Status destroy_event(CuEvent ev);
   Status event_synchronize(CuEvent ev);
   Status event_record(CuEvent ev, CuStream stream);
