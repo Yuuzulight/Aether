@@ -59,6 +59,8 @@ using fn_cuMemcpyDtoDAsync_v2 = CUresult(CUDAAPI*)(uint64_t, uint64_t, size_t, v
 using fn_cuStreamCreate = CUresult(CUDAAPI*)(void**, unsigned int);
 using fn_cuStreamDestroy_v2 = CUresult(CUDAAPI*)(void*);
 using fn_cuStreamSynchronize = CUresult(CUDAAPI*)(void*);
+using fn_cuEventQuery = CUresult(CUDAAPI*)(void*);
+using fn_cuEventElapsedTime = CUresult(CUDAAPI*)(float*, void*, void*);
 using fn_cuEventCreate = CUresult(CUDAAPI*)(void**, unsigned int);
 using fn_cuEventDestroy_v2 = CUresult(CUDAAPI*)(void*);
 using fn_cuEventSynchronize = CUresult(CUDAAPI*)(void*);
@@ -110,6 +112,8 @@ struct CudaDriver::Api {
   fn_cuStreamCreate cuStreamCreate = nullptr;
   fn_cuStreamDestroy_v2 cuStreamDestroy = nullptr;
   fn_cuStreamSynchronize cuStreamSynchronize = nullptr;
+  fn_cuEventQuery cuEventQuery = nullptr;
+  fn_cuEventElapsedTime cuEventElapsedTime = nullptr;
   fn_cuEventCreate cuEventCreate = nullptr;
   fn_cuEventDestroy_v2 cuEventDestroy = nullptr;
   fn_cuEventSynchronize cuEventSynchronize = nullptr;
@@ -217,6 +221,8 @@ bool CudaDriver::ensure_loaded() {
       req(api_->cuStreamCreate, "cuStreamCreate") &&
       req(api_->cuStreamDestroy, "cuStreamDestroy_v2") &&
       req(api_->cuStreamSynchronize, "cuStreamSynchronize") &&
+      req(api_->cuEventQuery, "cuEventQuery") &&
+      req(api_->cuEventElapsedTime, "cuEventElapsedTime") &&
       req(api_->cuEventCreate, "cuEventCreate") &&
       req(api_->cuEventDestroy, "cuEventDestroy_v2") &&
       req(api_->cuEventSynchronize, "cuEventSynchronize") &&
@@ -431,11 +437,22 @@ Status CudaDriver::stream_synchronize(CuStream stream) {
   return r == CUDA_SUCCESS ? Status::ok() : cu_err("cuStreamSynchronize", r);
 }
 
-Result<CuEvent> CudaDriver::create_event() {
+Result<CuEvent> CudaDriver::create_event(bool timing) {
   void* ev = nullptr;
-  const CUresult r = api_->cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING);
+  const CUresult r = api_->cuEventCreate(&ev, timing ? 0 : CU_EVENT_DISABLE_TIMING);
   if (r != CUDA_SUCCESS) return cu_err("cuEventCreate", r);
   return ev;
+}
+
+bool CudaDriver::event_ready(CuEvent ev) {
+  return api_->cuEventQuery(ev) == CUDA_SUCCESS;
+}
+
+Result<float> CudaDriver::elapsed_ms(CuEvent start, CuEvent end) {
+  float ms;
+  auto r = api_->cuEventElapsedTime(&ms, start, end);
+  if (r != CUDA_SUCCESS) return cu_err("cuEventElapsedTime", r);
+  return ms;
 }
 
 Status CudaDriver::destroy_event(CuEvent ev) {

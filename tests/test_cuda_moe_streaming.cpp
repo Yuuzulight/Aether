@@ -27,7 +27,7 @@ namespace {
 
 std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::ModelConfig& cfg_out,
     aether::QuantFormat format = aether::QuantFormat::None, aether::QuantManifest* manifest = nullptr,
-    bool dense = false, bool embedding_only = false) {
+    bool dense = false, bool embedding_only = false, bool mixed = false) {
   auto dir = std::filesystem::temp_directory_path() / tag;
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -128,16 +128,18 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
       if (embedding_only ? name != "model.embed_tokens.weight"
                          : name.find(".experts.") == std::string::npos) continue;
       const auto rows = tensor.shape()[0], cols = tensor.shape()[1];
-      const auto stride = aether::quant_row_bytes(format, cols).value();
+      const auto fmt = mixed && name.find("up_proj") != std::string::npos
+                           ? aether::QuantFormat::AQ4_0 : format;
+      const auto stride = aether::quant_row_bytes(fmt, cols).value();
       auto packed = aether::Tensor::zeros({rows * int64_t(stride)}, aether::DType::U8).value();
       for (int64_t r = 0; r < rows; ++r) {
         auto bytes = packed.raw_bytes().subspan(r * stride, stride);
         auto values = tensor.mutable_f32().subspan(r * cols, cols);
-        EXPECT_TRUE(aether::quantize_row(format, values, bytes).is_ok());
-        if (!manifest) EXPECT_TRUE(aether::dequantize_row(format, bytes, values).is_ok());
+        EXPECT_TRUE(aether::quantize_row(fmt, values, bytes).is_ok());
+        if (!manifest) EXPECT_TRUE(aether::dequantize_row(fmt, bytes, values).is_ok());
       }
       if (manifest) {
-        manifest->tensors[name] = {name, format, rows, cols};
+        manifest->tensors[name] = {name, fmt, rows, cols};
         tensor = std::move(packed);
       }
     }
@@ -731,16 +733,16 @@ TEST(CudaMoeStreamingTest, FloatTransferBaselinesAndInvalidPackedViews) {
   }
 }
 
-void check_packed_aq(aether::QuantFormat format, size_t slot) {
+void check_packed_aq(aether::QuantFormat format, size_t slot, bool mixed = false) {
   if (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available())
     GTEST_SKIP();
   aether::ModelConfig cfg;
   aether::QuantManifest manifest;
   const std::string tag = std::string("aether_test_") + aether::quant_format_name(format);
   auto packed = aether::SafetensorsArchive::open(
-      write_synthetic_moe_checkpoint(tag.c_str(), cfg, format, &manifest));
+      write_synthetic_moe_checkpoint(tag.c_str(), cfg, format, &manifest, false, false, mixed));
   auto ref = aether::SafetensorsArchive::open(
-      write_synthetic_moe_checkpoint((tag + "_ref").c_str(), cfg, format));
+      write_synthetic_moe_checkpoint((tag + "_ref").c_str(), cfg, format, nullptr, false, false, mixed));
   ASSERT_TRUE(packed && ref);
   auto model = aether::HybridTransformerModel::load_moe(cfg, *ref.value());
   ASSERT_TRUE(model.is_ok());
@@ -753,10 +755,14 @@ void check_packed_aq(aether::QuantFormat format, size_t slot) {
   ASSERT_TRUE(runner.is_ok()) << runner.status().to_string();
   ASSERT_TRUE(runner.value()->resize_moe_budget(1, slot * 4).is_ok());
   std::vector<float> observed(cfg.vocab_size), expected(cfg.vocab_size);
+  float max_error = 0;
   for (int pos = 0; pos < 5; ++pos) {
     ASSERT_TRUE(model.value().forward_token(cpu, pos, pos, state.value(), expected).is_ok());
     ASSERT_TRUE(runner.value()->forward_token(pos, pos, observed).is_ok());
-    for (int i = 0; i < cfg.vocab_size; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
+    for (int i = 0; i < cfg.vocab_size; ++i) {
+      max_error = std::max(max_error, std::abs(expected[i] - observed[i]));
+      EXPECT_NEAR(expected[i], observed[i], 1e-3f);
+    }
   }
   const auto stats = runner.value()->moe_streamer_stats();
   EXPECT_EQ(stats.vram_used_bytes, slot);
@@ -768,9 +774,19 @@ void check_packed_aq(aether::QuantFormat format, size_t slot) {
   ASSERT_TRUE(runner.value()->forward_sequence(packed_prompt, observed).is_ok());
   EXPECT_EQ(runner.value()->prefill_batches(), 1u);
   for (int i = 0; i < cfg.vocab_size; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
-  std::cout << tag << " slot=" << stats.vram_used_bytes << " H2D=" << stats.bytes_h2d << '\n';
+  EXPECT_EQ(stats.bytes_padding, 0u);
+  if (format == aether::QuantFormat::AQ2_0) {
+    EXPECT_EQ(stats.bytes_aq2, mixed ? 122880u : 184320u);
+    EXPECT_EQ(stats.bytes_aq4, mixed ? 92160u : 0u);
+  }
+  if (format == aether::QuantFormat::AQ4_0) EXPECT_EQ(stats.bytes_aq4, 276480u);
+  std::cout << tag << " max_decode_error=" << max_error << " slot=" << stats.vram_used_bytes << " H2D=" << stats.bytes_h2d << '\n';
 }
 
+TEST(CudaMoeStreamingTest, PackedAQ2) { check_packed_aq(aether::QuantFormat::AQ2_0, 9216); }
+TEST(CudaMoeStreamingTest, PackedMixedAQ2AQ4) {
+  check_packed_aq(aether::QuantFormat::AQ2_0, 10752, true);
+}
 TEST(CudaMoeStreamingTest, PackedAQ4) { check_packed_aq(aether::QuantFormat::AQ4_0, 13824); }
 TEST(CudaMoeStreamingTest, PackedAQ8) { check_packed_aq(aether::QuantFormat::AQ8_0, 26112); }
 
@@ -973,3 +989,159 @@ TEST(CudaMoeStreamingTest, SlabQ6K) { check_gguf_slabs(14, 14, 14, 322560); }
 TEST(CudaMoeStreamingTest, SlabMixed) { check_gguf_slabs(12, 12, 14, 254976); }
 
 }  // namespace
+
+namespace aether {
+struct MoeTransferProbe {
+  static void attach(CudaMoeStreamer& cache, CuEvent start, CuEvent end) {
+    cache.profile_start_ = start;
+    cache.profile_end_ = end;
+  }
+};
+}  // namespace aether
+
+TEST(CudaMoeStreamingTest, PrefetchOrderingAndOverlap) {
+  using namespace aether;
+  auto& drv = CudaDriver::instance();
+  if (aether::testing::aether_skip_gpu_tests() || !drv.available()) GTEST_SKIP();
+  auto gpu = CudaBackend::create(0);
+  ASSERT_TRUE(gpu.is_ok()) << gpu.status().to_string();
+  auto& backend = *gpu.value();
+  constexpr int h = 1024;
+  constexpr size_t stride = h * sizeof(float);
+  MoeConfig mc{};
+  mc.num_routed_experts = 2;
+  mc.num_experts_per_tok = 1;
+  mc.norm_topk_prob = true;
+  mc.moe_intermediate_size = h;
+  std::vector<std::byte> weights(h * h / 32 * 12), zeros(weights.size());
+  // Constant 1/1024 from each AQ2 block minimum, zero scale.
+  for (size_t i = 3; i < weights.size(); i += 12) weights[i] = std::byte{0x14};
+  LayerExpertSources layer;
+  for (auto* data : {weights.data(), zeros.data()}) {
+    TensorView v{data, weights.size(), {h, h}, DType::U8};
+    layer.experts.push_back({v, v, v, {ExpertTypes::aq2, ExpertTypes::aq2, ExpertTypes::aq2}});
+  }
+  auto buf = drv.mem_alloc((h + 9) * stride);
+  ASSERT_TRUE(buf.is_ok());
+  const auto w = buf.value(), x = w + h * stride;
+  std::vector<float> init((h + 9) * h);
+  std::fill_n(init.begin() + h * h, h, 1.f);
+  ASSERT_TRUE(drv.memcpy_htod(w, init.data(), init.size() * sizeof(float)).is_ok());
+  CuEvent begin, end, copy, copied;
+  for (auto* ev : {&begin, &end, &copy, &copied}) {
+    auto created = drv.create_event(true);
+    ASSERT_TRUE(created.is_ok());
+    *ev = created.value();
+  }
+  auto consume = [&](CudaMoeStreamer& cache, int l, ExpertScheduler* scheduler = nullptr) {
+    return cache.forward_layer(l, w, DType::F32, x, x + stride, x + 2 * stride,
+        x + 3 * stride, x + 4 * stride, x + 5 * stride, x + 6 * stride, nullptr, scheduler);
+  };
+  const int32_t ids[] = {0, 0, -1, 2};
+  for (bool enabled : {false, true}) {
+    auto made = CudaMoeStreamer::create(backend, mc, h, {layer, layer}, 1, 1);
+    ASSERT_TRUE(made.is_ok()) << made.status().to_string();
+    auto& cache = *made.value();
+    ASSERT_TRUE(cache.prefetch_expert_async(0, 1).is_ok());
+    ASSERT_TRUE(cache.synchronize_prefetch().is_ok());
+    ASSERT_TRUE(consume(cache, 0).is_ok());
+    ASSERT_TRUE(drv.stream_synchronize(backend.stream()).is_ok());
+    EXPECT_EQ(cache.stats().prefetch_unused, 1u);
+    EXPECT_EQ(cache.stats().prefetch_misses, 1u);
+    MoeTransferProbe::attach(cache, copy, copied);
+    float overlap = 0, compute_ms = 0, copy_ms = 0;
+    int overlaps = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 1; i <= 8; ++i) {
+      ASSERT_TRUE(drv.event_record(begin, backend.stream()).is_ok());
+      // Independent current-layer work with a disjoint output.
+      for (int j = 0; j < 32; ++j)
+        ASSERT_TRUE(backend.launch_matvec(x + 7 * stride, w, DType::F32, x, h, h).is_ok());
+      ASSERT_TRUE(drv.event_record(end, backend.stream()).is_ok());
+      if (enabled) ASSERT_TRUE(cache.prefetch_experts(i % 2, ids).is_ok());
+      ASSERT_TRUE(consume(cache, i % 2).is_ok());
+      ASSERT_TRUE(drv.stream_synchronize(backend.stream()).is_ok());
+      ASSERT_TRUE(cache.synchronize_prefetch().is_ok());
+      const float duration = drv.elapsed_ms(begin, end).value();
+      const float left = drv.elapsed_ms(begin, copy).value();
+      const float right = drv.elapsed_ms(begin, copied).value();
+      const float common = std::max(0.f, std::min(duration, right) - std::max(0.f, left));
+      overlap += common;
+      overlaps += common > 0;
+      compute_ms += duration;
+      copy_ms += drv.elapsed_ms(copy, copied).value();
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    std::vector<float> out(h);
+    ASSERT_TRUE(drv.memcpy_dtoh(out.data(), x + stride, stride).is_ok());
+    for (float value : out) ASSERT_NEAR(value, 0.73105858f, 1e-5f);
+    auto stats = cache.stats();
+    EXPECT_EQ(stats.h2d_transfers, 10u);
+    EXPECT_EQ(stats.prefetch_hits + stats.prefetch_misses, 9u);
+    if (!enabled) EXPECT_EQ(stats.prefetch_hits, 0u);
+    std::cout << "prefetch=" << enabled << " wall_ms=" << ms << " compute_ms=" << compute_ms
+              << " dma_ms=" << copy_ms << " overlap_ms=" << overlap << " overlaps=" << overlaps
+              << " hits=" << stats.prefetch_hits << " misses=" << stats.prefetch_misses
+              << " unused=" << stats.prefetch_unused << " submitted=" << stats.prefetch_submitted
+              << " skipped=" << stats.prefetch_skipped << '\n';
+    ASSERT_TRUE(cache.prefetch_experts(1, ids).is_ok());
+    ASSERT_TRUE(cache.synchronize_prefetch().is_ok());
+    ASSERT_TRUE(consume(cache, 1).is_ok());
+    EXPECT_EQ(cache.stats().prefetch_hits, stats.prefetch_hits + 1);
+    EXPECT_EQ(cache.stats().h2d_transfers, 11u);
+    ASSERT_TRUE(cache.prefetch_experts(0, ids).is_ok());
+    cache.cancel_prefetch();
+    ASSERT_TRUE(cache.synchronize_prefetch().is_ok());
+  }
+  // Train the actual scheduler, then leave a second device and staging slot free.
+  SchedulerConfig sc;
+  sc.num_layers = sc.experts_per_layer = 2;
+  sc.vram_expert_capacity = sc.ram_expert_capacity = 2;
+  PredictiveCoActivationScheduler scheduler(sc);
+  for (int i = 0; i < 4; ++i) {
+    ExpertAccessRecord route{i % 2, 0, 1.f};
+    ASSERT_TRUE(scheduler.observe_routing({&route, 1}).is_ok());
+  }
+  const size_t budget = 6 * weights.size();
+  auto pair = CudaMoeStreamer::create(backend, mc, h, {layer, layer}, budget, budget);
+  ASSERT_TRUE(pair.is_ok());
+  ASSERT_TRUE(consume(*pair.value(), 0, &scheduler).is_ok());
+  ASSERT_TRUE(pair.value()->synchronize_prefetch().is_ok());
+  EXPECT_EQ(pair.value()->stats().prefetch_submitted, 1u);
+  ASSERT_TRUE(consume(*pair.value(), 1, &scheduler).is_ok());
+  ASSERT_TRUE(drv.stream_synchronize(backend.stream()).is_ok());
+  EXPECT_EQ(pair.value()->stats().prefetch_hits, 1u);
+  EXPECT_EQ(pair.value()->stats().h2d_transfers, 2u);
+  for (auto ev : {begin, end, copy, copied}) drv.destroy_event(ev);
+  drv.mem_free(w);
+}
+
+TEST(CudaMoeStreamingTest, AQ2ExactDyadicMatvec) {
+  using namespace aether;
+  auto& drv = CudaDriver::instance();
+  if (aether::testing::aether_skip_gpu_tests() || !drv.available()) GTEST_SKIP();
+  auto gpu = CudaBackend::create(0);
+  ASSERT_TRUE(gpu.is_ok());
+  constexpr int rows = 9, cols = 96;
+  std::vector<float> x(cols), row(cols), expected(rows), actual(rows);
+  std::vector<std::byte> packed(rows * 36);
+  for (int i = 0; i < cols; ++i) x[i] = float(i % 11 - 5);
+  for (int r = 0; r < rows; ++r) {
+    auto bytes = std::span(packed).subspan(r * 36, 36);
+    for (int i = 0; i < cols; ++i) row[i] = float((i * 7 + r) % 4) * 0.5f - r;
+    ASSERT_TRUE(quantize_row(QuantFormat::AQ2_0, row, bytes).is_ok());
+    ASSERT_TRUE(dequantize_row(QuantFormat::AQ2_0, bytes, row).is_ok());
+    expected[r] = std::inner_product(row.begin(), row.end(), x.begin(), 0.f);
+  }
+  auto buf = drv.mem_alloc(packed.size() + (rows + cols) * sizeof(float));
+  ASSERT_TRUE(buf.is_ok());
+  const auto dx = buf.value() + packed.size(), dy = dx + cols * sizeof(float);
+  ASSERT_TRUE(drv.memcpy_htod(buf.value(), packed.data(), packed.size()).is_ok());
+  ASSERT_TRUE(drv.memcpy_htod(dx, x.data(), cols * sizeof(float)).is_ok());
+  ASSERT_TRUE(gpu.value()->launch_matvec_gguf(dy, buf.value(), ExpertTypes::aq2, dx, rows, cols));
+  ASSERT_TRUE(drv.stream_synchronize(gpu.value()->stream()).is_ok());
+  ASSERT_TRUE(drv.memcpy_dtoh(actual.data(), dy, rows * sizeof(float)).is_ok());
+  EXPECT_EQ(actual, expected);
+  drv.mem_free(buf.value());
+}

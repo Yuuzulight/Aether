@@ -128,6 +128,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_fn(backend->fn_mv_bf16_, "matvec_bf16");
   if (st) st = load_fn(backend->fn_mv_f16_, "matvec_f16");
   if (st) st = load_fn(backend->fn_mv_aq8_, "matvec_aq8_0");
+  if (st) st = load_fn(backend->fn_mv_aq2_, "matvec_aq2_0");
   if (st) st = load_fn(backend->fn_mv_aq4_, "matvec_aq4_0");
   if (st) st = load_fn(backend->fn_add_f32_, "add_inplace_f32");
   if (st) st = load_fn(backend->fn_bias_bf16_, "add_bias_bf16");
@@ -265,7 +266,8 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
     return Status::err(ErrorCode::InvalidArgument, "Incomplete GGUF block");
   if (dp4a_ && projection_index(ggml_type) >= 0 && in_dim >= 128)
     return launch_dp4a(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
-  if (ggml_type == 2) fn = fn_mv_aq4_;
+  if (ggml_type == ExpertTypes::aq2) fn = fn_mv_aq2_;
+  else if (ggml_type == 2) fn = fn_mv_aq4_;
   else if (ggml_type == 8) fn = fn_mv_aq8_;
   else if (ggml_type == 12) {
     if (d_w & 3) fn = fn_mv_q4k_;
@@ -1279,7 +1281,8 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
             if (q.rows != (down ? cfg.hidden_size : inter) ||
                 q.cols != (down ? inter : cfg.hidden_size))
               return Status::err(ErrorCode::BoundsError, "Wrong expert shape: " + ep + name);
-            if (q.format == QuantFormat::AQ4_0) type = uint32_t(GgmlType::Q4_0);
+            if (q.format == QuantFormat::AQ2_0) type = ExpertTypes::aq2;
+            else if (q.format == QuantFormat::AQ4_0) type = uint32_t(GgmlType::Q4_0);
             else if (q.format == QuantFormat::AQ8_0) type = uint32_t(GgmlType::Q8_0);
             else return Status::err(ErrorCode::Unimplemented, "Unsupported expert: " + ep + name);
             return Status::ok();

@@ -1349,6 +1349,90 @@ L_AQ4_RED:
 L_AQ4_DONE:
     ret;
 }
+
+// AQ2_0: half scale, half minimum, 32 little-endian two-bit codes.
+.visible .entry matvec_aq2_0(
+    .param .u64 p_out,
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u32 p_out_dim,
+    .param .u32 p_in_dim
+) {
+    .reg .u64 %rd<16>;
+    .reg .u32 %r<18>;
+    .reg .b16 %hb<4>;
+    .reg .f16 %hf<4>;
+    .reg .s32 %ri<4>;
+    .reg .f32 %f<10>;
+    .reg .pred %p<4>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u64 %rd2, [p_w];
+    ld.param.u64 %rd3, [p_x];
+    ld.param.u32 %r1, [p_out_dim];
+    ld.param.u32 %r2, [p_in_dim];
+
+    mov.u32 %r3, %tid.x;
+    shr.u32 %r4, %r3, 5;             // warp_id
+    and.b32 %r5, %r3, 31;            // lane 0..31
+    mov.u32 %r6, %ctaid.x;
+    mad.lo.u32 %r7, %r6, 8, %r4;     // row
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra L_AQ2_DONE;
+
+    shr.u32 %r8, %r2, 5;             // num_blocks_per_row
+    mul.lo.u32 %r9, %r8, 12;         // row_bytes
+    cvt.u64.u32 %rd4, %r7;
+    cvt.u64.u32 %rd5, %r9;
+    mul.lo.u64 %rd6, %rd4, %rd5;
+    add.u64 %rd2, %rd2, %rd6;
+
+
+    shr.u32 %r11, %r5, 2;
+    and.b32 %r12, %r5, 3;
+    shl.b32 %r13, %r12, 1;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r10, 0;
+L_AQ2_BLK:
+    ld.global.b16 %hb1, [%rd2];
+    ld.global.b16 %hb2, [%rd2+2];
+    cvt.f32.f16 %f2, %hb1;
+    cvt.f32.f16 %f3, %hb2;
+    cvt.u64.u32 %rd7, %r11;
+    add.u64 %rd8, %rd2, %rd7;
+    ld.global.u8 %r14, [%rd8+4];
+    bfe.u32 %r15, %r14, %r13, 2;
+    cvt.rn.f32.u32 %f4, %r15;
+    fma.rn.f32 %f4, %f4, %f2, %f3;
+    mad.lo.u32 %r16, %r10, 32, %r5;
+    mul.wide.u32 %rd11, %r16, 4;
+    add.u64 %rd11, %rd3, %rd11;
+    ld.global.f32 %f6, [%rd11];
+    fma.rn.f32 %f1, %f4, %f6, %f1;
+    add.u64 %rd2, %rd2, 12;
+    add.u32 %r10, %r10, 1;
+    setp.lt.u32 %p2, %r10, %r8;
+    @%p2 bra L_AQ2_BLK;
+
+
+    shfl.sync.down.b32 %f5, %f1, 16, 31, 0xffffffff;
+    add.f32 %f1, %f1, %f5;
+    shfl.sync.down.b32 %f5, %f1, 8, 31, 0xffffffff;
+    add.f32 %f1, %f1, %f5;
+    shfl.sync.down.b32 %f5, %f1, 4, 31, 0xffffffff;
+    add.f32 %f1, %f1, %f5;
+    shfl.sync.down.b32 %f5, %f1, 2, 31, 0xffffffff;
+    add.f32 %f1, %f1, %f5;
+    shfl.sync.down.b32 %f5, %f1, 1, 31, 0xffffffff;
+    add.f32 %f1, %f1, %f5;
+
+    setp.ne.u32 %p2, %r5, 0;
+    @%p2 bra L_AQ2_DONE;
+    shl.b64 %rd12, %rd4, 2;
+    add.u64 %rd12, %rd1, %rd12;
+    st.global.f32 [%rd12], %f1;
+L_AQ2_DONE:
+    ret;
+}
 )ptx";
 
 }  // namespace aether
