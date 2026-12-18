@@ -7,6 +7,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -629,7 +630,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       bool invalid = !request || !request.value().is_array();
       bool missing = !engine_;
       std::vector<float> scales(adapters.size());
-      std::vector<bool> seen(adapters.size());
+      std::map<int64_t, float> requested;
       if (!invalid) {
         for (const auto& entry : request.value().as_array()) {
           const auto* id = entry.get("id");
@@ -640,17 +641,19 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
             invalid = true;
             break;
           }
-          const size_t i = static_cast<size_t>(id->as_int());
-          if (i >= scales.size()) {
-            missing = true;
-            continue;
-          }
-          if (seen[i]) {
+          if (!requested.emplace(id->as_int(), static_cast<float>(scale->as_double())).second) {
             invalid = true;
             break;
           }
-          seen[i] = true;
-          scales[i] = static_cast<float>(scale->as_double());
+        }
+      }
+      if (!invalid) {
+        for (const auto& [id, scale] : requested) {
+          if (static_cast<uint64_t>(id) >= scales.size()) {
+            missing = true;
+            break;
+          }
+          scales[static_cast<size_t>(id)] = scale;
         }
       }
       if (invalid) {

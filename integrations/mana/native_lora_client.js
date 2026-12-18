@@ -23,6 +23,8 @@ async function main() {
     [[{ id: -1, scale: 1 }], 400], [[{ id: 0, scale: '1' }], 400],
     [[{ id: 0, scale: 1, path: '../bad.gguf' }], 400],
     [[...selected, ...selected], 400],
+    [[{ id: 1, scale: 1 }, { id: 1, scale: 0 }], 400],
+    [[{ id: 1, scale: 1 }], 404],
     [[{ id: 0, scale: 0 }, { id: 1, scale: 1 }], 404],
   ]) {
     await assert.rejects(rt.setLoraAdapters(body), { statusCode });

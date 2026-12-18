@@ -839,8 +839,28 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   if (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available())
     GTEST_SKIP();
   constexpr int h = 256, m = 512;
-  const auto path = std::filesystem::temp_directory_path() /
-      ("aether_slab_" + std::to_string(gate) + "_" + std::to_string(down) + "_" + std::to_string(tokens) + ".gguf");
+  // Only the process that atomically created the directory may clean it up.
+  std::random_device random;
+  std::filesystem::path owned;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    auto candidate = std::filesystem::temp_directory_path() /
+                     ("aether_slab_" + std::to_string(random()) + "_" + std::to_string(attempt));
+    if (std::filesystem::create_directory(candidate)) {
+      owned = std::move(candidate);
+      break;
+    }
+  }
+  ASSERT_FALSE(owned.empty());
+  struct SlabCleanup {
+    std::filesystem::path dir;
+    ~SlabCleanup() {
+      std::error_code ec;
+      std::filesystem::remove(dir / "model.gguf", ec);
+      std::filesystem::remove(dir, ec);
+      EXPECT_FALSE(ec) << ec.message();
+    }
+  } cleanup{owned};
+  const auto path = owned / "model.gguf";
   std::ofstream file(path, std::ios::binary);
   auto put = [&](auto v) { file.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
   auto str = [&](std::string_view v) {
@@ -986,7 +1006,6 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   auto gguf = aether::GgufFile::open(path);
   if (malformed >= 2) {
     EXPECT_FALSE(gguf.is_ok());
-    std::filesystem::remove(path);
     return;
   }
   ASSERT_TRUE(gguf.is_ok()) << gguf.status().to_string();
@@ -999,7 +1018,6 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   if (malformed == 1) {
     EXPECT_FALSE(runner.is_ok());
     gguf.value().reset();
-    std::filesystem::remove(path);
     return;
   }
   ASSERT_TRUE(runner.is_ok()) << runner.status().to_string();
@@ -1078,7 +1096,6 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
     ASSERT_TRUE(logits.is_ok()) << logits.status().to_string();
     for (int i = 0; i < h; ++i) ASSERT_NEAR(expected[i], logits.value()[i], 1e-3f);
   }
-  std::filesystem::remove(path);
 }
 
 TEST(CudaMoeStreamingTest, MixedDenseMoe2) { check_gguf_slabs(12, 12, 12, 221184, 2); }
