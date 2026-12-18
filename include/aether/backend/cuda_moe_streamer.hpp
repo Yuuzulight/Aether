@@ -1,4 +1,6 @@
 #pragma once
+#include <functional>
+#include "aether/model/output_lora.hpp"
 
 #include <condition_variable>
 #include <cstddef>
@@ -43,6 +45,7 @@ struct LayerExpertSources {
 };
 
 struct SharedExpertGpu {
+  std::function<Status(Projection, CuDevicePtr, CuDevicePtr, uint32_t, uint32_t)> adapt;
   CuDevicePtr gate_ptr = 0;
   CuDevicePtr up_ptr = 0;
   CuDevicePtr down_ptr = 0;

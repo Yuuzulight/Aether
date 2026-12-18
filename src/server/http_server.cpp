@@ -1069,10 +1069,15 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
 
     const bool stream = j.get("stream") && j.get("stream")->as_bool(false);
     int32_t max_tokens = 256;
-    if (const auto* mt = j.get("max_tokens"); mt && mt->is_number()) {
-      max_tokens = static_cast<int32_t>(std::max<int64_t>(1, mt->as_int(256)));
-    } else if (const auto* mct = j.get("max_completion_tokens"); mct && mct->is_number()) {
-      max_tokens = static_cast<int32_t>(std::max<int64_t>(1, mct->as_int(256)));
+    const auto* limit = j.get("max_tokens");
+    if (!limit) limit = j.get("max_completion_tokens");
+    if (limit) {
+      if (!limit->is_int() || limit->as_int() < 1 || limit->as_int() > INT32_MAX) {
+        send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid token limit");
+        close_guard();
+        return;
+      }
+      max_tokens = static_cast<int32_t>(limit->as_int());
     }
 
     SamplingParams sp;
@@ -1257,6 +1262,11 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     }
     std::vector<int32_t> prompt_tokens = std::move(enc_res.value());
     if (prompt_tokens.empty()) prompt_tokens.push_back(0);
+    if (prompt_tokens.size() > static_cast<size_t>(INT32_MAX - max_tokens)) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Token limit exceeds position range");
+      close_guard();
+      return;
+    }
 
     std::optional<MultimodalInput> mm_input;
     if (!attached_visions.empty()) {
@@ -1323,23 +1333,10 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       bool disconnected = false;
       bool stop_hit = false;
       bool in_think = false;
-      std::string raw_accum;
+      std::string pending;
       int32_t emitted_tokens = 0;
 
-      auto on_tok = [&](int32_t tok, std::string_view piece) {
-        if (disconnected || stop_hit || engine_->config().is_eos(tok)) return;
-        ++emitted_tokens;
-        std::string piece_str(piece);
-        raw_accum += piece_str;
-
-        for (const auto& s : stop_seqs) {
-          if (raw_accum.find(s) != std::string::npos) {
-            stop_hit = true;
-            cancel_flag.store(true, std::memory_order_release);
-            return;
-          }
-        }
-
+      auto emit = [&](std::string_view piece_str) {
         if (piece_str == "<think>") {
           in_think = true;
           return;
@@ -1363,12 +1360,50 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         }
       };
 
+      auto on_tok = [&](int32_t tok, std::string_view piece) {
+        if (disconnected || stop_hit || engine_->config().is_eos(tok)) return;
+        ++emitted_tokens;
+        pending.append(piece);
+        size_t cut = std::string::npos;
+        size_t hold = 0;
+        for (const auto& stop : stop_seqs) {
+          if (stop.empty()) continue;
+          cut = std::min(cut, pending.find(stop));
+          // A suffix may become a complete stop on a later token.
+          for (size_t n = std::min(pending.size(), stop.size() - 1); n > hold; --n) {
+            if (pending.compare(pending.size() - n, n, stop, 0, n) == 0) {
+              hold = n;
+              break;
+            }
+          }
+        }
+        if (cut != std::string::npos) {
+          stop_hit = true;
+          cancel_flag.store(true, std::memory_order_release);
+          emit(std::string_view(pending).substr(0, cut));
+          pending.clear();
+          return;
+        }
+        size_t ready = pending.size() - hold;
+        // Byte-level tokenizers can split a UTF-8 code point across events.
+        if (ready) {
+          size_t lead = ready - 1;
+          while (lead && (pending[lead] & 0xc0) == 0x80) --lead;
+          const auto c = static_cast<unsigned char>(pending[lead]);
+          const size_t width = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+          if (lead + width > ready) ready = lead;
+        }
+        emit(std::string_view(pending).substr(0, ready));
+        pending.erase(0, ready);
+      };
+
       auto gen_res =
           mm_input
               ? engine_->generate_multimodal(*mm_input, max_tokens, sp, on_tok, &cancel_flag,
                                              active_constraint.get())
               : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
                                   active_constraint.get());
+      if (gen_res && !disconnected && !stop_hit) emit(pending);
       clear_cancel();
 
       if (disconnected) {
@@ -1385,7 +1420,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       }
 
       const char* finish_reason = "stop";
-      if (gen_res && !gen_res.value().generated_tokens.empty() &&
+      if ((!active_constraint || !active_constraint->is_closed()) && gen_res &&
+          !gen_res.value().generated_tokens.empty() &&
           static_cast<int32_t>(gen_res.value().generated_tokens.size()) >= max_tokens &&
           !engine_->config().is_eos(gen_res.value().generated_tokens.back()) && !stop_hit) {
         finish_reason = "length";
@@ -1425,9 +1461,11 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
 
     // Non-streaming chat completion.
     bool stop_hit = false;
+    size_t observed_tokens = 0;
     std::string raw_accum;
     auto on_tok = [&](int32_t tok, std::string_view piece) {
       if (stop_hit || engine_->config().is_eos(tok)) return;
+      ++observed_tokens;
       raw_accum.append(piece);
       for (const auto& s : stop_seqs) {
         if (raw_accum.find(s) != std::string::npos) {
@@ -1492,7 +1530,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       json_valid = chk.is_ok();
     }
 
-    const size_t comp_tokens = gen_res ? gen_res.value().generated_tokens.size() : 0;
+    const size_t comp_tokens = gen_res ? gen_res.value().generated_tokens.size() : observed_tokens;
     const double prefill_ms = gen_res ? gen_res.value().prefill_ms : 0.0;
     const double decode_ms = gen_res ? gen_res.value().decode_ms : 0.0;
     const double prefill_tps = gen_res ? gen_res.value().prefill_tok_per_sec : 0.0;

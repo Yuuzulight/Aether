@@ -33,7 +33,7 @@ def _find_cli() -> Path:
     pytest.skip("aether-cli binary not built")
 
 
-def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_heads=2) -> None:
+def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_heads=2, moe=False) -> None:
     model_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(7)
     vocab = 264
@@ -111,6 +111,18 @@ def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_head
         for name, delta in (updates or {}).items():
             tensors[name] += delta
 
+    if moe:
+        config.update(model_type="qwen3_moe", num_local_experts=2, num_experts_per_tok=1,
+                      moe_intermediate_size=inter)
+        (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        prefix = "model.layers.0.mlp."
+        tensors[prefix + "gate.weight"] = rng.normal(0, 0.1, (2, hidden)).astype("<f4")
+        for proj in ("gate_proj.weight", "up_proj.weight", "down_proj.weight"):
+            original = tensors.pop(prefix + proj)
+            tensors[prefix + "shared_expert." + proj] = original
+            for i in range(2):
+                tensors[prefix + f"experts.{i}." + proj] = original * 0.5
+
     header = {}
     offset = 0
     raw_chunks = []
@@ -129,6 +141,59 @@ def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_head
         f.write(header_bytes)
         for c in raw_chunks:
             f.write(c)
+
+
+def _write_hybrid_gguf(model: Path) -> Path:
+    """Two tiny layers, a byte tokenizer and a printable output head."""
+    tokens = list(json.loads((model / "tokenizer.json").read_text())["model"]["vocab"])
+    tokens.extend(["<unused1>", "<unused2>"])
+    rng = np.random.default_rng(13)
+
+    def string(s):
+        raw = s.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    props = {"block_count": 2, "embedding_length": 16, "feed_forward_length": 32,
+             "attention.head_count": 2, "attention.head_count_kv": 1,
+             "attention.key_length": 8, "rope.dimension_count": 4, "full_attention_interval": 2,
+             "ssm.conv_kernel": 4, "ssm.state_size": 8, "ssm.group_count": 2,
+             "ssm.time_step_rank": 4, "ssm.inner_size": 32}
+    meta = string("general.architecture") + struct.pack("<I", 8) + string("qwen35")
+    meta += string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(tokens))
+    meta += b"".join(map(string, tokens))
+    for key, value in props.items():
+        meta += string("qwen35." + key) + struct.pack("<II", 4, value)
+    shapes = {"token_embd": (264, 16), "output": (264, 16), "output_norm": (16,),
+              "blk.0.attn_qkv": (64, 16), "blk.0.attn_gate": (32, 16),
+              "blk.0.ssm_alpha": (4, 16), "blk.0.ssm_beta": (4, 16),
+              "blk.0.ssm_conv1d": (64, 4), "blk.0.ssm_norm": (8,), "blk.0.ssm_out": (16, 32),
+              "blk.0.ssm_a": (4,), "blk.0.ssm_dt.bias": (4,),
+              "blk.1.attn_q": (32, 16), "blk.1.attn_k": (8, 16), "blk.1.attn_v": (8, 16),
+              "blk.1.attn_output": (16, 16)}
+    for layer in (0, 1):
+        for name, shape in {"attn_norm": (16,), "post_attention_norm": (16,),
+                            "ffn_gate": (32, 16), "ffn_up": (32, 16), "ffn_down": (16, 32)}.items():
+            shapes[f"blk.{layer}.{name}"] = shape
+    header = b"GGUF" + struct.pack("<IQQ", 3, len(shapes), len(props) + 2) + meta
+    data = bytearray()
+    for name, shape in shapes.items():
+        weights = rng.normal(0, 0.1, shape).astype("<f4")
+        if name == "output":
+            weights[94:] = 0
+        if name.endswith("norm"):
+            weights[:] = 1
+        if name.endswith("ssm_a"):
+            weights[:] = -0.2
+        else:
+            if not name.endswith(".bias"):
+                name += ".weight"
+        header += string(name) + struct.pack("<I", len(shape))
+        header += struct.pack("<" + "Q" * len(shape) + "IQ", *shape[::-1], 0, len(data))
+        data.extend(weights.tobytes())
+        data.extend(bytes(-len(data) % 32))
+    path = model / "hybrid.gguf"
+    path.write_bytes(header + bytes(-len(header) % 32) + data)
+    return path
 
 
 def _http_json(url: str, method: str = "GET", body=None, headers=None):
@@ -461,10 +526,15 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"] if os.getenv("AETHER_TEST_CUDA") == "1" else ["cpu"])
-@pytest.mark.parametrize("target,cols,rows", [("output", 16, 264), ("blk.0.ffn_down", 32, 16)])
+@pytest.mark.parametrize("target,cols,rows", [
+    ("output", 16, 264), ("blk.0.ffn_down", 32, 16),
+    ("blk.0.ssm_out", 32, 16), ("blk.0.ffn_down_shexp", 32, 16),
+])
 def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int, rows: int):
     model = tmp_path / "mini-qwen"
-    _write_mini_model(model, printable=True)
+    _write_mini_model(model, printable=True, moe=target.endswith("_shexp"))
+    if target.endswith("ssm_out"):
+        model = _write_hybrid_gguf(model)
     adapter = tmp_path / "layer.gguf"
     second = tmp_path / "second.gguf"
 
@@ -492,7 +562,7 @@ def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int,
         base = f"http://127.0.0.1:{port}"
         _wait_ready(base, proc)
         client = Path(__file__).resolve().parents[2] / "integrations/mana/native_lora_client.js"
-        subprocess.run(["node", str(client), str(port)], check=True, timeout=30)
+        subprocess.run(["node", str(client), str(port), target], check=True, timeout=30)
         auth = {"Authorization": "Bearer local-test"}
         if device == "cuda":
             def usage():

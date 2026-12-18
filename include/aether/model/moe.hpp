@@ -1,4 +1,5 @@
 #pragma once
+#include "aether/model/output_lora.hpp"
 
 #include <cstdint>
 #include <span>
@@ -52,7 +53,8 @@ class MoeLayer {
  public:
   static Status forward(Backend& backend, int32_t layer_index, const MoeConfig& cfg,
                         const MoeLayerWeights& weights, std::span<const float> x,
-                        std::span<float> out, ExpertScheduler* scheduler = nullptr);
+                        std::span<float> out, ExpertScheduler* scheduler = nullptr,
+                        std::span<const OutputLora> adapters = {});
 };
 
 }  // namespace aether

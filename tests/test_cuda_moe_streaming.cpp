@@ -23,12 +23,13 @@
 #include "aether/scheduler/schedulers.hpp"
 #include "aether/runtime/engine.hpp"
 #include "test_utils.hpp"
+#include "lora_cache.hpp"
 
 namespace {
 
-std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::ModelConfig& cfg_out,
+std::filesystem::path write_synthetic_moe_checkpoint(const std::filesystem::path& tag, aether::ModelConfig& cfg_out,
     aether::QuantFormat format = aether::QuantFormat::None, aether::QuantManifest* manifest = nullptr,
-    bool dense = false, bool embedding_only = false, bool mixed = false) {
+    bool dense = false, bool embedding_only = false, bool mixed = false, bool hybrid = false) {
   auto dir = std::filesystem::temp_directory_path() / tag;
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -105,8 +106,12 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
     tensors.emplace_back(p + "self_attn.k_proj.weight", make_f32({32, 64}, 0.15f));
     tensors.emplace_back(p + "self_attn.v_proj.weight", make_f32({32, 64}, 0.15f));
     tensors.emplace_back(p + "self_attn.o_proj.weight", make_f32({64, 64}, 0.15f));
+    if (hybrid) {
+      tensors.emplace_back(p + "self_attn.q_norm.weight", make_f32({16}, 0.1f, 1.0f));
+      tensors.emplace_back(p + "self_attn.k_norm.weight", make_f32({16}, 0.1f, 1.0f));
+    }
     tensors.emplace_back(p + "post_attention_layernorm.weight", make_f32({64}, 0.1f, 1.0f));
-    if (dense) {
+    if (dense || (hybrid && l == 1)) {
       tensors.emplace_back(p + "mlp.gate_proj.weight", make_f32({128, 64}, 0.1f));
       tensors.emplace_back(p + "mlp.up_proj.weight", make_f32({128, 64}, 0.1f));
       tensors.emplace_back(p + "mlp.down_proj.weight", make_f32({64, 128}, 0.1f));
@@ -116,6 +121,7 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
     tensors.emplace_back(p + "mlp.shared_expert.gate_proj.weight", make_f32({128, 64}, 0.1f));
     tensors.emplace_back(p + "mlp.shared_expert.up_proj.weight", make_f32({128, 64}, 0.1f));
     tensors.emplace_back(p + "mlp.shared_expert.down_proj.weight", make_f32({64, 128}, 0.1f));
+    if (hybrid) tensors.emplace_back(p + "mlp.shared_expert_gate.weight", make_f32({1, 64}, 0.1f));
     for (int e = 0; e < 8; ++e) {
       const std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
       tensors.emplace_back(ep + "gate_proj.weight", make_f32({128, 64}, 0.12f));
@@ -174,6 +180,20 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
              static_cast<std::streamsize>(t.raw_bytes().size()));
   }
   return dir;
+}
+
+TEST(CudaMoeStreamingTest, MixedLayerAdapters) {
+  AdapterTemp tmp;
+  aether::ModelConfig cfg;
+  auto model = write_synthetic_moe_checkpoint(tmp.dir / "model", cfg, aether::QuantFormat::None,
+                                               nullptr, false, false, false, true);
+  verify_adapters(model, tmp.dir, {
+      {"blk.0.attn_q", 64, 64}, {"blk.0.attn_k", 64, 32}, {"blk.0.attn_v", 64, 32},
+      {"blk.0.attn_output", 64, 64}, {"blk.0.ffn_gate_shexp", 64, 128},
+      {"blk.0.ffn_up_shexp", 64, 128}, {"blk.0.ffn_down_shexp", 128, 64},
+      {"blk.0.ffn_gate_inp_shexp", 64, 1}, {"blk.1.ffn_gate", 64, 128},
+      {"blk.1.ffn_up", 64, 128}, {"blk.1.ffn_down", 128, 64}, {"output", 64, 32}},
+      false, !aether::testing::aether_skip_gpu_tests() && aether::CudaDriver::instance().available());
 }
 
 TEST(CudaMoeStreamingTest, SharedGateScalesOnDeviceAndClearsAbsentBranch) {

@@ -1571,6 +1571,9 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
 // KV rows before the checkpoint stay in place. Only the two mutable recurrent
 // buffers per layer need a copy. The engine owns the key and boundary logits.
 Status CudaModelRunner::copy_delta_checkpoint(bool restore) {
+  if (restore && !checkpoint_valid_)
+    return Status::err(ErrorCode::InvalidArgument, "Expired recurrent checkpoint");
+  if (!restore) checkpoint_valid_ = false;
   auto& drv = CudaDriver::instance();
   auto st = drv.set_current_context(backend_->context());
   if (!st) return st;
@@ -1598,10 +1601,12 @@ Status CudaModelRunner::copy_delta_checkpoint(bool restore) {
     copy(gl.conv_state, gl.conv_state_bytes);
   }
   if (st) st = drv.stream_synchronize(backend_->stream());
+  checkpoint_valid_ = bool(st);
   return st;
 }
 
 void CudaModelRunner::reset_kv() {
+  checkpoint_valid_ = false;
   seq_len_ = 0;
   engram_token_history_.clear();
   if (engram_) engram_->reset_state();
@@ -1755,9 +1760,13 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
 
     if (gl.is_delta_net) {
       st = launch_linear(d_qkv_, gl.qkv_proj, d_xb_, static_cast<uint32_t>(delta_conv_dim_), H);
+      if (st && lora_) st = apply_lora(l, Projection::Qkv, d_xb_, d_qkv_, H, delta_conv_dim_, 1);
       if (st) st = launch_linear(d_z_, gl.z_proj, d_xb_, inner_dim, H);
+      if (st && lora_) st = apply_lora(l, Projection::Z, d_xb_, d_z_, H, inner_dim, 1);
       if (st) st = launch_linear(d_alpha_, gl.alpha_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
+      if (st && lora_) st = apply_lora(l, Projection::Alpha, d_xb_, d_alpha_, H, delta_vh_, 1);
       if (st) st = launch_linear(d_beta_, gl.beta_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
+      if (st && lora_) st = apply_lora(l, Projection::Beta, d_xb_, d_beta_, H, delta_vh_, 1);
       if (st) {
         st = backend_->launch_conv1d_silu_step(d_qkv_, gl.conv_state, gl.conv1d_w.ptr,
                                                static_cast<uint32_t>(delta_conv_dim_),
@@ -1775,6 +1784,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
                                                 static_cast<uint32_t>(delta_hd_), cfg_.rms_norm_eps);
       }
       if (st) st = launch_linear(d_proj_out_, gl.ssm_out, d_attn_out_, H, inner_dim);
+      if (st && lora_) st = apply_lora(l, Projection::SsmOut, d_attn_out_, d_proj_out_, inner_dim, H, 1);
     } else {
       const bool fuse = pos && !gl.is_gated_attn && H % 256 == 0 &&
                         Q_DIM % 8 == 0 && KV_DIM % 8 == 0 &&
@@ -2015,6 +2025,8 @@ CudaModelRunner::DeviceLora::~DeviceLora() {
 Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
                                      std::span<const float> scales) {
   // Stage a complete replacement before publishing it. Old weights remain usable on failure.
+  if (scales.size() != adapters.size())
+    return Status::err(ErrorCode::InvalidArgument, "Invalid adapter count");
   auto st = backend_->synchronize();
   if (!st) return st;
   // Both selections must fit concurrently, including both scratch vectors.
@@ -2029,8 +2041,21 @@ Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
   };
   size_t scratch = 0;
   for (size_t i = 0; i < adapters.size(); ++i) {
+    if (!std::isfinite(scales[i]))
+      return Status::err(ErrorCode::InvalidArgument, "Invalid adapter scale");
     if (!scales[i]) continue;
     for (const auto& p : adapters[i].pairs()) {
+      if (p.layer >= static_cast<int>(layers_.size()))
+        return Status::err(ErrorCode::InvalidArgument, "Invalid adapter layer");
+      if (p.layer >= 0) {
+        const auto& gl = layers_[p.layer];
+        if (!p.matches_layer(gl.is_delta_net, gl.is_moe, gl.shared_inter_size, gl.shared_gate_scalar.ptr != 0))
+          return Status::err(ErrorCode::InvalidArgument, "Absent adapter target");
+      }
+      const float factor = scales[i] * p.multiplier;
+      if (!std::isfinite(factor) || std::any_of(p.b.begin(), p.b.end(),
+            [factor](float v) { return !std::isfinite(v * factor); }))
+        return Status::err(ErrorCode::InvalidArgument, "LoRA scale overflow");
       if (!reserve_floats(p.a.size()) || !reserve_floats(p.b.size()))
         return Status::err(ErrorCode::OutOfMemory, "LoRA weights exceed peak VRAM budget");
       scratch = std::max({scratch, size_t(p.rank), p.b.size() / p.rank});
@@ -2074,6 +2099,10 @@ Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
     next.reset();
   }
   lora_.swap(next);
+  if (decode_graph_) {
+    CudaDriver::instance().destroy_graph(decode_graph_);
+    decode_graph_ = nullptr;
+  }
   reset_kv();
   return Status::ok();
 }
@@ -2105,6 +2134,11 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
   const SharedExpertGpu* shared_ptr = nullptr;
   if (gl.has_shared_expert) {
     shared.gate_ptr = gl.shared_gate.ptr;
+    if (lora_) {
+      shared.adapt = [this, l](Projection target, CuDevicePtr x, CuDevicePtr out, uint32_t in, uint32_t rows) {
+        return apply_lora(l, target, x, out, in, rows, 1);
+      };
+    }
     shared.up_ptr = gl.shared_up.ptr;
     shared.down_ptr = gl.shared_down.ptr;
     shared.gate_scalar_ptr = gl.shared_gate_scalar.ptr;
@@ -2277,9 +2311,13 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
     if (gl.is_delta_net) {
       const uint32_t inner = delta_vh_ * delta_hd_;
       if (st) st = launch_gemm(d_qkv_, gl.qkv_proj, d_xb_, delta_conv_dim_, H);
+      if (st && lora_) st = apply_lora(l, Projection::Qkv, d_xb_, d_qkv_, H, delta_conv_dim_, batch);
       if (st) st = launch_gemm(d_z_, gl.z_proj, d_xb_, inner, H);
+      if (st && lora_) st = apply_lora(l, Projection::Z, d_xb_, d_z_, H, inner, batch);
       if (st) st = launch_gemm(d_alpha_, gl.alpha_proj, d_xb_, delta_vh_, H);
+      if (st && lora_) st = apply_lora(l, Projection::Alpha, d_xb_, d_alpha_, H, delta_vh_, batch);
       if (st) st = launch_gemm(d_beta_, gl.beta_proj, d_xb_, delta_vh_, H);
+      if (st && lora_) st = apply_lora(l, Projection::Beta, d_xb_, d_beta_, H, delta_vh_, batch);
 
       // The stream orders both recurrent updates across rows and chunk boundaries.
       for (uint32_t row = 0; st && row < batch; ++row) {
@@ -2295,6 +2333,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       if (st) st = backend_->launch_rmsnorm_silu_gate(
           d_attn_out_, d_z_, gl.ssm_norm.ptr, batch * delta_vh_, delta_hd_, cfg_.rms_norm_eps);
       if (st) st = launch_gemm(d_proj_out_, gl.ssm_out, d_attn_out_, H, inner);
+      if (st && lora_) st = apply_lora(l, Projection::SsmOut, d_attn_out_, d_proj_out_, inner, H, batch);
     } else {
       if (gl.is_gated_attn) {
         if (st) st = launch_gemm(d_q_gate_, gl.q_proj, d_xb_, 2 * Q_DIM, H);

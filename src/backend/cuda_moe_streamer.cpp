@@ -673,18 +673,26 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       const uint32_t SI = static_cast<uint32_t>(shared_expert->intermediate_size);
       st = matvec(d_gate_buf, shared_expert->gate_ptr, shared_expert->gate_dtype,
                   shared_expert->types.gate, input, SI, H);
+      if (st && shared_expert->adapt)
+        st = shared_expert->adapt(Projection::SharedGate, input, d_gate_buf, H, SI);
       if (st) {
         st = matvec(d_up_buf, shared_expert->up_ptr, shared_expert->up_dtype,
                     shared_expert->types.up, input, SI, H);
+        if (st && shared_expert->adapt)
+          st = shared_expert->adapt(Projection::SharedUp, input, d_up_buf, H, SI);
       }
       if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, SI);
       if (st) {
         st = matvec(output, shared_expert->down_ptr, shared_expert->down_dtype,
                     shared_expert->types.down, d_swi_buf, H, SI);
+        if (st && shared_expert->adapt)
+          st = shared_expert->adapt(Projection::SharedDown, d_swi_buf, output, SI, H);
       }
       if (st && shared_expert->gate_scalar_ptr != 0) {
         st = matvec(d_router_logits_buf, shared_expert->gate_scalar_ptr,
                     shared_expert->gate_scalar_dtype, shared_expert->gate_scalar_type, input, 1, H);
+        if (st && shared_expert->adapt)
+          st = shared_expert->adapt(Projection::SharedScalar, input, d_router_logits_buf, H, 1);
         if (st) st = backend_->launch_shared_gate(output, d_router_logits_buf, H);
       }
     } else {

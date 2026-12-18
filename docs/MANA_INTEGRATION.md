@@ -91,8 +91,11 @@ prefix, recurrent and logits caches.
 Supported GGUF adapters have `adapter.type=lora` and one or more F32, F16 or
 BF16 pairs. Append `.weight.lora_a` and `.weight.lora_b` to `output` or
 `blk.L.{attn_q,attn_k,attn_v,attn_output,ffn_gate,ffn_up,ffn_down}`.
-Each projection must exist on that layer. Expert and recurrent matrices are
-unsupported. GGML dimensions are [input, rank] for A and [rank, output] for B.
+Qwen35 DeltaNet layers accept `blk.L.{attn_qkv,attn_gate,ssm_alpha,ssm_beta,ssm_out}`.
+Shared experts accept `blk.L.{ffn_gate_shexp,ffn_up_shexp,ffn_down_shexp,ffn_gate_inp_shexp}`.
+The last target is the optional scalar gate. Each projection must exist on that
+layer. Individual routed experts, routers and convolution weights remain unsupported.
+GGML dimensions are [input, rank] for A and [rank, output] for B.
 A positive `adapter.lora.alpha` multiplies the selected scale by alpha/rank
 for each pair. Zero or absent alpha leaves the scale unchanged. Shape checks
 cannot verify training provenance.
@@ -100,7 +103,17 @@ cannot verify training provenance.
 CPU and CUDA add each scaled low-rank product before subsequent operations.
 CUDA stages replacement weights in VRAM before switching and runs eager
 per-row adapter matvecs during prefill and decode. Allow VRAM for both sets
-during a change. Disabling all adapters restores the baseline graph path.
+during a change, including two float scratch vectors per selection sized to
+the largest rank or output width. A rejected update preserves the prior
+selection and prefix. Successful changes invalidate the decode graph.
+Disabling all adapters allows a new baseline graph capture.
+
+For streaming chat, send `stream: true`, a positive integer `max_tokens` and
+`temperature: 0` for greedy decoding. The server holds back possible stop
+prefixes across tokens, then emits a terminal chunk with usage and
+`timings.cache_n` followed by one `[DONE]` event. A repeated hybrid prompt
+can reuse its entire checkpoint. Ordinary KV reuse recomputes the final
+prompt token.
 
 ## CUDA MoE streaming
 

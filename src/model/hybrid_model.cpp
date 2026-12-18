@@ -231,7 +231,7 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
       if (!ds) return Status::err(ErrorCode::InternalError, "Missing RecurrentDeltaLayerState");
       if (lw.qwen35_delta) {
         st = Qwen35DeltaNetBlock::forward(backend, *lw.qwen35_delta, *ds, xb, attn_out,
-                                          cfg_.base.rms_norm_eps);
+                                          cfg_.base.rms_norm_eps, adapters_, static_cast<int>(l));
       } else {
         st = GatedDeltaNetBlock::forward(backend, lw.delta_net, *ds, xb, attn_out,
                                          cfg_.base.rms_norm_eps);
@@ -263,7 +263,7 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
       if (st) for (const auto& adapter : adapters_) adapter.apply(swi, ffn_out, static_cast<int>(l), Projection::Down);
     } else {
       st = MoeLayer::forward(backend, static_cast<int32_t>(l), cfg_.moe, lw.moe_ffn,
-                             xb, ffn_out, scheduler);
+                             xb, ffn_out, scheduler, adapters_);
     }
     if (!st) return st;
     st = backend.add_inplace(x, ffn_out);
@@ -358,6 +358,13 @@ Result<HybridTransformerModel> HybridTransformerModel::load_moe(const ModelConfi
     lw.gqa.k_proj = LinearWeight{kp.value(), QuantFormat::None, kp.value().shape[0], kp.value().shape[1]};
     lw.gqa.v_proj = LinearWeight{vp.value(), QuantFormat::None, vp.value().shape[0], vp.value().shape[1]};
     lw.gqa.o_proj = LinearWeight{op.value(), QuantFormat::None, op.value().shape[0], op.value().shape[1]};
+    for (bool query : {true, false}) {
+      const auto name = p + (query ? "self_attn.q_norm.weight" : "self_attn.k_norm.weight");
+      if (!archive.contains(name)) continue;
+      auto norm = archive.tensor(name);
+      if (!norm) return norm.status();
+      (query ? lw.gqa.q_norm : lw.gqa.k_norm) = norm.value();
+    }
 
     const std::string gate_name = p + "mlp.gate.weight";
     if (archive.contains(gate_name)) {
@@ -385,6 +392,12 @@ Result<HybridTransformerModel> HybridTransformerModel::load_moe(const ModelConfi
           hcfg.moe.shared_intermediate_size = static_cast<int32_t>(sg.value().shape[0]);
           lw.moe_ffn.has_shared_expert = true;
           lw.moe_ffn.shared_expert = ExpertWeights{sg.value(), su.value(), sd.value()};
+          if (archive.contains(p + "mlp.shared_expert_gate.weight")) {
+            auto scalar = archive.tensor(p + "mlp.shared_expert_gate.weight");
+            if (!scalar) return scalar.status();
+            lw.moe_ffn.shared_expert_gate = scalar.value();
+            lw.moe_ffn.has_shared_expert_gate = true;
+          }
         }
       }
     } else {
