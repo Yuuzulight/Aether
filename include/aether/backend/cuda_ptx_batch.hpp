@@ -1676,7 +1676,8 @@ L_GF16_DONE:
     .param .u64 p_cache,
     .param .u64 p_src,
     .param .u32 p_base_pos,
-    .param .u32 p_kv_dim
+    .param .u32 p_kv_dim,
+    .param .u64 p_decode_pos
 ) {
     .reg .u64 %rd<8>;
     .reg .u32 %r<10>;
@@ -1686,6 +1687,12 @@ L_GF16_DONE:
     ld.param.u64 %rd1, [p_cache];
     ld.param.u64 %rd2, [p_src];
     ld.param.u32 %r1, [p_base_pos];
+    // Eager callers supply immediate values. Graph replay reads the current KV slot.
+    .reg .u64 pos_ptr;
+    .reg .pred dynamic_pos;
+    ld.param.u64 pos_ptr, [p_decode_pos];
+    setp.ne.u64 dynamic_pos, pos_ptr, 0;
+    @dynamic_pos ld.global.u32 %r1, [pos_ptr];
     ld.param.u32 %r2, [p_kv_dim];
 
     mov.u32 %r3, %ctaid.x;           // token b

@@ -6,12 +6,15 @@ namespace aether {
 
 // Decode the metadata once per 256 weights. Each lane reuses its four
 // packed bytes across eight FMAs, in the same order as matvec_gguf_q4_k.
-inline std::string q4k_decode_ptx() {
+inline std::string q4k_decode_ptx(bool grouped = false) {
   std::ostringstream p;
-  p << R"(
-.visible .entry matvec_q4k_unrolled(
+  p << "\n.visible .entry " << (grouped ? "group_q4k" : "matvec_q4k_unrolled") << R"((
   .param .u64 dst, .param .u64 weights, .param .u64 src,
-  .param .u32 rows, .param .u32 cols) {
+  .param .u32 rows, .param .u32 cols)";
+  if (grouped) p << R"(,
+  .param .u64 dst2, .param .u64 weights2, .param .u32 rows2,
+  .param .u64 dst3, .param .u64 weights3)";
+  p << R"() {
   .reg .u32 tid,lane,row,n,blocks,warp,scales,mins,high,sc,mn,q,tmp,packed<4>;
   .reg .u64 w,x,y,off,ptr;
   .reg .b16 hd,hm;
@@ -21,6 +24,18 @@ inline std::string q4k_decode_ptx() {
   ld.param.u32 n,[rows]; ld.param.u32 blocks,[cols]; shr.u32 blocks,blocks,8;
   mov.u32 tid,%tid.x; and.b32 lane,tid,31; shr.u32 warp,tid,5;
   mov.u32 row,%ctaid.x; mad.lo.u32 row,row,8,warp;
+  )";
+  // Concatenate row ranges without copying weights or changing the reduction.
+  if (grouped) p << R"(
+  setp.lt.u32 done,row,n; @done bra SELECTED;
+  sub.u32 row,row,n;
+  ld.param.u32 n,[rows2]; ld.param.u64 w,[weights2]; ld.param.u64 y,[dst2];
+  setp.lt.u32 done,row,n; @done bra SELECTED;
+  sub.u32 row,row,n;
+  ld.param.u64 w,[weights3]; ld.param.u64 y,[dst3];
+SELECTED:
+)";
+  p << R"(
   setp.ge.u32 done,row,n; @done ret;
   mul.lo.u32 tmp,blocks,144; mul.wide.u32 off,row,tmp; add.u64 w,w,off;
   mul.wide.u32 off,lane,4; add.u64 x,x,off;

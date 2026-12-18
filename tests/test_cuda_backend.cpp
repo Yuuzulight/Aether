@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <cstring>
 #include <random>
@@ -278,6 +279,9 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
     auto& out = fast ? actual : ref;
     std::fill(out.begin(), out.end(), NAN);
     ASSERT_TRUE(drv.memcpy_htod(dy.value(), out.data(), out.size() * 4));
+    // The pageable poison upload uses the default stream. The projection
+    // stream is nonblocking and can otherwise race the tail of this copy.
+    ASSERT_TRUE(drv.stream_synchronize(nullptr));
     ASSERT_TRUE(run(fast));
     ASSERT_TRUE(cuda.synchronize());
     ASSERT_TRUE(drv.memcpy_dtoh(out.data(), dy.value(), out.size() * 4));

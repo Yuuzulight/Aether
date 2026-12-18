@@ -894,7 +894,8 @@ L_EMB_F16_DONE:
     .param .u32 p_kvh,
     .param .u32 p_hd,
     .param .u32 p_seq,
-    .param .f32 p_scale
+    .param .f32 p_scale,
+    .param .u64 p_decode_pos
 ) {
     .shared .align 4 .f32 s_red[128];
     .shared .align 4 .f32 s_max;
@@ -914,6 +915,13 @@ L_EMB_F16_DONE:
     ld.param.u32 %r3, [p_kvh];
     ld.param.u32 %r4, [p_hd];
     ld.param.u32 %r5, [p_seq];
+    // Eager callers supply immediate values. Graph replay reads the current KV slot.
+    .reg .u64 pos_ptr;
+    .reg .pred dynamic_pos;
+    ld.param.u64 pos_ptr, [p_decode_pos];
+    setp.ne.u64 dynamic_pos, pos_ptr, 0;
+    @dynamic_pos ld.global.u32 %r5, [pos_ptr];
+    @dynamic_pos add.u32 %r5, %r5, 1;
     ld.param.f32 %f1, [p_scale];
 
     mov.u32 %r6, %ctaid.x;           // q_head h

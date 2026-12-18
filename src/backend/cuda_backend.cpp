@@ -4,6 +4,7 @@
 #include "aether/model/rope.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include "cuda/projection_ptx.hpp"
 #include <mutex>
@@ -73,7 +74,8 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (!mod_res) return mod_res.status();
   backend->mod_ = mod_res.value();
 
-  auto batch_res = drv.load_ptx((std::string(kAetherCudaBatchPtx) + q4k_decode_ptx()).c_str());
+  const auto batch_ptx = std::string(kAetherCudaBatchPtx) + q4k_decode_ptx() + q4k_decode_ptx(true);
+  auto batch_res = drv.load_ptx(batch_ptx.c_str());
   if (!batch_res) return batch_res.status();
   backend->batch_mod_ = batch_res.value();
 
@@ -130,6 +132,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_fn(backend->fn_emb_bf16_, "embed_lookup_bf16");
   if (st) st = load_fn(backend->fn_emb_f16_, "embed_lookup_f16");
   if (st) st = load_fn(backend->fn_gqa_f32_, "gqa_attention_f32");
+  if (st) st = load_batch_fn(backend->fn_group_q4k_, "group_q4k");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_unrolled_, "matvec_q4k_unrolled");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_, "matvec_gguf_q4_k");
   if (st) st = load_batch_fn(backend->fn_mv_q6k_, "matvec_gguf_q6_k");
@@ -416,7 +419,7 @@ Status CudaBackend::launch_add_bias_batch(CuDevicePtr d_dst, CuDevicePtr d_bias,
 
 Status CudaBackend::launch_kv_store_batch(CuDevicePtr d_cache, CuDevicePtr d_src,
                                           uint32_t base_pos, uint32_t batch, uint32_t kv_dim,
-                                          bool q8_kv) {
+                                          bool q8_kv, CuDevicePtr pos) {
   if (q8_kv) {
     if ((kv_dim % 32) != 0) {
       return Status::err(ErrorCode::InvalidArgument, "Q8_0 KV cache requires kv_dim % 32 == 0");
@@ -425,7 +428,7 @@ Status CudaBackend::launch_kv_store_batch(CuDevicePtr d_cache, CuDevicePtr d_src
     return CudaDriver::instance().launch_kernel(
         fn_kv_store_q8_batch_, batch, kv_dim / 32, 1, 32, 1, 1, 0, stream_, params);
   }
-  void* params[] = {&d_cache, &d_src, &base_pos, &kv_dim};
+  void* params[] = {&d_cache, &d_src, &base_pos, &kv_dim, &pos};
   return CudaDriver::instance().launch_kernel(
       fn_kv_store_batch_f32_, batch, ceil_div(kv_dim, 256), 1, 256, 1, 1, 0, stream_, params);
 }
@@ -483,17 +486,17 @@ Status CudaBackend::launch_gqa_attention(CuDevicePtr d_out, CuDevicePtr d_q, CuD
                                          CuDevicePtr d_v, CuDevicePtr d_scores,
                                          uint32_t scores_stride, uint32_t num_q_heads,
                                          uint32_t num_kv_heads, uint32_t head_dim,
-                                         uint32_t seq_len, float scale) {
+                                         uint32_t seq_len, float scale, CuDevicePtr pos) {
   void* params[] = {&d_out, &d_q, &d_k, &d_v, &d_scores, &scores_stride,
-                    &num_q_heads, &num_kv_heads, &head_dim, &seq_len, &scale};
+                    &num_q_heads, &num_kv_heads, &head_dim, &seq_len, &scale, &pos};
   return CudaDriver::instance().launch_kernel(
       fn_gqa_f32_, num_q_heads, 1, 1, 128, 1, 1, 0, stream_, params);
 }
 
 Status CudaBackend::launch_rope_partial(CuDevicePtr d_vec, CuDevicePtr d_cs_row, uint32_t num_heads,
-                                        uint32_t head_dim, uint32_t rotary_dim) {
+                                        uint32_t head_dim, uint32_t rotary_dim, CuDevicePtr pos) {
   const uint32_t pairs = num_heads * (rotary_dim / 2);
-  void* params[] = {&d_vec, &d_cs_row, &num_heads, &head_dim, &rotary_dim};
+  void* params[] = {&d_vec, &d_cs_row, &num_heads, &head_dim, &rotary_dim, &pos};
   return CudaDriver::instance().launch_kernel(
       fn_rope_partial_, ceil_div(pairs, 256), 1, 1, 256, 1, 1, 0, stream_, params);
 }
@@ -791,6 +794,7 @@ void CudaModelRunner::release_all() {
   if (!backend_) return;
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
+  drv.destroy_graph(decode_graph_);
   for (CuDevicePtr p : owned_allocs_) {
     drv.mem_free(p);
   }
@@ -1127,6 +1131,11 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   if (st) st = alloc_tracked(scores_bytes, d_scores_);
   if (st) st = alloc_tracked(static_cast<size_t>(rdim) * sizeof(float), d_mrope_cs_);
 
+  if (st && !kv_quant_q8_ && !is_moe_ && !is_qwen35_hybrid_ &&
+      CudaDriver::instance().graphs_available()) {
+    // Optional scratch. A tight model budget must still allow eager execution.
+    if (!alloc_tracked(sizeof(int32_t), d_decode_pos_)) d_decode_pos_ = 0;
+  }
   if (st && is_qwen35_hybrid_) {
     const size_t qkv_b = static_cast<size_t>(delta_conv_dim_) * sizeof(float);
     const size_t vh_b = static_cast<size_t>(delta_vh_) * sizeof(float);
@@ -1590,10 +1599,61 @@ void CudaModelRunner::reset_kv() {
   }
 }
 
+void CudaModelRunner::enable_decode_graph(bool enabled) {
+  graph_enabled_ = enabled;
+  if (!enabled && decode_graph_) {
+    auto& drv = CudaDriver::instance();
+    drv.set_current_context(backend_->context());
+    drv.destroy_graph(decode_graph_);
+    decode_graph_ = nullptr;
+  }
+}
+
+// The embedding has already been refreshed. Only immutable weights, runner-owned
+// buffers and the position pointer are captured, so reset/rollback can reuse it.
+Status CudaModelRunner::decode(int32_t pos, std::span<float> logits,
+                               const std::atomic<bool>* cancel) {
+  auto& drv = CudaDriver::instance();
+  auto stream = backend_->stream();
+  if (!decode_graph_) {
+    const auto start = std::chrono::steady_clock::now();
+    if (drv.begin_capture(stream)) {
+      Status recorded;
+      try {
+        recorded = forward_x_device(pos, pos, pos, pos, logits, true, cancel, d_decode_pos_);
+      } catch (...) {
+        drv.end_capture(stream, false);
+        throw;
+      }
+      decode_graph_ = drv.end_capture(stream, static_cast<bool>(recorded));
+      if (decode_graph_) ++decode_stats_.captures;
+    }
+    decode_stats_.capture_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+  }
+
+  if (cancel && cancel->load(std::memory_order_acquire))
+    return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
+  if (decode_graph_ && drv.set_decode_pos(d_decode_pos_, static_cast<unsigned>(pos), stream) &&
+      drv.launch_graph(decode_graph_, stream)) {
+    ++decode_stats_.launches;
+    auto st = drv.stream_synchronize(stream);
+    if (st) st = drv.memcpy_dtoh(logits.data(), d_logits_, logits.size_bytes());
+    // After submission d_x_ may have been overwritten. Never retry that input.
+    if (!st) enable_decode_graph(false);
+    else seq_len_ = pos + 1;
+    return st;
+  }
+  enable_decode_graph(false);
+  auto drained = drv.stream_synchronize(stream);
+  if (!drained) return drained;
+  return forward_x_device(pos, pos, pos, pos, logits, true, cancel);
+}
+
 Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t pos_h,
                                          int32_t pos_w, std::span<float> logits_out,
                                          bool compute_logits,
-                                         const std::atomic<bool>* cancel_flag) {
+                                         const std::atomic<bool>* cancel_flag, CuDevicePtr pos) {
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
 
@@ -1612,7 +1672,9 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
       static_cast<uint64_t>(kv_pos) * static_cast<uint64_t>(KV_DIM) * sizeof(float);
 
   CuDevicePtr cs_row = 0;
-  if (pos_t == pos_h && pos_t == pos_w && pos_t >= 0 && pos_t < max_seq_len_) {
+  if (pos) {
+    cs_row = d_rope_cs_;
+  } else if (pos_t == pos_h && pos_t == pos_w && pos_t >= 0 && pos_t < max_seq_len_) {
     cs_row = d_rope_cs_ + static_cast<uint64_t>(pos_t) * static_cast<uint64_t>(RDIM) * sizeof(float);
   } else {
     std::vector<float> mrope_host(RDIM);
@@ -1637,6 +1699,17 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
 
   Status st = Status::ok();
   const uint32_t inner_dim = static_cast<uint32_t>(delta_vh_ * delta_hd_);
+  auto compatible = [](const GpuTensor& w) {
+    return w.is_gguf_quant && w.ggml_type == 12 && !(w.ptr & 3);
+  };
+  auto grouped = [&](CuDevicePtr a, CuDevicePtr wa, uint32_t rows,
+                     CuDevicePtr b, CuDevicePtr wb, uint32_t rows2,
+                     CuDevicePtr c = 0, CuDevicePtr wc = 0) {
+    uint32_t cols = H;
+    void* args[] = {&a, &wa, &d_xb_, &rows, &cols, &b, &wb, &rows2, &c, &wc};
+    return drv.launch_kernel(backend_->fn_group_q4k_, (rows + rows2 * (c ? 2 : 1)) / 8,
+                             1, 1, 256, 1, 1, 0, backend_->stream(), args);
+  };
 
   for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -1675,14 +1748,20 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
       }
       if (st) st = launch_linear(d_proj_out_, gl.ssm_out, d_attn_out_, H, inner_dim);
     } else {
-      if (gl.is_gated_attn) {
+      const bool fuse = pos && !gl.is_gated_attn && H % 256 == 0 &&
+                        Q_DIM % 8 == 0 && KV_DIM % 8 == 0 &&
+                        compatible(gl.q_proj) && compatible(gl.k_proj) && compatible(gl.v_proj);
+      if (fuse) {
+        st = grouped(d_q_, gl.q_proj.ptr, Q_DIM, d_k_, gl.k_proj.ptr, KV_DIM, d_v_, gl.v_proj.ptr);
+        if (st) ++decode_stats_.qkv;
+      } else if (gl.is_gated_attn) {
         st = launch_linear(d_q_gate_, gl.q_proj, d_xb_, Q_DIM * 2, H);
         if (st) st = backend_->launch_split_q_gate(d_q_, d_attn_gate_, d_q_gate_, QH, HD);
       } else {
         st = launch_linear(d_q_, gl.q_proj, d_xb_, Q_DIM, H);
       }
-      if (st) st = launch_linear(d_k_, gl.k_proj, d_xb_, KV_DIM, H);
-      if (st) st = launch_linear(d_v_, gl.v_proj, d_xb_, KV_DIM, H);
+      if (st && !fuse) st = launch_linear(d_k_, gl.k_proj, d_xb_, KV_DIM, H);
+      if (st && !fuse) st = launch_linear(d_v_, gl.v_proj, d_xb_, KV_DIM, H);
       if (st && gl.q_bias.ptr && !gl.is_gated_attn) {
         st = backend_->launch_add_bias_inplace(d_q_, gl.q_bias.ptr, gl.q_bias.dtype, Q_DIM);
       }
@@ -1696,8 +1775,8 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
         st = backend_->launch_rms_norm(d_k_, d_k_, gl.k_norm.ptr, gl.k_norm.dtype, KVH, HD, cfg_.rms_norm_eps);
       }
 
-      if (st) st = backend_->launch_rope_partial(d_q_, cs_row, QH, HD, RDIM);
-      if (st) st = backend_->launch_rope_partial(d_k_, cs_row, KVH, HD, RDIM);
+      if (st) st = backend_->launch_rope_partial(d_q_, cs_row, QH, HD, RDIM, pos);
+      if (st) st = backend_->launch_rope_partial(d_k_, cs_row, KVH, HD, RDIM, pos);
 
       if (kv_quant_q8_) {
         if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(kv_pos), 1, KV_DIM, true);
@@ -1709,12 +1788,17 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
               QH, KVH, HD, scale, true);
         }
       } else {
-        if (st) st = drv.memcpy_dtod_async(gl.k_cache + kv_pos_off, d_k_, KV_DIM * sizeof(float), backend_->stream());
-        if (st) st = drv.memcpy_dtod_async(gl.v_cache + kv_pos_off, d_v_, KV_DIM * sizeof(float), backend_->stream());
+        if (pos) {
+          if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, 0, 1, KV_DIM, false, pos);
+          if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, 0, 1, KV_DIM, false, pos);
+        } else {
+          if (st) st = drv.memcpy_dtod_async(gl.k_cache + kv_pos_off, d_k_, KV_DIM * sizeof(float), backend_->stream());
+          if (st) st = drv.memcpy_dtod_async(gl.v_cache + kv_pos_off, d_v_, KV_DIM * sizeof(float), backend_->stream());
+        }
         if (st) {
           st = backend_->launch_gqa_attention(
               d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
-              static_cast<uint32_t>(max_seq_len_), QH, KVH, HD, seq_len, scale);
+              static_cast<uint32_t>(max_seq_len_), QH, KVH, HD, seq_len, scale, pos);
         }
       }
       if (st && gl.is_gated_attn) {
@@ -1730,8 +1814,14 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
       if (gl.is_moe && moe_streamer_) {
         st = run_moe(l, gl, 1);
       } else {
-        st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
-        if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
+        if (pos && H % 256 == 0 && INTER % 8 == 0 &&
+            compatible(gl.gate_proj) && compatible(gl.up_proj)) {
+          st = grouped(d_gate_, gl.gate_proj.ptr, INTER, d_up_, gl.up_proj.ptr, INTER);
+          if (st) ++decode_stats_.gate_up;
+        } else {
+          st = launch_linear(d_gate_, gl.gate_proj, d_xb_, INTER, H);
+          if (st) st = launch_linear(d_up_, gl.up_proj, d_xb_, INTER, H);
+        }
         if (st) st = backend_->launch_swiglu(d_swi_, d_gate_, d_up_, INTER);
         if (st) st = launch_linear(d_proj_out_, gl.down_proj, d_swi_, H, INTER);
       }
@@ -1743,6 +1833,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
   if (compute_logits) {
     st = backend_->launch_rms_norm(d_xb_, d_x_, final_norm_.ptr, final_norm_.dtype, 1, H, cfg_.rms_norm_eps);
     if (st) st = launch_linear(d_logits_, lm_head_, d_xb_, VOCAB, H);
+    if (pos) return st;  // Capture ends before host synchronization and readback.
     if (st) st = drv.stream_synchronize(backend_->stream());
     if (st) st = drv.memcpy_dtoh(logits_out.data(), d_logits_, logits_out.size_bytes());
   }
@@ -1840,6 +1931,10 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
     st = backend_->launch_embed_lookup(
         d_x_, embed_tokens_.ptr, embed_tokens_.dtype, static_cast<uint32_t>(token_id), H);
   }
+  // Pageable HtoD may return after staging. Finish the default-stream copy
+  // before the nonblocking decode stream consumes this token's embedding.
+  if (st && (host_embed_is_gguf_quant_ || host_embed_qfmt_ != QuantFormat::None))
+    st = drv.stream_synchronize(nullptr);
   if (!st) return st;
   if (static_cast<int32_t>(engram_token_history_.size()) > kv_pos) {
     engram_token_history_.resize(static_cast<size_t>(kv_pos));
@@ -1849,6 +1944,9 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
     st = engram_->begin_step_prefetch(engram_token_history_);
     if (!st) return st;
   }
+  if (compute_logits && graph_enabled_ && d_decode_pos_ && !engram_ && !backend_->dp4a_ &&
+      kv_pos == pos_t && kv_pos == pos_h && kv_pos == pos_w)
+    return decode(kv_pos, logits_out, cancel_flag);
   return forward_x_device(kv_pos, pos_t, pos_h, pos_w, logits_out, compute_logits, cancel_flag);
 }
 
