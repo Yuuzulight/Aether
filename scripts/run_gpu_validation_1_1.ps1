@@ -19,10 +19,10 @@ try {
   Write-Host $dir
   cmake -S . -B $BuildDir -DCMAKE_BUILD_TYPE=Release | Tee-Object "$dir/configure.log"
   if ($LASTEXITCODE) { throw "Configure failed" }
-  cmake --build $BuildDir --config Release --parallel 6 | Tee-Object "$dir/build.log"
+  cmake --build $BuildDir --config Release --parallel 2 | Tee-Object "$dir/build.log"
   if ($LASTEXITCODE) { throw "Build failed" }
   $cli = Join-Path $BuildDir "Release/aether-cli.exe"
-  $log = ctest --test-dir $BuildDir -C Release -V --no-tests=error
+  $log = ctest --test-dir $BuildDir -C Release -j 1 -V --no-tests=error
   $code = $LASTEXITCODE
   $log | Set-Content "$dir/ctest.log"
   if ($code -or ($log -cmatch 'SKIPPED|Not Run(?! \(Disabled\))')) { throw "CTest failed or skipped tests" }
@@ -38,6 +38,29 @@ try {
     if (!($passed -like "* $name *")) { throw "Missing $name" }
   }
 
+  $parity = 'not applicable'
+  if ($ModelPath -like '*.gguf') {
+    $metadata = & $cli inspect $ModelPath --json | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw "Model inspection failed" }
+    # GGUF general.file_type 15 is MOSTLY_Q4_K_M.
+    if ($metadata.architecture -ceq 'qwen3' -and $metadata.file_type -eq 15) {
+      $test = 'CudaBackendTest.Qwen3GroupedGraphMatchesEager'
+      $previous = $env:AETHER_TEST_QWEN3_Q4_K_M
+      try {
+        $env:AETHER_TEST_QWEN3_Q4_K_M = $ModelPath
+        $result = & (Join-Path $BuildDir 'Release/test_cuda_qwen3.exe')
+        $code = $LASTEXITCODE
+        $result | Set-Content "$dir/parity.log"
+        if ($code -or ($result -cmatch 'SKIPPED') -or !($result -cmatch ('^\[       OK \] ' + [regex]::Escape($test) + ' '))) {
+          throw "Missing or failed $test"
+        }
+        $parity = 'passed'
+      } finally {
+        $env:AETHER_TEST_QWEN3_Q4_K_M = $previous
+      }
+    }
+  }
+  Write-Host "Qwen3 Q4_K_M graph parity: $parity"
   $fixtures = @{}
   foreach ($key in 'moe serial','moe grouped','engram serial','engram grouped') {
     $lines = @($log -match "fixture $key ")
@@ -92,7 +115,7 @@ try {
       Write-Host $mode $coverage $counts $r.prefill_tok_per_sec $r.decode_tok_per_sec ($ids -eq $reference)
     }
   }
-  @{ model=$ModelPath; passed=$passed.Count; fixtures=$fixtures; runs=$runs } |
+  @{ model=$ModelPath; passed=$passed.Count; qwen3_q4_k_m_parity=$parity; fixtures=$fixtures; runs=$runs } |
     ConvertTo-Json -Depth 8 | Set-Content "$dir/report.json" -Encoding UTF8
 } finally {
   $env:AETHER_SKIP_GPU_TESTS = $skip
