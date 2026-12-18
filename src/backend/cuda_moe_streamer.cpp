@@ -10,6 +10,8 @@
 
 namespace aether {
 
+static_assert(ExpertTypes::aq2 == static_cast<uint32_t>(GgmlType::AQ2_0));
+
 namespace {
 
 size_t align64(size_t n) { return (n + 63u) & ~size_t{63u}; }
@@ -51,6 +53,72 @@ void pack_expert_bytes(const TensorView& gate, const TensorView& up, const Tenso
 
 }  // namespace
 
+Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create_from_gguf(
+    CudaBackend& backend, MoeConfig cfg, int32_t h, int32_t layers,
+    const GgufFile& gguf, uint64_t vram, uint64_t ram) {
+  const int m = cfg.moe_intermediate_size, n = cfg.num_routed_experts;
+  if (layers <= 0 || h <= 0 || m <= 0 || n <= 0 || size_t(layers) > gguf.tensor_count())
+    return Status::err(ErrorCode::InvalidArgument, "Invalid GGUF MoE dimensions");
+  std::vector<LayerExpertSources> sources(layers);
+  for (int l = 0; l < layers; ++l) {
+    const auto p = "blk." + std::to_string(l) + ".";
+    const auto* router = gguf.find_tensor(p + "ffn_gate_inp.weight");
+    if (!router) {
+      if (gguf.find_tensor(p + "ffn_down_exps.weight") ||
+          gguf.find_tensor(p + "ffn_gate_up_exps.weight") ||
+          gguf.find_tensor(p + "ffn_gate_exps.weight") || gguf.find_tensor(p + "ffn_up_exps.weight"))
+        return Status::err(ErrorCode::BoundsError, "GGUF expert slab without router");
+      continue;
+    }
+    if (router->dims != std::vector<int64_t>{h, n})
+      return Status::err(ErrorCode::BoundsError, "Invalid GGUF router shape");
+    auto& experts = sources[l].experts;
+
+    // GGML ne0 is contiguous. Each ne2 slice is one complete packed matrix.
+    auto split = [&](const std::string& name, int rows, int cols,
+                     TensorView ExpertSourceSpec::*view, uint32_t ExpertTypes::*format, int parts = 1, int part = 0) -> Status {
+      const auto* info = gguf.find_tensor(p + name);
+      if (!info || info->dims != std::vector<int64_t>{cols, int64_t(rows) * parts, n})
+        return Status::err(ErrorCode::BoundsError, "Missing or invalid GGUF slab: " + p + name);
+      auto raw = gguf.tensor_bytes(p + name);
+      if (!raw) return raw.status();
+      if (info->offset % gguf.alignment() || raw.value().size() % n || raw.value().size() / n % parts)
+        return Status::err(ErrorCode::BoundsError, "Uneven GGUF expert slab");
+      const size_t stride = raw.value().size() / n / parts;
+      DType dtype = DType::U8;
+      switch (static_cast<GgmlType>(info->type)) {
+        case GgmlType::F32: dtype = DType::F32; break;
+        case GgmlType::F16: dtype = DType::F16; break;
+        case GgmlType::BF16: dtype = DType::BF16; break;
+        default: break;  // Streamer validates packed type and row size.
+      }
+      TensorView first{raw.value().data(), stride, {rows, cols}, dtype};
+      const uint32_t packed = dtype == DType::U8 ? info->type : 0;
+      if (!valid_projection(first, packed, rows, cols))
+        return Status::err(ErrorCode::InvalidArgument, "Unsupported GGUF expert layout: " + name);
+      if (experts.empty()) experts.resize(n);
+      for (size_t i = 0; i < experts.size(); ++i) {
+        experts[i].*view = {raw.value().data() + (i * parts + part) * stride, stride, {rows, cols}, dtype};
+        experts[i].types.*format = packed;
+      }
+      return Status::ok();
+    };
+    Status st;
+    if (gguf.find_tensor(p + "ffn_gate_up_exps.weight")) {
+      if (gguf.find_tensor(p + "ffn_gate_exps.weight") || gguf.find_tensor(p + "ffn_up_exps.weight"))
+        return Status::err(ErrorCode::InvalidArgument, "Ambiguous GGUF gate/up layout");
+      st = split("ffn_gate_up_exps.weight", m, h, &ExpertSourceSpec::gate_proj, &ExpertTypes::gate, 2, 0);
+      if (st) st = split("ffn_gate_up_exps.weight", m, h, &ExpertSourceSpec::up_proj, &ExpertTypes::up, 2, 1);
+    } else {
+      st = split("ffn_gate_exps.weight", m, h, &ExpertSourceSpec::gate_proj, &ExpertTypes::gate);
+      if (st) st = split("ffn_up_exps.weight", m, h, &ExpertSourceSpec::up_proj, &ExpertTypes::up);
+    }
+    if (st) st = split("ffn_down_exps.weight", h, m, &ExpertSourceSpec::down_proj, &ExpertTypes::down);
+    if (!st) return st;
+  }
+  return create(backend, cfg, h, std::move(sources), vram, ram);
+}
+
 Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(
     CudaBackend& backend, MoeConfig moe_cfg, int32_t hidden_size,
     std::vector<LayerExpertSources> layer_sources, uint64_t vram_budget_bytes,
@@ -66,6 +134,7 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(
   streamer->backend_ = &backend;
   streamer->moe_cfg_ = moe_cfg;
   streamer->hidden_size_ = hidden_size;
+  streamer->previous_routes_.resize(layer_sources.size());
   streamer->num_layers_ = static_cast<int32_t>(layer_sources.size());
 
   auto s_res = drv.create_stream();
@@ -439,7 +508,8 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
                                       CuDevicePtr d_router_logits_buf,
                                       const SharedExpertGpu* shared_expert,
                                       ExpertScheduler* scheduler, uint32_t router_type, uint32_t batch,
-                                      VerificationStats* verification, uint32_t cap) {
+                                      VerificationStats* verification, uint32_t cap,
+                                      std::vector<int32_t>* predictions) {
   if (!batch || batch > 64) return Status::err(ErrorCode::InvalidArgument, "Invalid MoE batch");
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
@@ -498,6 +568,8 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
                         return pa != pb ? (pa > pb) : (a < b);
                       });
 
+    if (!verification && row + 1 == batch)
+      previous_routes_[layer_idx].assign(indices.begin(), indices.begin() + top_k);
     std::vector<RoutedExpert> routed;
     routed.reserve(static_cast<size_t>(top_k));
     double top_sum = 0.0;
@@ -585,8 +657,11 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     st = scheduler->observe_routing(recs);
     if (!st) return st;
     if (batch == 1 && !verification && layer_idx + 1 < num_layers_) {
-      st = prefetch_experts(layer_idx + 1, scheduler->predict_next_layer(layer_idx, recs));
-      if (!st) return st;
+      auto ids = scheduler->predict_next_layer(layer_idx, recs);
+      // Direct streamer callers opt in by supplying a scheduler. The model
+      // runner collects hints instead and owns its transfer policy.
+      if (predictions) *predictions = std::move(ids);
+      else if (auto queued = prefetch_experts(layer_idx + 1, ids); !queued) return queued;
     }
   }
 

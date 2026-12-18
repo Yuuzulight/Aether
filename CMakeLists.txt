@@ -58,6 +58,7 @@ add_library(aether_core STATIC
   src/tokenizer/bpe_tokenizer.cpp
   src/vision/stb_image_impl.cpp
   src/vision/vision_encoder.cpp
+  src/model/output_lora.cpp
   src/runtime/engine.cpp
   src/server/chat_template.cpp
   src/server/http_server.cpp

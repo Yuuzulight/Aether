@@ -1,5 +1,7 @@
 #pragma once
 
+#include "aether/model/output_lora.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -187,6 +189,9 @@ class CudaBackend final : public Backend {
 // GPU-resident transformer execution runner keeping weights, KV cache, RoPE table, and scratch
 // buffers in VRAM across decode steps (zero intermediate host copies).
 class CudaModelRunner {
+  friend class InferenceEngine;
+  std::span<const OutputLora> adapters_;
+
  public:
   static Result<std::unique_ptr<CudaModelRunner>> create(
       CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
@@ -236,6 +241,7 @@ class CudaModelRunner {
   void set_engram_runtime(StandaloneEngramRuntime* engram) { engram_ = engram; }
   void set_expert_scheduler(ExpertScheduler* scheduler) { expert_scheduler_ = scheduler; }
   Status resize_moe_budget(uint64_t vram_budget_bytes, uint64_t ram_budget_bytes);
+  void enable_expert_prefetch(bool enabled) { expert_prefetch_ = enabled; }
   MoeStreamerStats moe_streamer_stats() const {
     return moe_streamer_ ? moe_streamer_->stats() : MoeStreamerStats{};
   }
@@ -294,7 +300,7 @@ class CudaModelRunner {
                                   const QuantManifest* quant_manifest = nullptr);
   Result<GpuTensor> upload_gguf_tensor(const GgufFile& gguf, const std::string& name, bool required);
   Result<GpuTensor> upload_gguf_tensor_f32(const GgufFile& gguf, const std::string& name, bool required);
-  Status init_streamer(std::vector<LayerExpertSources> sources, uint64_t vram, uint64_t ram);
+  Status init_streamer(std::vector<LayerExpertSources> sources, uint64_t vram, uint64_t ram, const GgufFile* gguf = nullptr);
   Status allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg, int32_t max_seq_len,
                                   uint64_t vram_budget_bytes);
   void* decode_graph_ = nullptr;
@@ -353,6 +359,8 @@ class CudaModelRunner {
   CuDevicePtr d_logits_ = 0, d_scores_ = 0;
   CuDevicePtr d_router_logits_ = 0, d_exp_out_ = 0;
   std::vector<CuDevicePtr> owned_allocs_;
+  Status read_logits(std::span<float> logits);
+  bool expert_prefetch_ = false;
   std::unique_ptr<CudaMoeStreamer> moe_streamer_;
   StandaloneEngramRuntime* engram_ = nullptr;
   ExpertScheduler* expert_scheduler_ = nullptr;

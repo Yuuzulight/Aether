@@ -52,6 +52,7 @@ struct EngineOptions {
   int32_t speculative_draft_tokens = 4;
   uint32_t speculative_expert_cap = 0;
   bool speculative_exact = false;
+  bool prefetch_experts = false;
   bool enable_prefix_cache = true;
   std::filesystem::path engram_path;
   uint64_t engram_ram_budget_bytes = 0;
@@ -118,6 +119,9 @@ class InferenceEngine {
   }
   const Backend& backend() const { return *backend_; }
   bool using_cuda() const { return cuda_runner_ != nullptr; }
+  Status register_loras(const std::vector<std::filesystem::path>& paths);
+  std::span<const OutputLora> loras() const { return adapters_; }
+  Status set_lora_scales(std::span<const float> scales);
   bool hybrid_mode() const { return hybrid_model_.has_value(); }
   SchedulerTelemetry scheduler_telemetry() const {
     return scheduler_ ? scheduler_->telemetry() : SchedulerTelemetry{};
@@ -154,6 +158,7 @@ class InferenceEngine {
       const std::function<void(int32_t, std::string_view)>& on_token,
       const std::atomic<bool>* cancel_flag, TokenConstraint* constraint);
   EngineOptions options_;
+  std::vector<OutputLora> adapters_;
   ModelConfig config_;
   std::unique_ptr<SafetensorsArchive> archive_;
   std::unique_ptr<GgufFile> gguf_;

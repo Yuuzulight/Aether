@@ -77,7 +77,7 @@ This roadmap tracks every development milestone for Project Aether under Mashiro
 - [x] **Native & Standalone DeepSeek Engram (`arXiv:2601.07372`):** Clean-room `CompressedTokenizer`, multi-head `NgramHashMapping`, RMSNorm context-aware sigmoid gate, depthwise causal `ShortConv` + SiLU, PTX 7.5 GPU kernels (`sm_120`), deterministic token-ID prefetching into System RAM / NVMe (`table_vram_bytes == 0`), `aether-cli --engram` / `engram-inspect`, and `POST /aether/engram` hot-attach/detach.
 - [x] **CUDA-Side Dynamic MoE Expert Streaming (`CudaMoeStreamer`):** 3-tier VRAM / System RAM / mmap-backing MoE expert cache integrated into `CudaModelRunner`, pin-safe LRU eviction, `PredictiveCoActivationScheduler` next-layer prefetching, zero cross-tier weight duplication, and live `resize_moe_budget`.
 - [x] [RTX 5080 validation](BENCHMARKS.md#v11-validation-on-rtx-5080-sm_120-2026-12-18) passed 69 enabled Release tests. Qwen3-1.7B Q4_K_M reached 900.73 tok/s median prefill with b64 requested and partial b8 fallback. Synthetic MoE and Engram passed grouped prefill checks. DP4A remains opt-in due to changed logits and slower decode.
-- [x] Mana LoRA client GET and POST helpers passed HTTP fixture tests (3/3 JS suite). Native GET returns an empty list and native POST switching remains unimplemented.
+- [x] Mana native LoRA listing and scale replacement for locally registered output-head adapters. See [scope and examples](docs/MANA_INTEGRATION.md#local-lora-adapters).
 - **Research Throughput Goals *(Aspirational Targets — Not Verified Achieved Hardware Speeds)*:**
   - Minimum target for large out-of-VRAM models: `> 3 tok/s`
   - Initial milestone: `10 tok/s`

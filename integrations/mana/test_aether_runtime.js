@@ -136,6 +136,15 @@ test('AetherServerRuntime HTTP helpers invoke Engram, Vision, Budget, and Memory
   }
 });
 
+test('local registration order fixes adapter IDs and prefetch is opt-in', () => {
+  const rt = new AetherServerRuntime({ loraPaths: ['one.gguf', 'two.gguf'] });
+  const args = rt.buildServeArgs(null);
+  assert.deepEqual(args.slice(args.indexOf('--lora'), args.indexOf('--lora') + 4),
+    ['--lora', 'one.gguf', '--lora', 'two.gguf']);
+  assert.ok(!args.includes('--prefetch-experts'));
+  assert.ok(rt.buildServeArgs(null, { prefetchExperts: true }).includes('--prefetch-experts'));
+});
+
 test('LoRA helpers send adapter arrays and propagate HTTP errors', async () => {
   const adapters = [{ id: 0, scale: 0.75 }, { id: 1, scale: 0 }];
   const requests = [];

@@ -1337,7 +1337,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
 }
 
 Status CudaModelRunner::init_streamer(std::vector<LayerExpertSources> sources,
-                                      uint64_t vram, uint64_t ram) {
+                                      uint64_t vram, uint64_t ram, const GgufFile* gguf) {
   MoeConfig mc;
   mc.num_routed_experts = cfg_.num_local_experts;
   mc.num_experts_per_tok = std::max(1, cfg_.num_experts_per_tok);
@@ -1345,7 +1345,9 @@ Status CudaModelRunner::init_streamer(std::vector<LayerExpertSources> sources,
                                                           : cfg_.intermediate_size;
   mc.norm_topk_prob = true;
   if (vram) vram = vram > total_vram_bytes_ ? vram - total_vram_bytes_ : 1;
-  auto ms = CudaMoeStreamer::create(*backend_, mc, cfg_.hidden_size, std::move(sources), vram, ram);
+  auto ms = gguf ? CudaMoeStreamer::create_from_gguf(
+                       *backend_, mc, cfg_.hidden_size, cfg_.num_hidden_layers, *gguf, vram, ram)
+                 : CudaMoeStreamer::create(*backend_, mc, cfg_.hidden_size, std::move(sources), vram, ram);
   if (!ms) return ms.status();
   moe_streamer_ = std::move(ms.value());
   return Status::ok();
@@ -1424,8 +1426,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
                   : (static_cast<size_t>(max_seq_len) * kv_stride * sizeof(float));
 
   runner->is_moe_ = cfg.is_moe();
-  std::vector<LayerExpertSources> moe_sources;
-  if (runner->is_moe_) moe_sources.resize(cfg.num_hidden_layers);
+
   runner->is_qwen35_hybrid_ = cfg.is_qwen35_hybrid();
   if (runner->is_qwen35_hybrid_) {
     const int32_t kh = cfg.ssm_group_count > 0 ? cfg.ssm_group_count : cfg.num_attention_heads;
@@ -1504,38 +1505,8 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
       st = check_and_upload(p + "ffn_gate_inp.weight", true, gl.router_gate);
       if (!st) return st;
       const int h = cfg.hidden_size, n = cfg.num_local_experts;
-      const int m = cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size;
       if (gl.router_gate.rows != n || gl.router_gate.cols != h)
         return Status::err(ErrorCode::BoundsError, "Invalid GGUF router shape");
-      auto& experts = moe_sources[l].experts;
-      experts.resize(n);
-      // GGML ne0 is contiguous. Each ne2 slice is one complete packed matrix.
-      auto split = [&](const std::string& name, int rows, int cols,
-                       TensorView ExpertSourceSpec::*view, uint32_t ExpertTypes::*format) -> Status {
-        const auto* info = gguf.find_tensor(p + name);
-        if (!info || info->dims != std::vector<int64_t>{cols, rows, n})
-          return Status::err(ErrorCode::BoundsError, "Missing or invalid GGUF slab: " + p + name);
-        auto raw = gguf.tensor_bytes(p + name);
-        if (!raw) return raw.status();
-        if (raw.value().size() % n)
-          return Status::err(ErrorCode::BoundsError, "Uneven GGUF expert slab");
-        const size_t stride = raw.value().size() / n;
-        DType dtype = DType::U8;
-        switch (static_cast<GgmlType>(info->type)) {
-          case GgmlType::F32: dtype = DType::F32; break;
-          case GgmlType::F16: dtype = DType::F16; break;
-          case GgmlType::BF16: dtype = DType::BF16; break;
-          default: break;  // Streamer validates packed type and row size.
-        }
-        for (size_t i = 0; i < experts.size(); ++i) {
-          experts[i].*view = {raw.value().data() + i * stride, stride, {rows, cols}, dtype};
-          experts[i].types.*format = dtype == DType::U8 ? info->type : 0;
-        }
-        return Status::ok();
-      };
-      st = split("ffn_gate_exps.weight", m, h, &ExpertSourceSpec::gate_proj, &ExpertTypes::gate);
-      if (st) st = split("ffn_up_exps.weight", m, h, &ExpertSourceSpec::up_proj, &ExpertTypes::up);
-      if (st) st = split("ffn_down_exps.weight", h, m, &ExpertSourceSpec::down_proj, &ExpertTypes::down);
       if (st && gguf.find_tensor(p + "ffn_gate_shexp.weight")) {
         const auto& dims = gguf.find_tensor(p + "ffn_gate_shexp.weight")->dims;
         if (dims.size() != 2 || dims[0] != h || dims[1] <= 0 || dims[1] > INT32_MAX)
@@ -1584,7 +1555,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
   st = runner->allocate_runtime_buffers(backend, cfg, max_seq_len, vram_budget_bytes);
   if (!st) return st;
   if (runner->is_moe_) {
-    st = runner->init_streamer(std::move(moe_sources), vram_budget_bytes, ram_budget_bytes);
+    st = runner->init_streamer({}, vram_budget_bytes, ram_budget_bytes, &gguf);
     if (!st) return st;
   }
   if (runner->is_qwen35_hybrid_) {
@@ -1690,7 +1661,7 @@ Status CudaModelRunner::decode(int32_t pos, std::span<float> logits,
       drv.launch_graph(decode_graph_, stream)) {
     ++decode_stats_.launches;
     auto st = drv.stream_synchronize(stream);
-    if (st) st = drv.memcpy_dtoh(logits.data(), d_logits_, logits.size_bytes());
+    if (st) st = read_logits(logits);
     // After submission d_x_ may have been overwritten. Never retry that input.
     if (!st) enable_decode_graph(false);
     else seq_len_ = pos + 1;
@@ -1888,7 +1859,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
     if (st) st = launch_linear(d_logits_, lm_head_, d_xb_, VOCAB, H);
     if (pos) return st;  // Capture ends before host synchronization and readback.
     if (st) st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_dtoh(logits_out.data(), d_logits_, logits_out.size_bytes());
+    if (st) st = read_logits(logits_out);
   }
   if (st) seq_len_ = kv_pos + 1;
   return st;
@@ -2012,6 +1983,16 @@ Status CudaModelRunner::forward_token(int32_t token_id, int32_t pos, std::span<f
   return forward_token_impl(token_id, pos, logits_out, true, cancel_flag);
 }
 
+Status CudaModelRunner::read_logits(std::span<float> logits) {
+  auto& drv = CudaDriver::instance();
+  auto st = drv.memcpy_dtoh(logits.data(), d_logits_, logits.size_bytes());
+  if (!st || adapters_.empty()) return st;
+  std::vector<float> hidden(cfg_.hidden_size);
+  st = drv.memcpy_dtoh(hidden.data(), d_xb_, hidden.size() * sizeof(float));
+  if (st) for (const auto& adapter : adapters_) adapter.apply(hidden, logits);
+  return st;
+}
+
 Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
                                 VerificationStats* verification, uint32_t cap) {
   auto packed_type = [](const GpuTensor& w) -> uint32_t {
@@ -2037,10 +2018,31 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
                     packed_type(gl.shared_down)};
     shared_ptr = &shared;
   }
-  return moe_streamer_->forward_layer(
+  int next = l;
+  if (expert_prefetch_ && !verification) {
+    for (size_t distance = 1; distance < layers_.size(); ++distance) {
+      const int candidate = static_cast<int>((l + distance) % layers_.size());
+      if (layers_[candidate].is_moe) {
+        next = candidate;
+        break;
+      }
+    }
+    // For a single routed layer, use the previous step during router compute.
+    if (next == l) (void)moe_streamer_->prefetch_experts(l, moe_streamer_->previous_route(l));
+  }
+  std::vector<int32_t> predictions;
+  auto st = moe_streamer_->forward_layer(
       l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
       d_swi_, d_exp_out_, d_router_logits_, shared_ptr, verification ? nullptr : expert_scheduler_,
-      packed_type(gl.router_gate), batch, verification, cap);
+      packed_type(gl.router_gate), batch, verification, cap, &predictions);
+  if (!st || next == l) return st;
+
+  // Queue after consumption fences are recorded. Before this layer runs,
+  // predicted weights may still be resident but about to be evicted.
+  const auto& ids = next == l + 1 && !predictions.empty()
+                        ? predictions : moe_streamer_->previous_route(next);
+  (void)moe_streamer_->prefetch_experts(next, ids);
+  return st;
 }
 
 Status CudaModelRunner::verify_draft(std::span<const int32_t> draft,
@@ -2269,7 +2271,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
           lm_head_.is_gguf_quant, d_xb_, 1, VOCAB, H);
     }
     if (st) st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_dtoh(logits_out.data(), d_logits_, logits_out.size_bytes());
+    if (st) st = read_logits(logits_out);
     if (!st) return st;
   }
 

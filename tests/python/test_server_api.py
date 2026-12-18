@@ -449,3 +449,43 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"] if os.getenv("AETHER_TEST_CUDA") == "1" else ["cpu"])
+def test_native_lora_client(tmp_path: Path, device: str):
+    model = tmp_path / "mini-qwen"
+    _write_mini_model(model)
+    adapter = tmp_path / "output.gguf"
+
+    def string(text):
+        return struct.pack("<Q", len(text)) + text.encode()
+
+    header = b"GGUF" + struct.pack("<IQQ", 3, 2, 1)
+    header += string("adapter.type") + struct.pack("<I", 8) + string("lora")
+    for suffix, cols, rows, offset in [("a", 16, 1, 0), ("b", 1, 264, 64)]:
+        header += string("output.weight.lora_" + suffix)
+        header += struct.pack("<IQQIQ", 2, cols, rows, 0, offset)
+    a = np.ones(16, dtype="<f4")
+    b = np.zeros(264, dtype="<f4")
+    b[32:34] = [1000, -1000]
+    adapter.write_bytes(header + bytes(-len(header) % 32) + a.tobytes() + b.tobytes())
+    port = _pick_free_port()
+    proc = subprocess.Popen([
+        str(_find_cli()), "serve", "--model", str(model), "--device", device,
+        "--ctx", "128", "--port", str(port), "--api-key", "local-test", "--lora", str(adapter),
+    ])
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_ready(base, proc)
+        client = Path(__file__).resolve().parents[2] / "integrations/mana/native_lora_client.js"
+        subprocess.run(["node", str(client), str(port)], check=True, timeout=30)
+        auth = {"Authorization": "Bearer local-test"}
+        for bad in [b'[{"id":0,"scale":1,"scale":0}]', b'[{"id":0,"scale":1e999}]',
+                    b'[{"id":0.0,"scale":1}]', b'[] junk']:
+            req = urllib.request.Request(base + "/lora-adapters", data=bad, headers=auth)
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req, timeout=5)
+            assert exc.value.code == 400
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

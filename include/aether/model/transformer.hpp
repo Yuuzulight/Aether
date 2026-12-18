@@ -1,5 +1,7 @@
 #pragma once
 
+#include "aether/model/output_lora.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -77,6 +79,9 @@ struct TransformerLayerWeights {
 };
 
 class DenseTransformerModel {
+  friend class InferenceEngine;
+  std::span<const OutputLora> adapters_;
+
  public:
   static Result<DenseTransformerModel> load(const ModelConfig& cfg, SafetensorsArchive& archive,
                                             const QuantManifest* quant_manifest = nullptr);

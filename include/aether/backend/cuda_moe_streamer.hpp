@@ -23,6 +23,7 @@
 namespace aether {
 
 class CudaBackend;
+class GgufFile;
 
 // Except for the private AQ2 tag, nonzero types select the packed GGML layout (AQ4_0/AQ8_0 use Q4_0/Q8_0).
 struct ExpertTypes {
@@ -89,6 +90,11 @@ struct MoeStreamerStats {
 // with zero weight duplication, pin-safe eviction, async H2D prefetching, and live resizing.
 class CudaMoeStreamer {
  public:
+  // Borrowed tensor views require the mapping to outlive this streamer.
+  static Result<std::unique_ptr<CudaMoeStreamer>> create_from_gguf(
+      CudaBackend& backend, MoeConfig cfg, int32_t hidden, int32_t layers,
+      const GgufFile& gguf, uint64_t vram, uint64_t ram);
+  const std::vector<int32_t>& previous_route(int layer) const { return previous_routes_[layer]; }
   static Result<std::unique_ptr<CudaMoeStreamer>> create(
       CudaBackend& backend, MoeConfig moe_cfg, int32_t hidden_size,
       std::vector<LayerExpertSources> layer_sources, uint64_t vram_budget_bytes,
@@ -109,7 +115,8 @@ class CudaMoeStreamer {
                        CuDevicePtr d_up_buf, CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                        CuDevicePtr d_router_logits_buf, const SharedExpertGpu* shared_expert,
                        ExpertScheduler* scheduler, uint32_t router_type = 0, uint32_t batch = 1,
-                       VerificationStats* verification = nullptr, uint32_t cap = 0);
+                       VerificationStats* verification = nullptr, uint32_t cap = 0,
+                       std::vector<int32_t>* predictions = nullptr);
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;
@@ -184,6 +191,7 @@ class CudaMoeStreamer {
   uint64_t bytes_h2d_ = 0;
   uint64_t bytes_read_backing_ = 0;
 
+  std::vector<std::vector<int32_t>> previous_routes_;
   mutable std::mutex prefetch_mu_;
   std::condition_variable prefetch_cv_;
   std::deque<uint64_t> prefetch_queue_;

@@ -32,6 +32,8 @@ class AetherServerRuntime {
     this.engramVramBudgetMb = Number(
       options.engramVramBudgetMb ?? process.env.AETHER_ENGRAM_VRAM_MB ?? 0
     );
+    this.prefetchExperts = Boolean(options.prefetchExperts);
+    this.loraPaths = [...(options.loraPaths || [])];
     this.speculative = Boolean(options.speculative);
     this.threads = Number(options.threads || 0);
     this.proc = null;
@@ -147,6 +149,8 @@ class AetherServerRuntime {
     if (threads > 0) args.push('--threads', String(threads));
     if (schedulerPolicy) args.push('--scheduler', schedulerPolicy);
     if (kvQuant) args.push('--kv-quant', kvQuant);
+    if (overrides.prefetchExperts ?? this.prefetchExperts) args.push('--prefetch-experts');
+    for (const path of this.loraPaths) args.push('--lora', path);
     if (speculative) args.push('--speculative');
     if (visionModelPath) args.push('--vision-model', visionModelPath);
     if (engramPath) args.push('--engram', engramPath);

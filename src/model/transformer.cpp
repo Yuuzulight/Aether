@@ -569,6 +569,7 @@ Status DenseTransformerModel::forward_embedding(Backend& backend,
     if (stats_cb) stats_cb(compute_stats(cfg_.num_hidden_layers, scratch_.xb));
 
     st = eval_linear(backend, logits_out, lm_head_, scratch_.xb);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.xb, logits_out);
     if (!st) return st;
   }
 

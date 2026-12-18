@@ -4,6 +4,10 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <map>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -315,6 +319,10 @@ Status HttpServer::load_model_locked(const std::filesystem::path& path, const En
                                      std::string model_id_override) {
   auto eng_res = InferenceEngine::load(path, opts);
   if (!eng_res) return eng_res.status();
+  if (!config_.lora_paths.empty()) {
+    auto st = eng_res.value()->register_loras(config_.lora_paths);
+    if (!st) return st;
+  }
   engine_ = std::move(eng_res.value());
   loaded_model_path_ = path;
   loaded_model_id_ =
@@ -604,8 +612,61 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     return;
   }
 
-  if (method == "GET" && path == "/lora-adapters") {
-    send_http_response(sock, 200, "OK", "application/json; charset=utf-8", "[]");
+  if ((method == "GET" || method == "POST") && path == "/lora-adapters") {
+    // Serialize a complete replacement with model changes and generation.
+    std::lock_guard<std::mutex> lk(engine_mu_);
+    const auto adapters = engine_ ? engine_->loras() : std::span<const OutputLora>{};
+    if (method == "GET") {
+      std::ostringstream list;
+      list << '[' << std::setprecision(std::numeric_limits<float>::max_digits10);
+      for (size_t i = 0; i < adapters.size(); ++i) {
+        if (i) list << ',';
+        list << "{\"id\":" << i << ",\"scale\":" << adapters[i].scale << '}';
+      }
+      list << ']';
+      send_http_response(sock, 200, "OK", "application/json; charset=utf-8", list.str());
+    } else {
+      auto request = parse_json(body, 4);
+      bool invalid = !request || !request.value().is_array();
+      bool missing = !engine_;
+      std::vector<float> scales(adapters.size());
+      std::map<int64_t, float> requested;
+      if (!invalid) {
+        for (const auto& entry : request.value().as_array()) {
+          const auto* id = entry.get("id");
+          const auto* scale = entry.get("scale");
+          if (entry.as_object().size() != 2 || !id || !id->is_int() || id->as_int() < 0 ||
+              !scale || !scale->is_number() ||
+              std::abs(scale->as_double()) > std::numeric_limits<float>::max()) {
+            invalid = true;
+            break;
+          }
+          if (!requested.emplace(id->as_int(), static_cast<float>(scale->as_double())).second) {
+            invalid = true;
+            break;
+          }
+        }
+      }
+      if (!invalid) {
+        for (const auto& [id, scale] : requested) {
+          if (static_cast<uint64_t>(id) >= scales.size()) {
+            missing = true;
+            break;
+          }
+          scales[static_cast<size_t>(id)] = scale;
+        }
+      }
+      if (invalid) {
+        send_json_error(sock, 400, "Bad Request", "invalid_request_error",
+                        "Expected unique nonnegative integer IDs and finite numeric scales");
+      } else if (missing) {
+        send_json_error(sock, 404, "Not Found", "invalid_request_error", "Model or adapter unavailable");
+      } else if (!engine_->set_lora_scales(scales)) {
+        send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Invalid adapter scales");
+      } else {
+        send_http_response(sock, 200, "OK", "application/json; charset=utf-8", "{\"success\":true}");
+      }
+    }
     close_guard();
     return;
   }
@@ -718,6 +779,13 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         << ",\"ram_hits\":" << moes.ram_hits
         << ",\"nvme_misses\":" << moes.nvme_misses
         << ",\"h2d_transfers\":" << moes.h2d_transfers
+        << ",\"prefetch_requests\":" << moes.prefetch_requests
+        << ",\"prefetch_submitted\":" << moes.prefetch_submitted
+        << ",\"prefetch_completed\":" << moes.prefetch_completed
+        << ",\"prefetch_hits\":" << moes.prefetch_hits
+        << ",\"prefetch_misses\":" << moes.prefetch_misses
+        << ",\"prefetch_unused\":" << moes.prefetch_unused
+        << ",\"prefetch_skipped\":" << moes.prefetch_skipped
         << ",\"d2h_evictions\":" << moes.d2h_evictions << "}"
         << ",\"budget\":{\"vram_bytes\":" << budget.vram_bytes
         << ",\"ram_bytes\":" << budget.ram_bytes

@@ -191,16 +191,20 @@ Result<ModelConfig> ModelConfig::load_from_gguf(const GgufFile& gguf) {
   auto req_i = [&](const std::string& suffix, int32_t& dst) -> Status {
     auto r = gguf.get_int(arch + "." + suffix);
     if (!r) return r.status();
+    if (r.value() <= 0 || r.value() > INT32_MAX)
+      return Status::err(ErrorCode::BoundsError, "Invalid GGUF dimension: " + suffix);
     dst = static_cast<int32_t>(r.value());
     return Status::ok();
   };
   Status st = req_i("block_count", cfg.num_hidden_layers);
   if (st) st = req_i("embedding_length", cfg.hidden_size);
   if (auto count = gguf.get_int(arch + ".expert_count"); count && count.value() > 1) {
+    if (count.value() > INT32_MAX)
+      return Status::err(ErrorCode::BoundsError, "GGUF expert count overflow");
     cfg.num_local_experts = static_cast<int32_t>(count.value());
     if (st) st = req_i("expert_used_count", cfg.num_experts_per_tok);
-    if (auto m = gguf.get_int(arch + ".expert_feed_forward_length"); m)
-      cfg.moe_intermediate_size = static_cast<int32_t>(m.value());
+    if (st && gguf.find_meta(arch + ".expert_feed_forward_length"))
+      st = req_i("expert_feed_forward_length", cfg.moe_intermediate_size);
     if (cfg.num_experts_per_tok <= 0 || cfg.num_experts_per_tok > cfg.num_local_experts)
       return Status::err(ErrorCode::InvalidArgument, "Invalid GGUF expert count");
   }
@@ -210,6 +214,8 @@ Result<ModelConfig> ModelConfig::load_from_gguf(const GgufFile& gguf) {
   if (st) st = req_i("attention.head_count", cfg.num_attention_heads);
   if (!st) return st;
 
+  if (size_t(cfg.num_hidden_layers) > gguf.tensor_count())
+    return Status::err(ErrorCode::BoundsError, "GGUF layer count exceeds tensor count");
   if (auto nextn = gguf.get_int(arch + ".nextn_predict_layers");
       nextn && nextn.value() > 0 && nextn.value() < cfg.num_hidden_layers) {
     cfg.num_hidden_layers -= static_cast<int32_t>(nextn.value());

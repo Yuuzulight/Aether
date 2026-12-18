@@ -253,6 +253,44 @@ TEST(CudaMoeStreamingTest, DenseDecodeGraphReuseAndFallback) {
   EXPECT_EQ(runner.decode_stats().launches, stats.launches);
 }
 
+TEST(CudaMoeStreamingTest, NextLayerPredictionPreservesChangingRoutes) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  ModelConfig cfg;
+  auto dir = write_synthetic_moe_checkpoint("aether_moe_predict", cfg);
+  auto archive = SafetensorsArchive::open(dir);
+  ASSERT_TRUE(archive.is_ok());
+  auto gpu = CudaBackend::create(0);
+  ASSERT_TRUE(gpu.is_ok());
+  auto model = CudaModelRunner::create(*gpu.value(), cfg, *archive.value(), 32);
+  ASSERT_TRUE(model.is_ok());
+  auto& runner = *model.value();
+  const auto base = runner.allocated_vram_bytes() - runner.moe_streamer_stats().vram_used_bytes;
+  ASSERT_TRUE(runner.resize_moe_budget(base + 2 * 102400, 512 * 1024).is_ok());
+  const std::vector<int> tokens{5, 5, 2, 13, 7, 3, 3, 9};
+  std::vector<std::vector<float>> expected(tokens.size(), std::vector<float>(cfg.vocab_size));
+  for (int i = 0; i < int(tokens.size()); ++i)
+    ASSERT_TRUE(runner.forward_token(tokens[i], i, expected[i]).is_ok());
+  const auto before = runner.moe_streamer_stats();
+  EXPECT_EQ(before.prefetch_requests, 0u);
+  runner.reset_kv();
+  runner.enable_expert_prefetch(true);
+  std::vector<float> out(cfg.vocab_size);
+  for (int i = 0; i < int(tokens.size()); ++i) {
+    ASSERT_TRUE(runner.forward_token(tokens[i], i, out).is_ok());
+    EXPECT_EQ(out, expected[i]) << i;
+  }
+  const auto stats = runner.moe_streamer_stats();
+  EXPECT_GT(stats.prefetch_requests, 0u);
+  EXPECT_GT(stats.prefetch_misses, before.prefetch_misses);
+  std::cout << "two-layer requests=" << stats.prefetch_requests
+            << " submitted=" << stats.prefetch_submitted << " hits=" << stats.prefetch_hits
+            << " misses=" << stats.prefetch_misses - before.prefetch_misses << " skipped=" << stats.prefetch_skipped << '\n';
+  model.value().reset();
+  archive.value().reset();
+  std::filesystem::remove_all(dir);
+}
+
 TEST(CudaMoeStreamingTest, VerifyDraft) {
   using namespace aether;
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
@@ -795,12 +833,34 @@ TEST(CudaMoeStreamingTest, PackedAQ8) { check_packed_aq(aether::QuantFormat::AQ8
 
 
 // Zero attention and an identity LM head expose every residual component as a logit.
-void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, int tokens = 0) {
+void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, int tokens = 0,
+                      bool fused = false, int malformed = 0,
+                      std::vector<float>* parity = nullptr) {
   if (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available())
     GTEST_SKIP();
   constexpr int h = 256, m = 512;
-  const auto path = std::filesystem::temp_directory_path() /
-      ("aether_slab_" + std::to_string(gate) + "_" + std::to_string(down) + "_" + std::to_string(tokens) + ".gguf");
+  // Only the process that atomically created the directory may clean it up.
+  std::random_device random;
+  std::filesystem::path owned;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    auto candidate = std::filesystem::temp_directory_path() /
+                     ("aether_slab_" + std::to_string(random()) + "_" + std::to_string(attempt));
+    if (std::filesystem::create_directory(candidate)) {
+      owned = std::move(candidate);
+      break;
+    }
+  }
+  ASSERT_FALSE(owned.empty());
+  struct SlabCleanup {
+    std::filesystem::path dir;
+    ~SlabCleanup() {
+      std::error_code ec;
+      std::filesystem::remove(dir / "model.gguf", ec);
+      std::filesystem::remove(dir, ec);
+      EXPECT_FALSE(ec) << ec.message();
+    }
+  } cleanup{owned};
+  const auto path = owned / "model.gguf";
   std::ofstream file(path, std::ios::binary);
   auto put = [&](auto v) { file.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
   auto str = [&](std::string_view v) {
@@ -810,7 +870,7 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   file.write("GGUF", 4);
   put(3u);
   constexpr int dense = 3 * h;
-  put(uint64_t(tokens ? 22 : 13));
+  put(uint64_t((tokens ? 22 : 13) - int(fused)));
   put(uint64_t(tokens ? 8 : 7));
   str("general.architecture");
   put(8u);
@@ -834,7 +894,12 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
     put(uint32_t(dims.size()));
     for (auto d : dims) put(uint64_t(d));
     put(type);
-    put(uint64_t(data.size()));
+    uint64_t offset = data.size();
+    if (name == "blk.0.ffn_down_exps") {
+      if (malformed == 2) offset = UINT64_MAX;
+      if (malformed == 3) offset = 0;
+    }
+    put(offset);
     data.insert(data.end(), bytes.begin(), bytes.end());
   };
   std::mt19937 rng(709);
@@ -852,21 +917,43 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
     tensor(std::string("blk.0.") + name, {h, h}, 0, std::as_bytes(std::span(matrix)));
   tensor("blk.0.ffn_gate_inp", {h, 2}, 0, std::as_bytes(std::span(matrix).first(2 * h)));
 
+  std::vector<std::byte> gates;
   auto slab = [&](std::string name, int rows, int cols, uint32_t type) {
-    const int stride = type == 12 ? 144 : 210;
-    std::vector<std::byte> bytes(2 * rows * cols / 256 * stride);
+    const bool aq2 = type == aether::ExpertTypes::aq2;
+    const int stride = type == 12 ? 144 : type == 14 ? 210 : aq2 ? 12 : 18;
+    const int block = aq2 || type == 2 ? 32 : 256;
+    std::vector<std::byte> bytes(2 * rows * cols / block * stride);
     for (size_t i = 0; i < bytes.size(); i += stride) {
       for (int j = 0; j < stride; ++j) bytes[i + j] = std::byte(rng() & 255);
-      const auto d = aether::f32_to_f16(type == 12 ? 0.00008f : 0.00002f);
-      std::memcpy(bytes.data() + i + (type == 12 ? 0 : 208), &d, 2);
-      if (type == 12) {
+      const auto d = aether::f32_to_f16(type == 12 ? 0.00008f : type == 14 ? 0.00002f : 0.002f);
+      std::memcpy(bytes.data() + i + (type == 14 ? 208 : 0), &d, 2);
+      if (type == 12 || aq2) {
         const auto dmin = aether::f32_to_f16(0.0006f);
         std::memcpy(bytes.data() + i + 2, &dmin, 2);
       }
     }
-    tensor("blk.0.ffn_" + name + "_exps", {cols, rows, 2}, type, bytes);
+    if (fused && name == "gate") {
+      gates = bytes;
+    } else if (fused && name == "up") {
+      std::vector<std::byte> combined;
+      const auto stride_bytes = bytes.size() / 2;
+      for (int e = 0; e < 2; ++e) {
+        for (auto* part : {&gates, &bytes}) {
+          const auto start = part->begin() + e * stride_bytes;
+          combined.insert(combined.end(), start, start + stride_bytes);
+        }
+      }
+      tensor("blk.0.ffn_gate_up_exps", {cols, 2 * rows, 2}, type, combined);
+    } else {
+      if (malformed == 1 && name == "down") std::swap(cols, rows);
+      tensor("blk.0.ffn_" + name + "_exps", {cols, rows, 2}, type, bytes);
+    }
     std::vector<float> reference(2 * rows * cols);
-    EXPECT_TRUE(aether::gguf_dequantize_row(type, bytes, reference).is_ok());
+    if (aq2) {
+      EXPECT_TRUE(aether::dequantize_row(aether::QuantFormat::AQ2_0, bytes, reference).is_ok());
+    } else {
+      EXPECT_TRUE(aether::gguf_dequantize_row(type, bytes, reference).is_ok());
+    }
     return reference;
   };
   auto g = slab("gate", m, h, gate);
@@ -917,6 +1004,10 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   }
   auto expected = normalize(x);
   auto gguf = aether::GgufFile::open(path);
+  if (malformed >= 2) {
+    EXPECT_FALSE(gguf.is_ok());
+    return;
+  }
   ASSERT_TRUE(gguf.is_ok()) << gguf.status().to_string();
   auto cfg = aether::ModelConfig::load_from_gguf(*gguf.value());
   ASSERT_TRUE(cfg.is_ok()) << cfg.status().to_string();
@@ -924,6 +1015,11 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   auto cuda = aether::CudaBackend::create(0);
   ASSERT_TRUE(cuda.is_ok());
   auto runner = aether::CudaModelRunner::create_from_gguf(*cuda.value(), cfg.value(), *gguf.value(), 8);
+  if (malformed == 1) {
+    EXPECT_FALSE(runner.is_ok());
+    gguf.value().reset();
+    return;
+  }
   ASSERT_TRUE(runner.is_ok()) << runner.status().to_string();
   ASSERT_TRUE(runner.value()->resize_moe_budget(1, 2 * slot).is_ok());
   std::vector<float> observed(h);
@@ -941,6 +1037,11 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   EXPECT_EQ(stats.d2h_evictions, 7u);
   EXPECT_GT(stats.ram_hits, 0u);
   runner.value()->reset_kv();
+  EXPECT_EQ(stats.prefetch_requests, 0u);
+  if (parity) {
+    if (parity->empty()) *parity = serial.front();
+    else EXPECT_EQ(*parity, serial.front());
+  }
   // The last serial expert is still in the only slot. Consume it first,
   // then load the other expert without losing either contribution.
   aether::VerificationStats verification;
@@ -954,6 +1055,19 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   ASSERT_TRUE(runner.value()->forward_sequence(packed_prompt, observed).is_ok());
   EXPECT_EQ(runner.value()->prefill_batches(), 1u);
   for (int i = 0; i < h; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
+  if (parity) {
+    runner.value()->reset_kv();
+    runner.value()->enable_expert_prefetch(true);
+    for (int pos = 0; pos < 4; ++pos) {
+      ASSERT_TRUE(runner.value()->forward_token(0, pos, observed).is_ok());
+      EXPECT_EQ(observed, serial[pos]);
+    }
+    const auto prefetched = runner.value()->moe_streamer_stats();
+    EXPECT_GT(prefetched.prefetch_requests, 0u);
+    std::cout << "forward requests=" << prefetched.prefetch_requests
+              << " submitted=" << prefetched.prefetch_submitted
+              << " hits=" << prefetched.prefetch_hits << " skipped=" << prefetched.prefetch_skipped << '\n';
+  }
   std::cout << path.filename() << " slot=" << stats.vram_used_bytes << " H2D=" << stats.bytes_h2d << '\n';
   runner.value().reset();
   if (!tokens) {
@@ -982,13 +1096,27 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
     ASSERT_TRUE(logits.is_ok()) << logits.status().to_string();
     for (int i = 0; i < h; ++i) ASSERT_NEAR(expected[i], logits.value()[i], 1e-3f);
   }
-  std::filesystem::remove(path);
 }
 
 TEST(CudaMoeStreamingTest, MixedDenseMoe2) { check_gguf_slabs(12, 12, 12, 221184, 2); }
 TEST(CudaMoeStreamingTest, MixedDenseMoe8) { check_gguf_slabs(12, 12, 12, 221184, 8); }
 TEST(CudaMoeStreamingTest, SlabQ4K) { check_gguf_slabs(12, 12, 12, 221184); }
 TEST(CudaMoeStreamingTest, SlabQ6K) { check_gguf_slabs(14, 14, 14, 322560); }
+TEST(CudaMoeStreamingTest, FusedAndSeparateForwardPrefetchParity) {
+  std::vector<float> parity;
+  check_gguf_slabs(12, 12, 14, 254976, 0, false, 0, &parity);
+  check_gguf_slabs(12, 12, 14, 254976, 0, true, 0, &parity);
+}
+TEST(CudaMoeStreamingTest, RejectInvalidSlabDimensionsAndOffset) {
+  check_gguf_slabs(12, 12, 14, 254976, 0, true, 1);
+  check_gguf_slabs(12, 12, 14, 254976, 0, true, 2);
+  check_gguf_slabs(12, 12, 14, 254976, 0, true, 3);
+}
+TEST(CudaMoeStreamingTest, SlabAQ4AndPrivateAQ2) {
+  std::vector<float> parity;
+  for (bool fused : {false, true})
+    check_gguf_slabs(2, 2, aether::ExpertTypes::aq2, 196608, 0, fused, 0, &parity);
+}
 TEST(CudaMoeStreamingTest, SlabMixed) { check_gguf_slabs(12, 12, 14, 254976); }
 
 }  // namespace

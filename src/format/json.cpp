@@ -220,7 +220,8 @@ class JsonParser {
         ++pos_;
         auto val = parse_value(depth + 1);
         if (!val) return val.status();
-        obj.insert_or_assign(std::move(key.value()), std::move(val.value()));
+        if (!obj.emplace(std::move(key.value()), std::move(val.value())).second)
+          return error("Duplicate JSON object member");
         skip_ws();
         if (pos_ >= input_.size()) return error("Unterminated JSON object");
         if (input_[pos_] == '}') {
