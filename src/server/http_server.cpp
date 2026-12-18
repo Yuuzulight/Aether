@@ -235,9 +235,66 @@ bool constant_time_equals(std::string_view a, std::string_view b) {
   return diff == 0;
 }
 
+// Consume complete UTF-8 scalars. Retain a possible partial scalar between
+// tokens and replace malformed or terminal incomplete sequences in JSON.
+std::string consume_utf8(std::string_view& input, bool final) {
+  std::string out;
+  while (!input.empty()) {
+    const auto lead = static_cast<unsigned char>(input.front());
+    const size_t width = lead < 0x80 ? 1 : lead < 0xc2 ? 0 : lead < 0xe0 ? 2 :
+                         lead < 0xf0 ? 3 : lead <= 0xf4 ? 4 : 0;
+    size_t n = 1;
+    while (n < width && n < input.size()) {
+      const auto c = static_cast<unsigned char>(input[n]);
+      if ((c & 0xc0) != 0x80) break;
+      if (n == 1 && ((lead == 0xe0 && c < 0xa0) || (lead == 0xed && c >= 0xa0) ||
+                     (lead == 0xf0 && c < 0x90) || (lead == 0xf4 && c >= 0x90))) break;
+      ++n;
+    }
+    if (n == width) out.append(input.substr(0, n));
+    else if (!final && n < width && n == input.size()) break;
+    else out.append("\xef\xbf\xbd");
+    input.remove_prefix(n);
+  }
+  return out;
+}
+
+// Stop matching happens on raw bytes first. This parser receives only bytes
+// cleared for output, so a stop prefix may split a tag at any position.
+class ReasoningStream {
+ public:
+  template <class Emit>
+  void feed(std::string_view bytes, bool final, Emit emit) {
+    buffer_.append(bytes);
+    std::string_view rest(buffer_);
+    while (!rest.empty()) {
+      const std::string_view marker = thinking_ ? "</think>" : "<think>";
+      const auto pos = rest.find(marker);
+      if (pos != std::string_view::npos) {
+        auto before = rest.substr(0, pos);
+        emit(consume_utf8(before, true), thinking_);
+        rest.remove_prefix(pos + marker.size());
+        thinking_ = !thinking_;
+        continue;
+      }
+      size_t hold = final ? 0 : std::min(rest.size(), marker.size() - 1);
+      while (hold && !rest.ends_with(marker.substr(0, hold))) --hold;
+      auto ready = rest.substr(0, rest.size() - hold);
+      emit(consume_utf8(ready, final || hold != 0), thinking_);
+      rest.remove_prefix(rest.size() - hold - ready.size());
+      break;
+    }
+    buffer_.erase(0, buffer_.size() - rest.size());
+  }
+
+ private:
+  bool thinking_ = false;
+  std::string buffer_;
+};
+
 ParsedAssistantOutput parse_assistant_output(std::string_view raw_text) {
   ParsedAssistantOutput out;
-  std::string text(raw_text);
+  std::string text = consume_utf8(raw_text, true);
 
   // 1. Extract <think>...</think> reasoning span(s).
   size_t pos = 0;
@@ -451,12 +508,16 @@ void HttpServer::stop() {
     if (active_cancel_) active_cancel_->store(true, std::memory_order_release);
   }
   if (listen_sock_ != -1) {
+#ifndef _WIN32
+    // On Linux, close alone can leave another thread blocked in accept().
+    (void)::shutdown(static_cast<SOCKET>(listen_sock_), SHUT_RDWR);
+#endif
     AETHER_CLOSESOCKET(static_cast<SOCKET>(listen_sock_));
-    listen_sock_ = -1;
   }
   if (was_running && accept_thread_.joinable()) {
     accept_thread_.join();
   }
+  listen_sock_ = -1;
   std::vector<std::thread> to_join;
   {
     std::lock_guard<std::mutex> lk(workers_mu_);
@@ -1069,6 +1130,11 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
 
     const bool stream = j.get("stream") && j.get("stream")->as_bool(false);
     int32_t max_tokens = 256;
+    if (j.get("max_tokens") && j.get("max_completion_tokens")) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Specify only one token limit");
+      close_guard();
+      return;
+    }
     const auto* limit = j.get("max_tokens");
     if (!limit) limit = j.get("max_completion_tokens");
     if (limit) {
@@ -1262,11 +1328,21 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     }
     std::vector<int32_t> prompt_tokens = std::move(enc_res.value());
     if (prompt_tokens.empty()) prompt_tokens.push_back(0);
-    if (prompt_tokens.size() > static_cast<size_t>(INT32_MAX - max_tokens)) {
-      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Token limit exceeds position range");
+    // Use the active engine after any /aether/load. Subtract only after checking
+    // the tokenized prompt, including template, tools and image placeholders.
+    const int32_t context = engine_->options().context_limit;
+    if (context <= 0 || prompt_tokens.size() >= static_cast<size_t>(context)) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Prompt fills the context window");
       close_guard();
       return;
     }
+    const int32_t available = context - static_cast<int32_t>(prompt_tokens.size());
+    if (limit && max_tokens > available) {
+      send_json_error(sock, 400, "Bad Request", "invalid_request_error", "Requested tokens exceed remaining context");
+      close_guard();
+      return;
+    }
+    max_tokens = std::min(max_tokens, available);
 
     std::optional<MultimodalInput> mm_input;
     if (!attached_visions.empty()) {
@@ -1332,19 +1408,12 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
 
       bool disconnected = false;
       bool stop_hit = false;
-      bool in_think = false;
+      ReasoningStream reasoning;
       std::string pending;
       int32_t emitted_tokens = 0;
 
-      auto emit = [&](std::string_view piece_str) {
-        if (piece_str == "<think>") {
-          in_think = true;
-          return;
-        }
-        if (piece_str == "</think>") {
-          in_think = false;
-          return;
-        }
+      auto emit = [&](std::string_view piece_str, bool in_think) {
+        if (disconnected) return;
         if (piece_str.empty()) return;
 
         std::ostringstream chunk;
@@ -1380,20 +1449,12 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         if (cut != std::string::npos) {
           stop_hit = true;
           cancel_flag.store(true, std::memory_order_release);
-          emit(std::string_view(pending).substr(0, cut));
+          reasoning.feed(std::string_view(pending).substr(0, cut), true, emit);
           pending.clear();
           return;
         }
-        size_t ready = pending.size() - hold;
-        // Byte-level tokenizers can split a UTF-8 code point across events.
-        if (ready) {
-          size_t lead = ready - 1;
-          while (lead && (pending[lead] & 0xc0) == 0x80) --lead;
-          const auto c = static_cast<unsigned char>(pending[lead]);
-          const size_t width = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
-          if (lead + width > ready) ready = lead;
-        }
-        emit(std::string_view(pending).substr(0, ready));
+        const size_t ready = pending.size() - hold;
+        reasoning.feed(std::string_view(pending).substr(0, ready), false, emit);
         pending.erase(0, ready);
       };
 
@@ -1403,7 +1464,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
                                              active_constraint.get())
               : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
                                   active_constraint.get());
-      if (gen_res && !disconnected && !stop_hit) emit(pending);
+      if (gen_res && !disconnected && !stop_hit) reasoning.feed(pending, true, emit);
       clear_cancel();
 
       if (disconnected) {
