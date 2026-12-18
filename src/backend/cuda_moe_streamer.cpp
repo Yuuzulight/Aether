@@ -262,7 +262,8 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative) {
   }
 
   if (slot.owner != empty) {
-    Status st = drv.stream_wait_event(transfer_stream_, slot.consumed);
+    // Speculation already queried this fence under the same cache lock.
+    Status st = speculative ? Status::ok() : drv.stream_wait_event(transfer_stream_, slot.consumed);
     if (!st) return st;
     auto& old = entries_[slot.owner];
     if (!speculative && host_.size() > 1 && ram_budget_bytes_ >= old.packed_bytes) {

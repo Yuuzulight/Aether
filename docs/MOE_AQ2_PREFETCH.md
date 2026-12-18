@@ -1,6 +1,6 @@
 # CUDA routed expert streaming, v1.2e
 
-Base `ee18fb9ac0ebe4a393d78ecdb8a37f93542b8f58`. Run `git log -1 --format=%H -- docs/MOE_AQ2_PREFETCH.md` on the feature branch to identify the measured commit.
+Base `ee18fb9ac0ebe4a393d78ecdb8a37f93542b8f58`. The initial measurements were made at `db4632ba6c78f8f49ef9a0e6383127646e71f6b6`. Run `git log -1 --format=%H -- docs/MOE_AQ2_PREFETCH.md` on this branch to identify the evidence follow-up.
 
 ## Scope and ordering
 
@@ -9,6 +9,17 @@ Safetensors manifests can select AQ2_0 independently for routed gate, up and dow
 For single-token decode with an attached scheduler, the streamer requests next-layer candidates after routing and the first demand submission, before shared and routed compute. The worker skips busy staging buffers, active-layer weights and slots with pending DMA or readers. Demand may still wait for staging. A transfer-stream fence protects the previous reader and a compute-stream wait targets only the consumed slot's ready event. The cache lock covers the last reader's event submission. Each new routing decision cancels stale queued work. Work already admitted can finish and remains subject to the same fences and eviction rules.
 
 A prefetch hit counts the first consumption of a speculatively loaded slab. Each other unique expert consumption per forward call counts as a miss, including ordinary resident reuse. Unused counts predictions evicted before consumption. Submitted counts speculative H2D submissions. Skipped includes resident and pressure skips. Completed counts retired queue entries, including cancellation. Byte counters describe successful H2D submissions, with payload grouped by format and alignment padding separate.
+
+## Byte accounting
+
+| Per 32 weights | Codes | FP16 metadata | Total | Effective bits per weight |
+|---|---:|---:|---:|---:|
+| AQ2_0 | 8 B | 4 B scale and minimum | 12 B | 3 |
+| AQ4_0 | 16 B | 2 B scale | 18 B | 4.5 |
+
+AQ2 uses four low-to-high two-bit codes per byte and reconstructs `minimum + scale * code`. AQ4 pairs columns i and i+16 in the low and high nibbles and reconstructs `scale * (code - 8)`. The 2? ratio applies to codes alone. The mandatory AQ2 minimum and both scales give 18/12 = 1.5? for actual bytes. Across 15,360 blocks the AQ2 total is 122,880 code bytes plus 61,440 metadata bytes. AQ4 uses 245,760 plus 30,720.
+
+Both dimensions of an all-AQ2/AQ4 routed expert must be multiples of 32 because the down projection reverses the dimensions. Each matrix therefore contains a multiple of 32 blocks, so its length is a multiple of 384 or 576 bytes respectively. Both satisfy 64-byte alignment. The single H2D request copies the occupied slab length even when the device allocation reserves space for a larger expert. There is no removable H2D padding, extra header or host expansion here. Reaching 2? for equal transfers would require different encoding or less data. The follow-up removes a redundant transfer-stream wait only when the speculative worker has already confirmed reader completion under the cache lock.
 
 ## Reproduction
 
@@ -46,3 +57,20 @@ CUDA events bracket each async copy and the independent kernel sequence. Interse
 Three additional runs with `--gtest_filter=*PrefetchOrderingAndOverlap --gtest_repeat=3` yielded off/on wall times of 7.210/9.093, 7.786/12.868 and 10.304/9.817 ms. On had 3, 1 and 5 intersecting intervals, off had zero throughout. No consistent wall-time gain or real-model throughput claim follows from these short synthetic runs.
 
 The focused executable passed 21/21 in 6.950 s. Release serial CTest passed all 78 enabled tests in 11.85 s with zero skips and zero failures. The two disabled tests were CudaBackendTest.ProjectionProfile and CudaBackendTest.ProjectionTiming. External GGUF executables are outside CTest and were not run.
+
+## Evidence follow-up
+
+The production CUDA matvec was applied to every basis vector of a 17 by 96 matrix for each format. All 1,632 isolated F32 weight bit patterns per format matched CPU dequantization. The 96-column AQ4 case uses the ordinary packed matvec. These results cover the tested finite values and shapes.
+
+For a final nontrivial input, CPU replay of 32 lane-local fused multiply-add accumulators and shuffle sums at offsets 16, 8, 4, 2 and 1 matched all 17 GPU dot products bit for bit in each format. The ordinary CPU F32 dot uses four accumulators and a different summation order. Its maximum absolute difference was 9.53674e-7 in both cases. This isolates a rounding difference with identical weights. It does not attribute every end-to-end logit difference to a specific operation. The original decode errors and submitted bytes above reproduced unchanged, with no tolerance changes.
+
+The one-slot test now blocks cache admission while canceling a duplicate request with invalid IDs mixed in. Only one valid request was accepted. After draining, H2D stayed at 11 and all requests retired. A retry raised H2D to 12. Demand for the other layer evicted that unused prediction, raising unused from one to two and H2D to 13. All 1,024 output elements matched the expected SwiGLU result within the existing 1e-5 threshold. The earlier wrong-expert case checks a zero-weight prediction against a nonzero routed expert. Cancellation does not revoke already submitted DMA.
+
+| Mode | Wall ms | Compute ms | H2D ms | Intersection ms | Intersections | Hits / misses / unused | Submitted / skipped |
+|---|---:|---:|---:|---:|---:|---|---|
+| Off | 18.9579 | 11.3742 | 0.553312 | 0 | 0/8 | 0 / 9 / 1 | 1 / 0 |
+| On | 7.8553 | 4.63466 | 0.506752 | 0.372384 | 8/8 | 8 / 1 / 1 | 9 / 0 |
+
+These counters include the deliberately wrong setup prediction before the eight timed iterations and exclude the later cancellation test. Three repeats gave off/on wall times of 16.0659/19.8963, 24.5782/16.4713 and 14.9152/8.5255 ms. Off had no overlap. On intersected 4, 5 and 7 intervals for 0.488256, 0.566976 and 0.826720 ms respectively. On hit/miss/unused counts were 7/2/1, 8/1/1 and 8/1/1. Off stayed at 0/9/1. Scheduling was variable under concurrent desktop load.
+
+Release focused tests passed 22/22 in 9.005 s. Serial Release CTest passed 79/79 enabled in 15.57 s, zero skipped, with the same two profiling tests disabled.
