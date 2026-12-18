@@ -136,7 +136,8 @@ class CudaBackend final : public Backend {
 
  private:
   friend class CudaModelRunner;
-  CuFunction fn_group_q4k_ = nullptr;
+  CuFunction fn_group_q4k_ = nullptr, fn_group_q4k_scalar_ = nullptr;
+  CuFunction fn_mv_q4k_scalar_ = nullptr;
   CudaBackend() = default;
 
   int ordinal_ = 0;

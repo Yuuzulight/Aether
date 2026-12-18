@@ -226,7 +226,7 @@ using namespace aether;
 
 void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t cols,
                       uint32_t batch, bool bench = false, bool integral = false,
-                      CuFunction forced_tile = nullptr) {
+                      CuFunction forced_tile = nullptr, bool exact_only = false) {
   SCOPED_TRACE(::testing::Message() << type << " " << rows << "x" << cols << " b" << batch);
   auto& drv = CudaDriver::instance();
   const uint32_t block = type == 2 ? 32 : 256;
@@ -258,7 +258,7 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
   ASSERT_TRUE(dw && dx && dy);
   const auto fmt = type == 2 ? QuantFormat::AQ4_0 : QuantFormat::None;
   auto run = [&](bool fast) {
-    cuda.enable_dp4a(fast && batch == 1);
+    cuda.enable_dp4a(fast && batch == 1 && !exact_only);
     if (fast && forced_tile) {
       auto out = dy.value(), weights = dw.value(), input = dx.value();
       void* args[] = {&out, &weights, &input, &rows, &cols};
@@ -286,6 +286,31 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
     ASSERT_TRUE(cuda.synchronize());
     ASSERT_TRUE(drv.memcpy_dtoh(out.data(), dy.value(), out.size() * 4));
   }
+  if (batch == 1 && (type == 2 || type == 12) && !bench) {
+    // Exercise production exact dispatch separately from the DP4A comparison.
+    // End the allocation at the last payload byte, even for offset views.
+    cuda.enable_dp4a(false);
+    for (unsigned offset : {0u, 1u, 2u, 4u}) {
+      SCOPED_TRACE(offset);
+      std::vector<std::byte> storage(offset + w.size());
+      std::copy(w.begin(), w.end(), storage.begin() + offset);
+      auto base = cuda.upload_bytes(storage.data(), storage.size());
+      ASSERT_TRUE(base);
+      auto weights = base.value() + offset;
+      std::vector<float> result(rows, NAN);
+      ASSERT_TRUE(drv.memcpy_htod(dy.value(), result.data(), rows * 4));
+      ASSERT_TRUE(drv.stream_synchronize(nullptr));
+      if (type == 2) {
+        ASSERT_TRUE(cuda.launch_matvec_quant(dy.value(), weights, true, dx.value(), rows, cols));
+      } else {
+        ASSERT_TRUE(cuda.launch_matvec_gguf(dy.value(), weights, type, dx.value(), rows, cols));
+      }
+      ASSERT_TRUE(cuda.synchronize());
+      ASSERT_TRUE(drv.memcpy_dtoh(result.data(), dy.value(), rows * 4));
+      ASSERT_EQ(std::memcmp(result.data(), ref.data(), rows * 4), 0);
+      ASSERT_TRUE(cuda.free_device(base.value()));
+    }
+  }
   if (type == 12 && batch == 1) {
     auto mod = drv.load_ptx((std::string(kAetherCudaBatchPtx) + q4k_decode_ptx()).c_str());
     ASSERT_TRUE(mod) << mod.status().to_string();
@@ -298,6 +323,7 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
     for (auto fn : {old.value(), exact.value()}) {
       std::fill(result.begin(), result.end(), NAN);
       ASSERT_TRUE(drv.memcpy_htod(out, result.data(), rows * 4));
+      ASSERT_TRUE(drv.stream_synchronize(nullptr));
       ASSERT_TRUE(drv.launch_kernel(fn, (rows + 7) / 8, 1, 1, 256, 1, 1, 0, cuda.stream(), args));
       ASSERT_TRUE(cuda.synchronize());
       ASSERT_TRUE(drv.memcpy_dtoh(result.data(), out, rows * 4));
@@ -305,7 +331,7 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
     }
     ASSERT_TRUE(drv.unload_module(mod.value()));
   }
-  const bool approximate = batch == 1 && cols >= 128;
+  const bool approximate = !exact_only && batch == 1 && cols >= 128;
   float max_delta = 0, max_cpu = 0, max_packed = 0;
   size_t changed = 0;
   for (size_t i = 0; i < ref.size(); ++i) {
@@ -370,6 +396,16 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
   for (auto ptr : {dx.value(), dw.value(), dy.value()}) EXPECT_TRUE(cuda.free_device(ptr));
 }
 
+TEST(CudaBackendTest, ExactDecodeBlockTails) {
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  auto device = CudaBackend::create();
+  ASSERT_TRUE(device) << device.status().to_string();
+  for (auto cols : {64u, 224u, 384u})
+    check_projection(*device.value(), 2, 9, cols, 1, false, false, nullptr, true);
+  check_projection(*device.value(), 12, 9, 768, 1, false, false, nullptr, true);
+  EXPECT_FALSE(device.value()->launch_matvec_quant(0, 0, true, 0, 9, 31));
+  EXPECT_FALSE(device.value()->launch_matvec_gguf(0, 0, 12, 0, 9, 255));
+}
 TEST(CudaBackendTest, QuantizedProjections) {
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
   auto device = CudaBackend::create();

@@ -1220,7 +1220,10 @@ L_AQ8_DONE:
     .reg .f16 %hf<4>;
     .reg .s32 %ri<4>;
     .reg .f32 %f<10>;
-    .reg .pred %p<3>;
+    .reg .pred %p<4>;
+    .reg .u32 word, index, bits, bytePos, remaining, evenIdx, oddIdx, evenShift, oddShift;
+    .reg .f32 act<6>;
+    .reg .u64 addr, offset;
 
     ld.param.u64 %rd1, [p_out];
     ld.param.u64 %rd2, [p_w];
@@ -1253,31 +1256,76 @@ L_AQ4_BLK:
     setp.ge.u32 %p2, %r10, %r8;
     @%p2 bra L_AQ4_RED;
 
-    mul.lo.u32 %r14, %r10, 18;
-    cvt.u64.u32 %rd7, %r14;
+    mul.wide.u32 %rd7, %r10, 18;
     add.u64 %rd8, %rd2, %rd7;
-    ld.global.b16 %hb1, [%rd8];
-    mov.b16 %hf1, %hb1;
-    cvt.f32.f16 %f2, %hf1;           // scale
+    mad.lo.u32 %r16, %r10, 32, %r5;
+    mul.wide.u32 %rd11, %r16, 4;
+    add.u64 %rd11, %rd3, %rd11;
 
+    // Six 18-byte blocks fit in 27 lanes. A halfword-aligned
+    // row peels one block. Odd addresses and tails use byte loads.
+    sub.u32 remaining, %r8, %r10;
+    setp.lt.u32 %p3, remaining, 6;
+    @%p3 bra L_AQ4_SINGLE;
+    and.b64 offset, %rd8, 3;
+    setp.ne.u64 %p3, offset, 0;
+    @%p3 bra L_AQ4_SINGLE;
+    setp.lt.u32 %p3, %r5, 27;
+    mul.wide.u32 offset, %r5, 4;
+    add.u64 addr, %rd8, offset;
+    mov.u32 word, 0;
+    @%p3 ld.global.u32 word, [addr];
+    // Even payloads start two bytes into a word, odd ones at byte 0.
+    // Hoist both selectors out of the unrolled sequence.
+    add.u32 bytePos, %r11, 2;
+    shr.u32 evenIdx, bytePos, 2;
+    and.b32 evenShift, bytePos, 3;
+    mad.lo.u32 evenShift, evenShift, 8, %r13;
+    shr.u32 oddIdx, %r11, 2;
+    and.b32 oddShift, %r11, 3;
+    mad.lo.u32 oddShift, oddShift, 8, %r13;
+    ld.global.f32 act0, [%rd11+0];
+    ld.global.f32 act1, [%rd11+128];
+    ld.global.f32 act2, [%rd11+256];
+    ld.global.f32 act3, [%rd11+384];
+    ld.global.f32 act4, [%rd11+512];
+    ld.global.f32 act5, [%rd11+640];
+    )ptx"
+// Scale word, half shift, payload word, byte selector and activation.
+// Keep the six FMAs in ascending block order.
+#define AETHER_AQ4_STEP(S, H, W, I, B, X) \
+    "shfl.sync.idx.b32 bits, word, " #S ", 31, 0xffffffff;\n" \
+    "shr.u32 bits, bits, " #H "; cvt.u16.u32 %hb1, bits; cvt.f32.f16 %f2, %hb1;\n" \
+    "add.u32 index, " #I ", " #W "; shfl.sync.idx.b32 bits, word, index, 31, 0xffffffff;\n" \
+    "bfe.u32 %r15, bits, " #B ", 4; sub.s32 %ri1, %r15, 8;\n" \
+    "cvt.rn.f32.s32 %f3, %ri1; mul.f32 %f3, %f3, %f2;\n" \
+    "fma.rn.f32 %f1, %f3, " #X ", %f1;\n"
+    AETHER_AQ4_STEP(0,  0,  0, evenIdx, evenShift, act0)
+    AETHER_AQ4_STEP(4, 16,  5, oddIdx,  oddShift,  act1)
+    AETHER_AQ4_STEP(9,  0,  9, evenIdx, evenShift, act2)
+    AETHER_AQ4_STEP(13,16, 14, oddIdx,  oddShift,  act3)
+    AETHER_AQ4_STEP(18, 0, 18, evenIdx, evenShift, act4)
+    AETHER_AQ4_STEP(22,16, 23, oddIdx,  oddShift,  act5)
+#undef AETHER_AQ4_STEP
+R"ptx(
+    add.u32 %r10, %r10, 6;
+    bra L_AQ4_BLK;
+
+L_AQ4_SINGLE:
+    ld.global.u8 bits, [%rd8];
+    ld.global.u8 word, [%rd8+1];
+    mad.lo.u32 bits, word, 256, bits;
+    cvt.u16.u32 %hb1, bits;
+    cvt.f32.f16 %f2, %hb1;
     cvt.u64.u32 %rd9, %r11;
-    add.u64 %rd10, %rd8, 2;
-    add.u64 %rd10, %rd10, %rd9;
-    ld.global.u8 %r15, [%rd10];
-    shr.u32 %r15, %r15, %r13;
-    and.b32 %r15, %r15, 15;
+    add.u64 %rd10, %rd8, %rd9;
+    ld.global.u8 %r15, [%rd10+2];
+    bfe.u32 %r15, %r15, %r13, 4;
     sub.s32 %ri1, %r15, 8;
     cvt.rn.f32.s32 %f3, %ri1;
     mul.f32 %f3, %f3, %f2;
-
-    shl.b32 %r16, %r10, 5;
-    add.u32 %r16, %r16, %r5;
-    cvt.u64.u32 %rd11, %r16;
-    shl.b64 %rd11, %rd11, 2;
-    add.u64 %rd11, %rd3, %rd11;
     ld.global.f32 %f4, [%rd11];
     fma.rn.f32 %f1, %f3, %f4, %f1;
-
     add.u32 %r10, %r10, 1;
     bra L_AQ4_BLK;
 
