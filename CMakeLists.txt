@@ -201,4 +201,8 @@ if(AETHER_BUILD_TESTS)
     target_link_libraries(${test_name} PRIVATE aether_core GTest::gtest_main)
     gtest_discover_tests(${test_name})
   endforeach()
+
+  # External model fixture invoked explicitly by run_gpu_validation_1_1.ps1.
+  add_executable(test_cuda_qwen3 tests/test_cuda_qwen3.cpp)
+  target_link_libraries(test_cuda_qwen3 PRIVATE aether_core GTest::gtest_main)
 endif()

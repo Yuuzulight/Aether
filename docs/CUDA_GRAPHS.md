@@ -30,19 +30,22 @@ An initial standalone QuantizedProjections run and one of six isolated repeats s
 
 ## Reproduction
 
+The 71-test result above predates the split into 70 general tests and one external-model test. Run `scripts/run_gpu_validation_1_1.ps1 -ModelPath <model.gguf>` to run the general suite and benchmarks. For Qwen3 Q4_K_M, the script also requires `test_cuda_qwen3.exe` to pass and saves its output in `parity.log`. It checks GGUF architecture and file type independently of the filename. BF16 reports this parity check as inapplicable.
+
 Run from a VS x64 developer PowerShell. Use the same harness source in both trees. Compile the baseline without /DGRAPH_STATS and with /Febuild/base.exe. Use each tree's own headers and libraries. Keep baseline and final outputs separate.
 
 ```powershell
 cmake -S . -B build
-cmake --build build --config Release -j 6
+cmake --build build --config Release --parallel 2
 $env:AETHER_SKIP_GPU_TESTS='0'
 $env:AETHER_TEST_QWEN3_Q4_K_M='D:/models/qwen3/Qwen3-1.7B-Q4_K_M.gguf'
-ctest --test-dir build -C Release --output-on-failure
+ctest --test-dir build -C Release -j 1 --output-on-failure
 build/Release/test_cuda_backend.exe
+build/Release/test_cuda_qwen3.exe
 build/Release/test_cuda_moe_streaming.exe
 build/Release/test_cuda_backend.exe --gtest_filter=CudaBackendTest.QuantizedProjections --gtest_repeat=20
 $env:AETHER_TEST_QWEN3_Q4_K_M='D:/models/qwen3/Qwen3-14B-Q4_K_M.gguf'
-build/Release/test_cuda_backend.exe --gtest_filter=CudaBackendTest.Qwen3GroupedGraphMatchesEager
+build/Release/test_cuda_qwen3.exe
 cl /EHsc /std:c++20 /MD /O2 /arch:AVX2 /Iinclude /DGRAPH_STATS scripts/cuda_decode.cpp build/Release/aether_core.lib build/_deps/libwebp-build/Release/libwebpdecoder.lib ws2_32.lib /Fobuild/bench.obj /Febuild/after.exe
 foreach ($name in 'base','after') {
   foreach ($size in '1.7','14') {

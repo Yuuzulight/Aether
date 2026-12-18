@@ -396,39 +396,6 @@ void check_projection(CudaBackend& cuda, uint32_t type, uint32_t rows, uint32_t 
   for (auto ptr : {dx.value(), dw.value(), dy.value()}) EXPECT_TRUE(cuda.free_device(ptr));
 }
 
-TEST(CudaBackendTest, Qwen3GroupedGraphMatchesEager) {
-  const char* path = std::getenv("AETHER_TEST_QWEN3_Q4_K_M");
-  auto& drv = CudaDriver::instance();
-  if (!path || aether::testing::aether_skip_gpu_tests() || !drv.available() ||
-      !drv.graphs_available()) GTEST_SKIP() << "Requires Qwen3 Q4_K_M and CUDA Graph support";
-  auto gpu = CudaBackend::create();
-  ASSERT_TRUE(gpu.is_ok()) << gpu.status().to_string();
-  gpu.value()->enable_dp4a(false);
-  auto file = GgufFile::open(path);
-  ASSERT_TRUE(file.is_ok());
-  auto cfg = ModelConfig::load_from_gguf(*file.value());
-  ASSERT_TRUE(cfg.is_ok());
-  auto model = CudaModelRunner::create_from_gguf(*gpu.value(), cfg.value(), *file.value(), 64);
-  ASSERT_TRUE(model.is_ok()) << model.status().to_string();
-  auto& runner = *model.value();
-  std::vector<float> out(cfg.value().vocab_size);
-  std::vector<std::vector<float>> ref(6, out);
-  runner.enable_decode_graph(false);
-  for (int i = 0; i < 6; ++i)
-    ASSERT_TRUE(runner.forward_token(100 + i, i, ref[i]).is_ok());
-  runner.reset_kv();
-  runner.enable_decode_graph(true);
-  for (int i = 0; i < 6; ++i) {
-    ASSERT_TRUE(runner.forward_token(100 + i, i, out).is_ok());
-    EXPECT_EQ(std::memcmp(out.data(), ref[i].data(), out.size() * sizeof(float)), 0);
-  }
-  auto stats = runner.decode_stats();
-  EXPECT_EQ(stats.captures, 1u);
-  EXPECT_EQ(stats.launches, 6u);
-  EXPECT_GT(stats.qkv, 0u);
-  EXPECT_GT(stats.gate_up, 0u);
-}
-
 TEST(CudaBackendTest, ExactDecodeBlockTails) {
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
   auto device = CudaBackend::create();
@@ -439,7 +406,6 @@ TEST(CudaBackendTest, ExactDecodeBlockTails) {
   EXPECT_FALSE(device.value()->launch_matvec_quant(0, 0, true, 0, 9, 31));
   EXPECT_FALSE(device.value()->launch_matvec_gguf(0, 0, 12, 0, 9, 255));
 }
-
 TEST(CudaBackendTest, QuantizedProjections) {
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
   auto device = CudaBackend::create();
