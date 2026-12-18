@@ -1887,6 +1887,17 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
   return st;
 }
 
+Status CudaModelRunner::upload_embeddings(std::span<const float> rows) {
+  auto& drv = CudaDriver::instance();
+  // Finish previous reads of d_x_ before overwriting it. Pageable HtoD may
+  // return after staging, so also fence default-stream DMA before compute
+  // on the nonblocking stream can consume the new rows.
+  Status st = drv.stream_synchronize(backend_->stream());
+  if (st) st = drv.memcpy_htod(d_x_, rows.data(), rows.size_bytes());
+  if (st) st = drv.stream_synchronize(nullptr);
+  return st;
+}
+
 Status CudaModelRunner::forward_embedding(std::span<const float> embedding, int32_t kv_pos,
                                           int32_t pos_t, int32_t pos_h, int32_t pos_w,
                                           std::span<float> logits_out, bool compute_logits,
@@ -1905,8 +1916,7 @@ Status CudaModelRunner::forward_embedding(std::span<const float> embedding, int3
   }
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
-  Status st = drv.stream_synchronize(backend_->stream());
-  if (st) st = drv.memcpy_htod(d_x_, embedding.data(), embedding.size_bytes());
+  Status st = upload_embeddings(embedding);
   if (!st) return st;
   if (static_cast<int32_t>(engram_token_history_.size()) > kv_pos) {
     engram_token_history_.resize(static_cast<size_t>(kv_pos));
@@ -1961,11 +1971,7 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
     st = gguf_dequantize_row(
         host_embed_ggml_type_,
         std::span<const std::byte>(host_embed_view_.data + off, row_bytes), emb_row);
-    if (st) st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_htod(d_x_, emb_row.data(), H * sizeof(float));
-    // Pageable HtoD can return after staging. The nonblocking compute stream
-    // does not implicitly wait for the default stream's DMA.
-    if (st && is_qwen35_hybrid_) st = drv.stream_synchronize(nullptr);
+    if (st) st = upload_embeddings(emb_row);
   } else if (host_embed_qfmt_ != QuantFormat::None) {
     auto rb = quant_row_bytes(host_embed_qfmt_, H);
     if (!rb) return rb.status();
@@ -1974,19 +1980,11 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
     st = dequantize_row(host_embed_qfmt_,
                         std::span<const std::byte>(host_embed_view_.data + off, rb.value()),
                         emb_row);
-    if (st) st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_htod(d_x_, emb_row.data(), H * sizeof(float));
-    // Pageable HtoD can return after staging. The nonblocking compute stream
-    // does not implicitly wait for the default stream's DMA.
-    if (st && is_qwen35_hybrid_) st = drv.stream_synchronize(nullptr);
+    if (st) st = upload_embeddings(emb_row);
   } else {
     st = backend_->launch_embed_lookup(
         d_x_, embed_tokens_.ptr, embed_tokens_.dtype, static_cast<uint32_t>(token_id), H);
   }
-  // Pageable HtoD may return after staging. Finish the default-stream copy
-  // before the nonblocking decode stream consumes this token's embedding.
-  if (st && (host_embed_is_gguf_quant_ || host_embed_qfmt_ != QuantFormat::None))
-    st = drv.stream_synchronize(nullptr);
   if (!st) return st;
   if (static_cast<int32_t>(engram_token_history_.size()) > kv_pos) {
     engram_token_history_.resize(static_cast<size_t>(kv_pos));
@@ -2117,12 +2115,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       }
       if (!st) return st;
     }
-    // Sync non-blocking compute stream before overwriting d_x_ from legacy default-stream HtoD
-    st = drv.stream_synchronize(backend_->stream());
-    if (st) st = drv.memcpy_htod(d_x_, emb_batch.data(), emb_batch.size() * sizeof(float));
-    // Pageable HtoD can return after staging. The nonblocking compute stream
-    // does not implicitly wait for the default stream's DMA.
-    if (st && is_qwen35_hybrid_) st = drv.stream_synchronize(nullptr);
+    st = upload_embeddings(emb_batch);
     if (!st) return st;
   } else {
     for (uint32_t b = 0; b < batch; ++b) {

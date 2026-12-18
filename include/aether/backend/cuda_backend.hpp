@@ -307,6 +307,7 @@ class CudaModelRunner {
                           const std::atomic<bool>* cancel_flag, CuDevicePtr pos = 0);
   Status forward_token_impl(int32_t token_id, int32_t pos, std::span<float> logits_out,
                             bool compute_logits, const std::atomic<bool>* cancel_flag);
+  Status upload_embeddings(std::span<const float> rows);
   Status forward_token_pos_impl(int32_t token_id, int32_t kv_pos, int32_t pos_t, int32_t pos_h,
                                 int32_t pos_w, std::span<float> logits_out, bool compute_logits,
                                 const std::atomic<bool>* cancel_flag);

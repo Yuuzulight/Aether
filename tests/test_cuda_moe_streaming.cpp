@@ -27,7 +27,7 @@ namespace {
 
 std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::ModelConfig& cfg_out,
     aether::QuantFormat format = aether::QuantFormat::None, aether::QuantManifest* manifest = nullptr,
-    bool dense = false) {
+    bool dense = false, bool embedding_only = false) {
   auto dir = std::filesystem::temp_directory_path() / tag;
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -125,7 +125,8 @@ std::filesystem::path write_synthetic_moe_checkpoint(const char* tag, aether::Mo
 
   if (format != aether::QuantFormat::None) {
     for (auto& [name, tensor] : tensors) {
-      if (name.find(".experts.") == std::string::npos) continue;
+      if (embedding_only ? name != "model.embed_tokens.weight"
+                         : name.find(".experts.") == std::string::npos) continue;
       const auto rows = tensor.shape()[0], cols = tensor.shape()[1];
       const auto stride = aether::quant_row_bytes(format, cols).value();
       auto packed = aether::Tensor::zeros({rows * int64_t(stride)}, aether::DType::U8).value();
@@ -336,6 +337,76 @@ TEST(CudaMoeStreamingTest, VerifyDraft) {
       EXPECT_TRUE(std::equal(rows.begin(), rows.end(), serial.begin()));
     }
   }
+}
+
+TEST(CudaMoeStreamingTest, QuantizedEmbeddingDraftRollback) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  ModelConfig cfg;
+  QuantManifest manifest;
+  auto dir = write_synthetic_moe_checkpoint("aether_verify_host_embedding", cfg,
+                                             QuantFormat::AQ8_0, &manifest, false, true);
+  auto archive = SafetensorsArchive::open(dir);
+  ASSERT_TRUE(archive.is_ok());
+  // Only the embedding table is packed. This forces host dequantization and
+  // the pageable upload in both serial decode and grouped verification.
+  ASSERT_FALSE(cfg.is_qwen35_hybrid());
+  ASSERT_EQ(manifest.tensors.size(), 1u);
+  ASSERT_EQ(manifest.tensors.at("model.embed_tokens.weight").format, QuantFormat::AQ8_0);
+  auto table = archive.value()->tensor("model.embed_tokens.weight");
+  ASSERT_TRUE(table.is_ok());
+  ASSERT_EQ(table.value().dtype, DType::U8);
+  auto gpu = CudaBackend::create(0);
+  ASSERT_TRUE(gpu.is_ok());
+  auto model = CudaModelRunner::create(*gpu.value(), cfg, *archive.value(), 16, 0, &manifest);
+  ASSERT_TRUE(model.is_ok()) << model.status().to_string();
+  auto& runner = *model.value();
+  // Keep expert streaming active even after the serial reference warms the cache.
+  ASSERT_TRUE(runner.resize_moe_budget(1, 512 * 1024).is_ok());
+  auto argmax = [](const std::vector<float>& row) {
+    return static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+  };
+  VerificationStats stats;
+  for (int trial = 0; trial < 32; ++trial) {
+    SCOPED_TRACE(trial);
+    std::vector<std::vector<float>> serial(9, std::vector<float>(32));
+    runner.reset_kv();
+    ASSERT_TRUE(runner.forward_token(trial, 0, serial[0]).is_ok());
+    std::vector<int32_t> draft{argmax(serial[0])};
+    ASSERT_TRUE(runner.forward_token(draft[0], 1, serial[1]).is_ok());
+    const auto correction = argmax(serial[1]);
+    // Accept the first token, then force a mismatch and overwrite the
+    // remaining speculative KV rows with a correction and a follow-up.
+    for (int offset = 1; draft.size() < 8; ++offset) {
+      const int id = (draft.front() + offset) % 32;
+      if (id != correction) draft.push_back(id);
+    }
+    for (int i = 1; i < 8; ++i)
+      ASSERT_TRUE(runner.forward_token(draft[i], i + 1, serial[i + 1]).is_ok());
+    // Build the reference continuation without any speculative suffix.
+    runner.reset_kv();
+    std::vector<float> corrected(32), continued(32), actual(32);
+    ASSERT_TRUE(runner.forward_token(trial, 0, actual).is_ok());
+    ASSERT_TRUE(runner.forward_token(draft[0], 1, actual).is_ok());
+    ASSERT_TRUE(runner.forward_token(correction, 2, corrected).is_ok());
+    ASSERT_TRUE(runner.forward_token(argmax(corrected), 3, continued).is_ok());
+
+    runner.reset_kv();
+    std::vector<std::vector<float>> rows(1, std::vector<float>(32));
+    ASSERT_TRUE(runner.forward_token(trial, 0, rows[0]).is_ok());
+    ASSERT_TRUE(runner.verify_draft(draft, rows, stats).is_ok());
+    ASSERT_EQ(rows, serial);
+    auto result = SpeculativeVerifier::verify_greedy(draft, rows);
+    ASSERT_EQ(result.draft_hits, 1u);
+    ASSERT_EQ(result.accepted_tokens.back(), correction);
+    runner.rollback_kv(2);
+    ASSERT_TRUE(runner.forward_token(correction, 2, actual).is_ok());
+    ASSERT_EQ(actual, corrected);
+    ASSERT_TRUE(runner.forward_token(argmax(actual), 3, actual).is_ok());
+    ASSERT_EQ(actual, continued);
+  }
+  EXPECT_EQ(stats.batches, 32u);
+  EXPECT_GT(stats.h2d, 0u);
 }
 
 TEST(CudaMoeStreamingTest, EngineSpeculativeGreedy) {
