@@ -33,14 +33,13 @@ def _find_cli() -> Path:
     pytest.skip("aether-cli binary not built")
 
 
-def _write_mini_model(model_dir: Path) -> None:
+def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_heads=2) -> None:
     model_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(7)
     vocab = 264
     hidden = 16
     inter = 32
     heads = 2
-    kv_heads = 2
     head_dim = 8
 
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("\xa1"), ord("\xac") + 1)) + list(range(ord("\xae"), ord("\xff") + 1))
@@ -101,6 +100,16 @@ def _write_mini_model(model_dir: Path) -> None:
         "model.layers.0.mlp.down_proj.weight": (rng.normal(0, 0.1, (hidden, inter))).astype(np.float32),
         "model.norm.weight": np.ones((hidden,), dtype=np.float32),
     }
+
+    if updates is not None or printable:
+        tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"].copy()
+        config["tie_word_embeddings"] = False
+        (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        if printable:
+            # Restrict greedy fixture output to visible ASCII for the live transcript.
+            tensors["lm_head.weight"][94:] = 0
+        for name, delta in (updates or {}).items():
+            tensors[name] += delta
 
     header = {}
     offset = 0
@@ -452,27 +461,32 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"] if os.getenv("AETHER_TEST_CUDA") == "1" else ["cpu"])
-def test_native_lora_client(tmp_path: Path, device: str):
+@pytest.mark.parametrize("target,cols,rows", [("output", 16, 264), ("blk.0.ffn_down", 32, 16)])
+def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int, rows: int):
     model = tmp_path / "mini-qwen"
-    _write_mini_model(model)
-    adapter = tmp_path / "output.gguf"
+    _write_mini_model(model, printable=True)
+    adapter = tmp_path / "layer.gguf"
+    second = tmp_path / "second.gguf"
 
     def string(text):
         return struct.pack("<Q", len(text)) + text.encode()
 
     header = b"GGUF" + struct.pack("<IQQ", 3, 2, 1)
     header += string("adapter.type") + struct.pack("<I", 8) + string("lora")
-    for suffix, cols, rows, offset in [("a", 16, 1, 0), ("b", 1, 264, 64)]:
-        header += string("output.weight.lora_" + suffix)
-        header += struct.pack("<IQQIQ", 2, cols, rows, 0, offset)
-    a = np.ones(16, dtype="<f4")
-    b = np.zeros(264, dtype="<f4")
-    b[32:34] = [1000, -1000]
+    for suffix, width, height, offset in [("a", cols, 1, 0), ("b", 1, rows, cols * 4)]:
+        header += string(target + ".weight.lora_" + suffix)
+        header += struct.pack("<IQQIQ", 2, width, height, 0, offset)
+    a = np.ones(cols, dtype="<f4")
+    b = np.zeros(rows, dtype="<f4")
+    index = 32 if target == "output" else 2
+    b[index:index + 2] = [1000, -1000]
     adapter.write_bytes(header + bytes(-len(header) % 32) + a.tobytes() + b.tobytes())
+    # A second independently registered adapter cancels the first at half scale.
+    second.write_bytes(header + bytes(-len(header) % 32) + a.tobytes() + (-2 * b).tobytes())
     port = _pick_free_port()
     proc = subprocess.Popen([
         str(_find_cli()), "serve", "--model", str(model), "--device", device,
-        "--ctx", "128", "--port", str(port), "--api-key", "local-test", "--lora", str(adapter),
+        "--ctx", "128", "--port", str(port), "--api-key", "local-test", "--lora", str(adapter), "--lora", str(second),
     ])
     try:
         base = f"http://127.0.0.1:{port}"
@@ -480,6 +494,20 @@ def test_native_lora_client(tmp_path: Path, device: str):
         client = Path(__file__).resolve().parents[2] / "integrations/mana/native_lora_client.js"
         subprocess.run(["node", str(client), str(port)], check=True, timeout=30)
         auth = {"Authorization": "Bearer local-test"}
+        if device == "cuda":
+            def usage():
+                _, telemetry = _http_json(base + "/aether/telemetry", headers=auth)
+                return telemetry["residency"]["vram_allocated_bytes"]
+
+            initial = usage()
+            assert initial > 0
+            for count in (1, 2, 0):
+                selected = [{"id": i, "scale": 1} for i in range(count)]
+                _http_json(base + "/lora-adapters", "POST", selected, auth)
+                # Rank-one pairs share two output-sized scratch buffers.
+                extra = 4 * (count * (cols + rows) + 2 * rows) if count else 0
+                assert usage() == initial + extra
+
         for bad in [b'[{"id":0,"scale":1,"scale":0}]', b'[{"id":0,"scale":1e999}]',
                     b'[{"id":0.0,"scale":1}]', b'[] junk']:
             req = urllib.request.Request(base + "/lora-adapters", data=bad, headers=auth)

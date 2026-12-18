@@ -472,10 +472,13 @@ Status DenseTransformerModel::forward_embedding(Backend& backend,
     if (!st) return st;
 
     st = eval_linear(backend, scratch_.q, lw.attn.q_proj, scratch_.xb);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.xb, scratch_.q, static_cast<int>(l), Projection::Q);
     if (!st) return st;
     st = eval_linear(backend, scratch_.k, lw.attn.k_proj, scratch_.xb);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.xb, scratch_.k, static_cast<int>(l), Projection::K);
     if (!st) return st;
     st = eval_linear(backend, scratch_.v, lw.attn.v_proj, scratch_.xb);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.xb, scratch_.v, static_cast<int>(l), Projection::V);
     if (!st) return st;
 
     if (lw.attn.q_bias) {
@@ -537,6 +540,7 @@ Status DenseTransformerModel::forward_embedding(Backend& backend,
     if (!st) return st;
 
     st = eval_linear(backend, scratch_.proj_out, lw.attn.o_proj, scratch_.attn_out);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.attn_out, scratch_.proj_out, static_cast<int>(l), Projection::O);
     if (!st) return st;
     if (lw.attn.o_bias) {
       st = backend.add_bias_inplace(scratch_.proj_out, *lw.attn.o_bias);
@@ -550,12 +554,15 @@ Status DenseTransformerModel::forward_embedding(Backend& backend,
     if (!st) return st;
 
     st = eval_linear(backend, scratch_.gate, lw.ffn.gate_proj, scratch_.xb);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.xb, scratch_.gate, static_cast<int>(l), Projection::Gate);
     if (!st) return st;
     st = eval_linear(backend, scratch_.up, lw.ffn.up_proj, scratch_.xb);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.xb, scratch_.up, static_cast<int>(l), Projection::Up);
     if (!st) return st;
     st = backend.swiglu(scratch_.swiglu_out, scratch_.gate, scratch_.up);
     if (!st) return st;
     st = eval_linear(backend, scratch_.proj_out, lw.ffn.down_proj, scratch_.swiglu_out);
+    if (st) for (const auto& adapter : adapters_) adapter.apply(scratch_.swiglu_out, scratch_.proj_out, static_cast<int>(l), Projection::Down);
     if (!st) return st;
     st = backend.add_inplace(scratch_.x, scratch_.proj_out);
     if (!st) return st;

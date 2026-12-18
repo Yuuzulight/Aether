@@ -190,7 +190,24 @@ class CudaBackend final : public Backend {
 // buffers in VRAM across decode steps (zero intermediate host copies).
 class CudaModelRunner {
   friend class InferenceEngine;
-  std::span<const OutputLora> adapters_;
+  struct DevicePair {
+    int layer;
+    Projection target;
+    uint32_t rank;
+    CuDevicePtr a, b;
+  };
+  struct DeviceLora {
+    CudaBackend* backend;
+    std::vector<DevicePair> pairs;
+    CuDevicePtr low = 0, delta = 0;
+    uint64_t bytes = 0;
+    bool uploads_pending = false;
+    ~DeviceLora();
+  };
+  std::unique_ptr<DeviceLora> lora_;
+  Status select_loras(std::span<const OutputLora> adapters, std::span<const float> scales);
+  Status apply_lora(int layer, Projection target, CuDevicePtr x, CuDevicePtr out,
+                    uint32_t in, uint32_t rows, uint32_t batch);
 
  public:
   static Result<std::unique_ptr<CudaModelRunner>> create(
@@ -234,7 +251,7 @@ class CudaModelRunner {
   int32_t seq_len() const { return seq_len_; }
   int32_t max_seq_len() const { return max_seq_len_; }
   uint64_t allocated_vram_bytes() const {
-    return total_vram_bytes_ + (moe_streamer_ ? moe_streamer_->vram_used_bytes() : 0);
+    return total_vram_bytes_ + (lora_ ? lora_->bytes : 0) + (moe_streamer_ ? moe_streamer_->vram_used_bytes() : 0);
   }
   bool kv_quant_q8() const { return kv_quant_q8_; }
 
@@ -262,7 +279,7 @@ class CudaModelRunner {
   friend class InferenceEngine;
   Status copy_delta_checkpoint(bool restore);
   CuDevicePtr delta_checkpoint_ = 0;
-  uint64_t checkpoint_budget_ = 0;
+  uint64_t vram_budget_ = 0;
   uint32_t prefill_batch_ = 8;
   CudaModelRunner() = default;
   struct GpuTensor {

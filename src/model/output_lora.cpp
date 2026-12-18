@@ -8,23 +8,19 @@
 
 namespace aether {
 
-Status OutputLora::load(const std::filesystem::path& path, int hidden, int vocab) {
+Status OutputLora::load(const std::filesystem::path& path, const ModelConfig& cfg) {
   auto file = GgufFile::open(path);
   if (!file) return file.status();
   const auto& gguf = *file.value();
-  const auto* a = gguf.find_tensor("output.weight.lora_a");
-  const auto* b = gguf.find_tensor("output.weight.lora_b");
   auto type = gguf.get_string("adapter.type");
-  if (!type || type.value() != "lora" || gguf.tensor_count() != 2 || !a || !b ||
-      a->dims.size() != 2 || a->dims[0] != hidden || a->dims[1] <= 0 ||
-      b->dims != std::vector<int64_t>{a->dims[1], vocab})
-    return Status::err(ErrorCode::InvalidArgument, "Expected a compatible output-only GGUF LoRA");
-  rank_ = static_cast<size_t>(a->dims[1]);
+  if (!type || type.value() != "lora" || !gguf.tensor_count())
+    return Status::err(ErrorCode::InvalidArgument, "Expected a GGUF LoRA");
+  double alpha_value = 0;
   if (gguf.find_meta("adapter.lora.alpha")) {
     auto alpha = gguf.get_double("adapter.lora.alpha");
     if (!alpha || !std::isfinite(alpha.value()) || alpha.value() < 0 || alpha.value() > 1e9)
       return Status::err(ErrorCode::InvalidArgument, "Invalid LoRA alpha");
-    if (alpha.value()) multiplier_ = static_cast<float>(alpha.value() / rank_);
+    alpha_value = alpha.value();
   }
   auto read = [&](const GgufTensorInfo& info, std::vector<float>& dst) {
     auto view = gguf.tensor_view(info.name);
@@ -44,18 +40,53 @@ Status OutputLora::load(const std::filesystem::path& path, int hidden, int vocab
       if (!std::isfinite(x)) return Status::err(ErrorCode::InvalidArgument, "Nonfinite LoRA weight");
     return Status::ok();
   };
-  auto st = read(*a, a_);
-  return st ? read(*b, b_) : st;
+  std::vector<LoraPair> pairs;
+  auto add = [&](std::string name, int layer, Projection target, int64_t in, int64_t out) {
+    const auto* a = gguf.find_tensor(name + ".weight.lora_a");
+    const auto* b = gguf.find_tensor(name + ".weight.lora_b");
+    if (!a || !b) return Status::ok();  // Unmatched tensors fail the count check below.
+    if (a->dims.size() != 2 || a->dims[0] != in || a->dims[1] <= 0 ||
+        a->dims[1] > UINT32_MAX || b->dims != std::vector<int64_t>{a->dims[1], out})
+      return Status::err(ErrorCode::InvalidArgument, "Invalid LoRA shape for " + name);
+    auto rank = static_cast<uint32_t>(a->dims[1]);
+    auto& pair = pairs.emplace_back(LoraPair{layer, target, rank,
+        alpha_value ? static_cast<float>(alpha_value / rank) : 1.f, {}, {}});
+    auto st = read(*a, pair.a);
+    return st ? read(*b, pair.b) : st;
+  };
+  const int64_t h = cfg.hidden_size, f = cfg.intermediate_size;
+  const int64_t q = int64_t(cfg.num_attention_heads) * cfg.head_dim;
+  const int64_t kv = int64_t(cfg.num_key_value_heads) * cfg.head_dim;
+  auto st = add("output", -1, Projection::Output, h, cfg.vocab_size);
+  for (int l = 0; st && l < cfg.num_hidden_layers; ++l) {
+    auto p = "blk." + std::to_string(l) + ".";
+    st = add(p + "attn_q", l, Projection::Q, h, cfg.is_qwen35_hybrid() ? 2*q : q);
+    if (st) st = add(p + "attn_k", l, Projection::K, h, kv);
+    if (st) st = add(p + "attn_v", l, Projection::V, h, kv);
+    if (st) st = add(p + "attn_output", l, Projection::O, q, h);
+    if (st) st = add(p + "ffn_gate", l, Projection::Gate, h, f);
+    if (st) st = add(p + "ffn_up", l, Projection::Up, h, f);
+    if (st) st = add(p + "ffn_down", l, Projection::Down, f, h);
+  }
+  if (!st) return st;
+  if (pairs.size() * 2 != gguf.tensor_count())
+    return Status::err(ErrorCode::InvalidArgument, "Unknown or incomplete LoRA target");
+  pairs_ = std::move(pairs);
+  return Status::ok();
 }
 
-void OutputLora::apply(std::span<const float> hidden, std::span<float> logits) const {
+void OutputLora::apply(std::span<const float> x, std::span<float> out,
+                       int layer, Projection target) const {
   if (!scale) return;
-  std::vector<float> low(rank_);
-  for (size_t i = 0; i < rank_; ++i)
-    low[i] = std::inner_product(hidden.begin(), hidden.end(), a_.data() + i * hidden.size(), 0.f);
-  for (size_t i = 0; i < logits.size(); ++i)
-    logits[i] += scale * multiplier_ *
-        std::inner_product(low.begin(), low.end(), b_.data() + i * rank_, 0.f);
+  for (const auto& p : pairs_) {
+    if (p.layer != layer || p.target != target) continue;
+    std::vector<float> low(p.rank);
+    for (size_t i = 0; i < p.rank; ++i)
+      low[i] = std::inner_product(x.begin(), x.end(), p.a.data() + i * x.size(), 0.f);
+    for (size_t i = 0; i < out.size(); ++i)
+      out[i] += scale * p.multiplier *
+          std::inner_product(low.begin(), low.end(), p.b.data() + i * p.rank, 0.f);
+  }
 }
 
 }  // namespace aether

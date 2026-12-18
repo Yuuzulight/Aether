@@ -174,6 +174,7 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
       if (lw.is_qwen35_gated_attn) {
         std::vector<float> q_gate(q_dim * 2);
         st = eval_linear_weight(backend, q_gate, lw.gqa.q_proj, xb);
+        if (st) for (const auto& adapter : adapters_) adapter.apply(xb, q_gate, static_cast<int>(l), Projection::Q);
         if (!st) return st;
         gate.resize(q_dim);
         for (int32_t h = 0; h < cfg_.base.num_attention_heads; ++h) {
@@ -184,9 +185,12 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
         }
       } else {
         st = eval_linear_weight(backend, q, lw.gqa.q_proj, xb);
+        if (st) for (const auto& adapter : adapters_) adapter.apply(xb, q, static_cast<int>(l), Projection::Q);
       }
       if (st) st = eval_linear_weight(backend, k, lw.gqa.k_proj, xb);
+      if (st) for (const auto& adapter : adapters_) adapter.apply(xb, k, static_cast<int>(l), Projection::K);
       if (st) st = eval_linear_weight(backend, v, lw.gqa.v_proj, xb);
+      if (st) for (const auto& adapter : adapters_) adapter.apply(xb, v, static_cast<int>(l), Projection::V);
       if (st && lw.gqa.q_norm) {
         for (int32_t h = 0; h < cfg_.base.num_attention_heads; ++h) {
           std::span<float> qh(q.data() + static_cast<size_t>(h) * hd, hd);
@@ -221,6 +225,7 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
         }
       }
       if (st) st = eval_linear_weight(backend, attn_out, lw.gqa.o_proj, a);
+      if (st) for (const auto& adapter : adapters_) adapter.apply(a, attn_out, static_cast<int>(l), Projection::O);
     } else if (lw.attn_kind == LayerAttentionKind::GatedDeltaNet) {
       RecurrentDeltaLayerState* ds = state.delta_layer(l);
       if (!ds) return Status::err(ErrorCode::InternalError, "Missing RecurrentDeltaLayerState");
@@ -250,9 +255,12 @@ Status HybridTransformerModel::forward_embedding(Backend& backend,
     if (lw.ffn_kind == LayerFfnKind::DenseSwiGlu) {
       std::vector<float> gate(inter), up(inter), swi(inter);
       st = eval_linear_weight(backend, gate, lw.dense_ffn.gate_proj, xb);
+      if (st) for (const auto& adapter : adapters_) adapter.apply(xb, gate, static_cast<int>(l), Projection::Gate);
       if (st) st = eval_linear_weight(backend, up, lw.dense_ffn.up_proj, xb);
+      if (st) for (const auto& adapter : adapters_) adapter.apply(xb, up, static_cast<int>(l), Projection::Up);
       if (st) st = backend.swiglu(swi, gate, up);
       if (st) st = eval_linear_weight(backend, ffn_out, lw.dense_ffn.down_proj, swi);
+      if (st) for (const auto& adapter : adapters_) adapter.apply(swi, ffn_out, static_cast<int>(l), Projection::Down);
     } else {
       st = MoeLayer::forward(backend, static_cast<int32_t>(l), cfg_.moe, lw.moe_ffn,
                              xb, ffn_out, scheduler);

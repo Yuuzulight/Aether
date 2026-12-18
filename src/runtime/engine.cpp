@@ -241,11 +241,28 @@ Status InferenceEngine::attach_engram(const std::filesystem::path& path, uint64_
 Status InferenceEngine::register_loras(const std::vector<std::filesystem::path>& paths) {
   std::vector<OutputLora> candidates(paths.size());
   for (size_t i = 0; i < paths.size(); ++i) {
-    auto st = candidates[i].load(paths[i], config_.hidden_size, config_.vocab_size);
+    auto st = candidates[i].load(paths[i], config_);
     if (!st) return st;
+    for (const auto& p : candidates[i].pairs()) {
+      if (p.layer < 0) continue;
+      const bool attention = p.target <= Projection::O;
+      bool present = true;
+      if (cuda_runner_) {
+        const auto& layer = cuda_runner_->layers_[p.layer];
+        present = attention ? !layer.is_delta_net : !layer.is_moe;
+      }
+      if (hybrid_model_) {
+        const auto& layer = hybrid_model_->layers_[p.layer];
+        present &= attention ? layer.attn_kind == LayerAttentionKind::GqaSoftmax
+                             : layer.ffn_kind == LayerFfnKind::DenseSwiGlu;
+      }
+      if (!present)
+        return Status::err(ErrorCode::InvalidArgument, "LoRA projection absent from layer");
+    }
   }
-  adapters_ = std::move(candidates);
-  return set_lora_scales(std::vector<float>(paths.size(), 0));
+  auto st = set_lora_scales(std::vector<float>(adapters_.size(), 0));
+  if (st) adapters_ = std::move(candidates);
+  return st;
 }
 
 Status InferenceEngine::set_lora_scales(std::span<const float> scales) {
@@ -256,14 +273,25 @@ Status InferenceEngine::set_lora_scales(std::span<const float> scales) {
     if (!std::isfinite(scale)) return Status::err(ErrorCode::InvalidArgument, "Invalid adapter scale");
     active |= scale != 0;
   }
+  for (size_t i = 0; i < scales.size(); ++i) {
+    if (!scales[i]) continue;
+    for (const auto& pair : adapters_[i].pairs()) {
+      float factor = scales[i] * pair.multiplier;
+      if (!std::isfinite(factor) || std::any_of(pair.b.begin(), pair.b.end(),
+            [factor](float v) { return !std::isfinite(v * factor); }))
+        return Status::err(ErrorCode::InvalidArgument, "LoRA scale overflow");
+    }
+  }
+  if (cuda_runner_) {
+    auto st = cuda_runner_->select_loras(adapters_, scales);
+    if (!st) return st;
+    memory_manager_.record_vram_allocation(cuda_runner_->allocated_vram_bytes());
+  }
   for (size_t i = 0; i < scales.size(); ++i) adapters_[i].scale = scales[i];
-  auto selected = std::span<const OutputLora>(adapters_).first(active ? adapters_.size() : 0);
+  std::span<const OutputLora> selected;
+  if (active) selected = adapters_;
   model_.adapters_ = selected;
   if (hybrid_model_) hybrid_model_->adapters_ = selected;
-  if (cuda_runner_) {
-    cuda_runner_->adapters_ = selected;
-    cuda_runner_->reset_kv();
-  }
   kv_tokens_.clear();
   hybrid_logits_.clear();
   hybrid_delta_.clear();
