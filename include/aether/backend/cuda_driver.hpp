@@ -56,6 +56,13 @@ class CudaDriver {
 
   Result<CuStream> create_stream();
   Status destroy_stream(CuStream stream);
+  bool graphs_available() const;
+  bool set_decode_pos(CuDevicePtr dst, unsigned int value, CuStream stream);
+  bool begin_capture(CuStream stream);
+  void* end_capture(CuStream stream, bool instantiate);
+  bool launch_graph(void* executable, CuStream stream);
+  void destroy_graph(void* executable);
+
   Status stream_synchronize(CuStream stream);
 
   Result<CuEvent> create_event();

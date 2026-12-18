@@ -118,6 +118,13 @@ struct CudaDriver::Api {
   fn_cuModuleLoadDataEx cuModuleLoadDataEx = nullptr;
   fn_cuModuleUnload cuModuleUnload = nullptr;
   fn_cuModuleGetFunction cuModuleGetFunction = nullptr;
+  CUresult(CUDAAPI* cuMemsetD32Async)(CuDevicePtr, unsigned int, size_t, void*) = nullptr;
+  CUresult(CUDAAPI* cuStreamBeginCapture_v2)(void*, int) = nullptr;
+  CUresult(CUDAAPI* cuStreamEndCapture)(void*, void**) = nullptr;
+  CUresult(CUDAAPI* cuGraphInstantiateWithFlags)(void**, void*, unsigned long long) = nullptr;
+  CUresult(CUDAAPI* cuGraphDestroy)(void*) = nullptr;
+  CUresult(CUDAAPI* cuGraphExecDestroy)(void*) = nullptr;
+  CUresult(CUDAAPI* cuGraphLaunch)(void*, void*) = nullptr;
   fn_cuLaunchKernel cuLaunchKernel = nullptr;
 };
 
@@ -161,6 +168,22 @@ bool CudaDriver::ensure_loaded() {
 #endif
 
   api_ = new Api();
+  // Optional entry points must never prevent eager CUDA initialization.
+  api_->cuMemsetD32Async = reinterpret_cast<decltype(api_->cuMemsetD32Async)>(
+      load_symbol(lib_handle_, "cuMemsetD32Async"));
+  api_->cuStreamBeginCapture_v2 = reinterpret_cast<decltype(api_->cuStreamBeginCapture_v2)>(
+      load_symbol(lib_handle_, "cuStreamBeginCapture_v2"));
+  api_->cuStreamEndCapture = reinterpret_cast<decltype(api_->cuStreamEndCapture)>(
+      load_symbol(lib_handle_, "cuStreamEndCapture"));
+  api_->cuGraphInstantiateWithFlags = reinterpret_cast<decltype(api_->cuGraphInstantiateWithFlags)>(
+      load_symbol(lib_handle_, "cuGraphInstantiateWithFlags"));
+  api_->cuGraphDestroy = reinterpret_cast<decltype(api_->cuGraphDestroy)>(
+      load_symbol(lib_handle_, "cuGraphDestroy"));
+  api_->cuGraphExecDestroy = reinterpret_cast<decltype(api_->cuGraphExecDestroy)>(
+      load_symbol(lib_handle_, "cuGraphExecDestroy"));
+  api_->cuGraphLaunch = reinterpret_cast<decltype(api_->cuGraphLaunch)>(
+      load_symbol(lib_handle_, "cuGraphLaunch"));
+
   auto req = [&](auto& dst, const char* sym) -> bool {
     dst = reinterpret_cast<std::decay_t<decltype(dst)>>(load_symbol(lib_handle_, sym));
     if (!dst) {
@@ -365,6 +388,42 @@ Status CudaDriver::destroy_stream(CuStream stream) {
   if (!loaded_ || !stream) return Status::ok();
   const CUresult r = api_->cuStreamDestroy(stream);
   return r == CUDA_SUCCESS ? Status::ok() : cu_err("cuStreamDestroy_v2", r);
+}
+
+bool CudaDriver::graphs_available() const {
+  return api_ && api_->cuMemsetD32Async && api_->cuStreamBeginCapture_v2 && api_->cuStreamEndCapture &&
+         api_->cuGraphInstantiateWithFlags && api_->cuGraphDestroy &&
+         api_->cuGraphExecDestroy && api_->cuGraphLaunch;
+}
+
+bool CudaDriver::set_decode_pos(CuDevicePtr dst, unsigned int value, CuStream stream) {
+  return api_->cuMemsetD32Async(dst, value, 1, stream) == CUDA_SUCCESS;
+}
+
+bool CudaDriver::begin_capture(CuStream stream) {
+  // Thread-local capture avoids imposing restrictions on unrelated threads.
+  return graphs_available() && api_->cuStreamBeginCapture_v2(stream, 1) == CUDA_SUCCESS;
+}
+
+void* CudaDriver::end_capture(CuStream stream, bool instantiate) {
+  void* graph = nullptr;
+  void* exec = nullptr;
+  auto result = api_->cuStreamEndCapture(stream, &graph);
+  if (graph) {
+    if (instantiate && result == CUDA_SUCCESS &&
+        api_->cuGraphInstantiateWithFlags(&exec, graph, 0) != CUDA_SUCCESS)
+      exec = nullptr;
+    api_->cuGraphDestroy(graph);
+  }
+  return exec;
+}
+
+bool CudaDriver::launch_graph(void* exec, CuStream stream) {
+  return api_->cuGraphLaunch(exec, stream) == CUDA_SUCCESS;
+}
+
+void CudaDriver::destroy_graph(void* exec) {
+  if (exec) api_->cuGraphExecDestroy(exec);
 }
 
 Status CudaDriver::stream_synchronize(CuStream stream) {

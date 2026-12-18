@@ -200,6 +200,53 @@ TEST(CudaMoeStreamingTest, SharedGateScalesOnDeviceAndClearsAbsentBranch) {
   ASSERT_TRUE(cuda.free_device(dst.value()).is_ok());
 }
 
+TEST(CudaMoeStreamingTest, DenseDecodeGraphReuseAndFallback) {
+  using namespace aether;
+  auto& drv = CudaDriver::instance();
+  if (aether::testing::aether_skip_gpu_tests() || !drv.available()) GTEST_SKIP();
+  ModelConfig cfg;
+  auto dir = write_synthetic_moe_checkpoint("aether_dense_graph", cfg, QuantFormat::None,
+                                             nullptr, true);
+  auto archive = SafetensorsArchive::open(dir);
+  ASSERT_TRUE(archive.is_ok());
+  auto gpu = CudaBackend::create();
+  ASSERT_TRUE(gpu.is_ok()) << gpu.status().to_string();
+  gpu.value()->enable_dp4a(false);
+  auto model = CudaModelRunner::create(*gpu.value(), cfg, *archive.value(), 16);
+  ASSERT_TRUE(model.is_ok());
+  auto& runner = *model.value();
+  const int ids[] = {3, 19, 4, 7, 1};
+  std::vector<std::vector<float>> ref(5, std::vector<float>(32));
+  runner.enable_decode_graph(false);
+  for (int i = 0; i < 5; ++i) ASSERT_TRUE(runner.forward_token(ids[i], i, ref[i]).is_ok());
+  EXPECT_EQ(runner.decode_stats().launches, 0u);
+  runner.enable_decode_graph(true);
+  std::vector<float> out(32);
+  for (int run = 0; run < 2; ++run) {
+    runner.reset_kv();
+    for (int i = 0; i < 5; ++i) {
+      ASSERT_TRUE(runner.forward_token(ids[i], i, out).is_ok());
+      EXPECT_EQ(out, ref[i]);
+      EXPECT_EQ(runner.seq_len(), i + 1);
+    }
+    runner.rollback_kv(2);
+    ASSERT_TRUE(runner.forward_token(ids[2], 2, out).is_ok());
+    EXPECT_EQ(out, ref[2]);
+  }
+  const auto stats = runner.decode_stats();
+  EXPECT_EQ(stats.captures, drv.graphs_available() ? 1u : 0u);
+  EXPECT_EQ(stats.launches, drv.graphs_available() ? 12u : 0u);
+  ASSERT_TRUE(runner.forward_token_pos(2, 3, 4, 4, 4, out).is_ok());
+  std::atomic<bool> cancel{true};
+  EXPECT_EQ(runner.forward_token(1, 4, out, &cancel).code, ErrorCode::Cancelled);
+  EXPECT_EQ(runner.decode_stats().launches, stats.launches);
+  runner.enable_decode_graph(false);
+  runner.reset_kv();
+  ASSERT_TRUE(runner.forward_token(ids[0], 0, out).is_ok());
+  EXPECT_EQ(out, ref[0]);
+  EXPECT_EQ(runner.decode_stats().launches, stats.launches);
+}
+
 void check_chunked_prefill(bool dense) {
   using namespace aether;
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
@@ -274,6 +321,7 @@ void check_chunked_prefill(bool dense) {
     return after.h2d_transfers - before.h2d_transfers;
   };
   for (int i = 0; i < 8; ++i) ASSERT_TRUE(runner.forward_token(5, i, ref).is_ok());
+  EXPECT_EQ(runner.decode_stats().captures, 0u);
   auto serial = report("serial");
   ASSERT_TRUE(runner.forward_token(7, 8, next).is_ok());
   runner.reset_kv();

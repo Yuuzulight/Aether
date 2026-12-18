@@ -17,7 +17,8 @@ inline constexpr const char* kAetherCudaHybridPtx = R"ptx(
     .param .u64 p_cs,
     .param .u32 p_heads,
     .param .u32 p_hd,
-    .param .u32 p_rdim
+    .param .u32 p_rdim,
+    .param .u64 p_decode_pos
 ) {
     .reg .u64 %rd<12>;
     .reg .u32 %r<14>;
@@ -29,6 +30,16 @@ inline constexpr const char* kAetherCudaHybridPtx = R"ptx(
     ld.param.u32 %r1, [p_heads];
     ld.param.u32 %r2, [p_hd];
     ld.param.u32 %r12, [p_rdim];
+    // Eager callers supply immediate values. Graph replay reads the current KV slot.
+    .reg .u64 pos_ptr;
+    .reg .pred dynamic_pos;
+    ld.param.u64 pos_ptr, [p_decode_pos];
+    setp.ne.u64 dynamic_pos, pos_ptr, 0;
+    .reg .u32 slot;
+    @dynamic_pos ld.global.u32 slot, [pos_ptr];
+    @dynamic_pos mul.wide.u32 pos_ptr, slot, %r12;
+    @dynamic_pos shl.b64 pos_ptr, pos_ptr, 2;
+    @dynamic_pos add.u64 %rd2, %rd2, pos_ptr;
 
     shr.u32 %r3, %r12, 1;            // half = rotary_dim / 2
     mul.lo.u32 %r4, %r1, %r3;        // total pairs

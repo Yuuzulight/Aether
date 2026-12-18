@@ -96,7 +96,7 @@ class CudaBackend final : public Backend {
   Status launch_add_bias_batch(CuDevicePtr d_dst, CuDevicePtr d_bias, DType b_dtype,
                                uint32_t batch, uint32_t dim);
   Status launch_kv_store_batch(CuDevicePtr d_cache, CuDevicePtr d_src, uint32_t base_pos,
-                               uint32_t batch, uint32_t kv_dim, bool q8_kv);
+                               uint32_t batch, uint32_t kv_dim, bool q8_kv, CuDevicePtr pos = 0);
   Status launch_gqa_prefill(CuDevicePtr d_out, CuDevicePtr d_q, CuDevicePtr d_k, CuDevicePtr d_v,
                             CuDevicePtr d_scores, uint32_t scores_stride, uint32_t base_pos,
                             uint32_t batch, uint32_t num_q_heads, uint32_t num_kv_heads,
@@ -109,10 +109,10 @@ class CudaBackend final : public Backend {
   Status launch_gqa_attention(CuDevicePtr d_out, CuDevicePtr d_q, CuDevicePtr d_k, CuDevicePtr d_v,
                               CuDevicePtr d_scores, uint32_t scores_stride,
                               uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
-                              uint32_t seq_len, float scale);
+                              uint32_t seq_len, float scale, CuDevicePtr pos = 0);
 
   Status launch_rope_partial(CuDevicePtr d_vec, CuDevicePtr d_cs_row, uint32_t num_heads,
-                             uint32_t head_dim, uint32_t rotary_dim);
+                             uint32_t head_dim, uint32_t rotary_dim, CuDevicePtr pos = 0);
   Status launch_split_q_gate(CuDevicePtr d_q, CuDevicePtr d_gate, CuDevicePtr d_q_gate,
                              uint32_t num_heads, uint32_t head_dim);
   Status launch_mul_sigmoid_inplace(CuDevicePtr d_dst, CuDevicePtr d_gate, uint32_t n);
@@ -135,6 +135,8 @@ class CudaBackend final : public Backend {
                                           uint32_t dim, uint32_t kernel, uint32_t batch = 1);
 
  private:
+  friend class CudaModelRunner;
+  CuFunction fn_group_q4k_ = nullptr;
   CudaBackend() = default;
 
   int ordinal_ = 0;
@@ -195,6 +197,14 @@ class CudaModelRunner {
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false,
       uint64_t ram_budget_bytes = 0);
   ~CudaModelRunner();
+
+  struct DecodeStats {
+    uint64_t captures = 0, launches = 0;
+    uint64_t qkv = 0, gate_up = 0;  // Grouped nodes recorded during capture.
+    double capture_ms = 0;
+  };
+  DecodeStats decode_stats() const { return decode_stats_; }
+  void enable_decode_graph(bool enabled);
 
   CudaModelRunner(const CudaModelRunner&) = delete;
   CudaModelRunner& operator=(const CudaModelRunner&) = delete;
@@ -276,9 +286,14 @@ class CudaModelRunner {
   Status init_streamer(std::vector<LayerExpertSources> sources, uint64_t vram, uint64_t ram);
   Status allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg, int32_t max_seq_len,
                                   uint64_t vram_budget_bytes);
+  void* decode_graph_ = nullptr;
+  CuDevicePtr d_decode_pos_ = 0;
+  bool graph_enabled_ = true;
+  DecodeStats decode_stats_;
+  Status decode(int32_t pos, std::span<float> logits, const std::atomic<bool>* cancel);
   Status forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t pos_h, int32_t pos_w,
                           std::span<float> logits_out, bool compute_logits,
-                          const std::atomic<bool>* cancel_flag);
+                          const std::atomic<bool>* cancel_flag, CuDevicePtr pos = 0);
   Status forward_token_impl(int32_t token_id, int32_t pos, std::span<float> logits_out,
                             bool compute_logits, const std::atomic<bool>* cancel_flag);
   Status forward_token_pos_impl(int32_t token_id, int32_t kv_pos, int32_t pos_t, int32_t pos_h,
