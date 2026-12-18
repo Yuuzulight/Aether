@@ -30,6 +30,10 @@ bool large_q4k(uint32_t rows, uint32_t cols) {
   return uint64_t(rows) * cols >= 12ull * 1024 * 1024;
 }
 
+// Wide Qwen3 projections showed no consistent gain from vector headers.
+// 144-byte blocks preserve either alignment throughout a matrix.
+bool vector_q4k_header(uint32_t cols) { return cols < 4096; }
+
 int projection_index(uint32_t type) {
   return type == 2 ? 0 : type == 12 ? 1 : type == 14 ? 2 : -1;
 }
@@ -74,7 +78,8 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (!mod_res) return mod_res.status();
   backend->mod_ = mod_res.value();
 
-  const auto batch_ptx = std::string(kAetherCudaBatchPtx) + q4k_decode_ptx() + q4k_decode_ptx(true);
+  const auto batch_ptx = std::string(kAetherCudaBatchPtx) + q4k_decode_ptx() + q4k_decode_ptx(true)
+                       + q4k_decode_ptx(false, false) + q4k_decode_ptx(true, false);
   auto batch_res = drv.load_ptx(batch_ptx.c_str());
   if (!batch_res) return batch_res.status();
   backend->batch_mod_ = batch_res.value();
@@ -134,6 +139,8 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_fn(backend->fn_gqa_f32_, "gqa_attention_f32");
   if (st) st = load_batch_fn(backend->fn_group_q4k_, "group_q4k");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_unrolled_, "matvec_q4k_unrolled");
+  if (st) st = load_batch_fn(backend->fn_mv_q4k_scalar_, "matvec_q4k_unrolled_scalar");
+  if (st) st = load_batch_fn(backend->fn_group_q4k_scalar_, "group_q4k_scalar");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_, "matvec_gguf_q4_k");
   if (st) st = load_batch_fn(backend->fn_mv_q6k_, "matvec_gguf_q6_k");
   if (st) st = load_batch_fn(backend->fn_rope_batch_, "rope_batch_f32");
@@ -261,8 +268,9 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
   if (ggml_type == 2) fn = fn_mv_aq4_;
   else if (ggml_type == 8) fn = fn_mv_aq8_;
   else if (ggml_type == 12) {
-    // The unrolled metadata reads require four-byte alignment.
-    fn = !(d_w & 3) && large_q4k(out_dim, in_dim) ? fn_mv_q4k_unrolled_ : fn_mv_q4k_;
+    if (d_w & 3) fn = fn_mv_q4k_;
+    else if (!(d_w & 15) && vector_q4k_header(in_dim)) fn = fn_mv_q4k_unrolled_;
+    else fn = fn_mv_q4k_scalar_;
   }
   else if (ggml_type == 14) fn = fn_mv_q6k_;
   else return Status::err(ErrorCode::Unimplemented, "Unsupported GGUF CUDA weight type");
@@ -1700,14 +1708,15 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
   Status st = Status::ok();
   const uint32_t inner_dim = static_cast<uint32_t>(delta_vh_ * delta_hd_);
   auto compatible = [](const GpuTensor& w) {
-    return w.is_gguf_quant && w.ggml_type == 12 && !(w.ptr & 3);
+    return w.is_gguf_quant && w.ggml_type == 12 && !(w.ptr & 15);
   };
   auto grouped = [&](CuDevicePtr a, CuDevicePtr wa, uint32_t rows,
                      CuDevicePtr b, CuDevicePtr wb, uint32_t rows2,
                      CuDevicePtr c = 0, CuDevicePtr wc = 0) {
     uint32_t cols = H;
     void* args[] = {&a, &wa, &d_xb_, &rows, &cols, &b, &wb, &rows2, &c, &wc};
-    return drv.launch_kernel(backend_->fn_group_q4k_, (rows + rows2 * (c ? 2 : 1)) / 8,
+    auto fn = vector_q4k_header(cols) ? backend_->fn_group_q4k_ : backend_->fn_group_q4k_scalar_;
+    return drv.launch_kernel(fn, (rows + rows2 * (c ? 2 : 1)) / 8,
                              1, 1, 256, 1, 1, 0, backend_->stream(), args);
   };
 

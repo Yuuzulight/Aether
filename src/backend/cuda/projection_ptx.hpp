@@ -4,18 +4,20 @@
 
 namespace aether {
 
-// Decode the metadata once per 256 weights. Each lane reuses its four
+// Vector headers need 16-byte alignment, scalar headers need four. Keep scales
+// local here: per-subblock shuffles slowed both Qwen3 models. Lanes reuse four
 // packed bytes across eight FMAs, in the same order as matvec_gguf_q4_k.
-inline std::string q4k_decode_ptx(bool grouped = false) {
+inline std::string q4k_decode_ptx(bool grouped = false, bool vector_header = true) {
   std::ostringstream p;
-  p << "\n.visible .entry " << (grouped ? "group_q4k" : "matvec_q4k_unrolled") << R"((
+  p << "\n.visible .entry " << (grouped ? "group_q4k" : "matvec_q4k_unrolled")
+    << (vector_header ? "" : "_scalar") << R"((
   .param .u64 dst, .param .u64 weights, .param .u64 src,
   .param .u32 rows, .param .u32 cols)";
   if (grouped) p << R"(,
   .param .u64 dst2, .param .u64 weights2, .param .u32 rows2,
   .param .u64 dst3, .param .u64 weights3)";
   p << R"() {
-  .reg .u32 tid,lane,row,n,blocks,warp,scales,mins,high,sc,mn,q,tmp,packed<4>;
+  .reg .u32 tid,lane,row,n,blocks,warp,scales,mins,high,sc,mn,q,tmp,dm,packed<4>;
   .reg .u64 w,x,y,off,ptr;
   .reg .b16 hd,hm;
   .reg .f32 d,m,a,v,s,b,f,act<8>;
@@ -42,8 +44,16 @@ SELECTED:
   cvt.u64.u32 off,lane; add.u64 ptr,w,off;
   mov.f32 a,0f00000000;
 BLOCK:
+)";
+  if (vector_header) p << R"(
+  ld.global.v4.u32 {dm,scales,mins,high},[w];
+  mov.b32 {hd,hm},dm;
+)";
+  else p << R"(
   ld.global.b16 hd,[w]; ld.global.b16 hm,[w+2];
   ld.global.u32 scales,[w+4]; ld.global.u32 mins,[w+8]; ld.global.u32 high,[w+12];
+)";
+  p << R"(
   cvt.f32.f16 d,hd; cvt.f32.f16 m,hm;
 )";
   for (int i = 0; i < 4; ++i)

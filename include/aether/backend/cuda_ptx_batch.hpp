@@ -61,66 +61,50 @@ L_Q4K_BLK:
     cvt.u64.u32 %rd7, %r11;
     add.u64 %rd8, %rd2, %rd7;        // blk ptr
 
-    ld.global.b16 %hb1, [%rd8];
-    mov.b16 %hf1, %hb1;
-    cvt.f32.f16 %f2, %hf1;           // d
-
-    ld.global.b16 %hb2, [%rd8 + 2];
+    // Byte-safe fallback for unaligned views, including odd addresses.
+    ld.global.u8 %r14, [%rd8];
+    ld.global.u8 %r15, [%rd8+1];
+    mad.lo.u32 %r14, %r15, 256, %r14;
+    cvt.u16.u32 %hb1, %r14;
+    cvt.f32.f16 %f2, %hb1;
+    ld.global.u8 %r14, [%rd8+2];
+    ld.global.u8 %r15, [%rd8+3];
+    mad.lo.u32 %r14, %r15, 256, %r14;
+    cvt.u16.u32 %hb2, %r14;
     mov.b16 %hf2, %hb2;
     cvt.f32.f16 %f3, %hf2;           // dmin
 
     shl.b32 %r12, %r10, 8;           // blk_elem_base = b * 256
-    mov.u32 %r13, 0;                 // sb = 0..7
-L_Q4K_SB:
-    setp.ge.u32 %p2, %r13, 8;
-    @%p2 bra L_Q4K_NEXT_BLK;
-
-    // Decode 6-bit sc & m for sub-block sb
-    setp.lt.u32 %p3, %r13, 4;
-    @%p3 bra L_Q4K_LOW4;
-    // sb >= 4: sc = (scales[sb+4] & 0xF) | ((scales[sb-4] >> 6) << 4)
-    //          m  = (scales[sb+4] >> 4)  | ((scales[sb] >> 6) << 4)
-    add.u32 %r14, %r13, 8;           // 4 + sb + 4
+    // One sub-block per lane modulo eight, all reads inside the header.
+    and.b32 %r14, %r5, 3;
     cvt.u64.u32 %rd9, %r14;
     add.u64 %rd9, %rd8, %rd9;
-    ld.global.u8 %r15, [%rd9];       // scales[sb+4]
-    cvt.u64.u32 %rd10, %r13;         // 4 + (sb - 4) = sb
-    add.u64 %rd10, %rd8, %rd10;
-    ld.global.u8 %r16, [%rd10];      // scales[sb-4]
-    add.u32 %r17, %r13, 4;
-    cvt.u64.u32 %rd11, %r17;
-    add.u64 %rd11, %rd8, %rd11;
-    ld.global.u8 %r18, [%rd11];      // scales[sb]
-
+    ld.global.u8 %r16, [%rd9+4];
+    ld.global.u8 %r18, [%rd9+8];
+    ld.global.u8 %r15, [%rd9+12];
+    and.b32 %r19, %r16, 63;
+    and.b32 %r20, %r18, 63;
+    and.b32 %r14, %r5, 4;
+    setp.eq.u32 %p3, %r14, 0;
+    @%p3 bra L_Q4K_QVAL;
     and.b32 %r19, %r15, 15;
     shr.u32 %r16, %r16, 6;
-    shl.b32 %r16, %r16, 4;
-    or.b32 %r19, %r19, %r16;         // sc
-
+    mad.lo.u32 %r19, %r16, 16, %r19;
     shr.u32 %r20, %r15, 4;
     shr.u32 %r18, %r18, 6;
-    shl.b32 %r18, %r18, 4;
-    or.b32 %r20, %r20, %r18;         // m
-    bra L_Q4K_QVAL;
-
-L_Q4K_LOW4:
-    add.u32 %r14, %r13, 4;
-    cvt.u64.u32 %rd9, %r14;
-    add.u64 %rd9, %rd8, %rd9;
-    ld.global.u8 %r19, [%rd9];
-    and.b32 %r19, %r19, 63;          // sc = scales[sb] & 63
-    add.u32 %r14, %r13, 8;
-    cvt.u64.u32 %rd10, %r14;
-    add.u64 %rd10, %rd8, %rd10;
-    ld.global.u8 %r20, [%rd10];
-    and.b32 %r20, %r20, 63;          // m = scales[sb+4] & 63
-
+    mad.lo.u32 %r20, %r18, 16, %r20;
 L_Q4K_QVAL:
     cvt.rn.f32.u32 %f4, %r19;
     mul.f32 %f4, %f4, %f2;           // d1 = d * sc
     cvt.rn.f32.u32 %f5, %r20;
     mul.f32 %f5, %f5, %f3;           // min1 = dmin * m
 
+    mov.u32 %r13, 0;
+L_Q4K_SB:
+    setp.ge.u32 %p2, %r13, 8;
+    @%p2 bra L_Q4K_NEXT_BLK;
+    shfl.sync.idx.b32 %f9, %f4, %r13, 31, 0xffffffff;
+    shfl.sync.idx.b32 %f10, %f5, %r13, 31, 0xffffffff;
     shr.u32 %r21, %r13, 1;           // g = sb >> 1
     and.b32 %r22, %r13, 1;           // hi = sb & 1
     shl.b32 %r23, %r21, 5;           // g * 32
@@ -133,8 +117,8 @@ L_Q4K_QVAL:
     shr.u32 %r24, %r24, %r25;
     and.b32 %r24, %r24, 15;
     cvt.rn.f32.u32 %f6, %r24;
-    mul.f32 %f6, %f6, %f4;
-    sub.f32 %f6, %f6, %f5;           // w_val
+    mul.f32 %f6, %f6, %f9;
+    sub.f32 %f6, %f6, %f10;           // w_val
 
     shl.b32 %r26, %r13, 5;           // sb * 32
     add.u32 %r26, %r26, %r12;
