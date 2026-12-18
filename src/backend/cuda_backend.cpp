@@ -266,8 +266,12 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
     return Status::err(ErrorCode::InvalidArgument, "Incomplete GGUF block");
   if (dp4a_ && projection_index(ggml_type) >= 0 && in_dim >= 128)
     return launch_dp4a(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
-  if (ggml_type == ExpertTypes::aq2) fn = fn_mv_aq2_;
-  else if (ggml_type == 2) fn = fn_mv_aq4_;
+  if (ggml_type == ExpertTypes::aq2) {
+    // The scale and minimum are loaded directly with ld.global.b16.
+    if (d_w & 1)
+      return Status::err(ErrorCode::InvalidArgument, "AQ2_0 weights require 2-byte alignment");
+    fn = fn_mv_aq2_;
+  } else if (ggml_type == 2) fn = fn_mv_aq4_;
   else if (ggml_type == 8) fn = fn_mv_aq8_;
   else if (ggml_type == 12) {
     if (d_w & 3) fn = fn_mv_q4k_;

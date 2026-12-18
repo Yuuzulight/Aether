@@ -191,6 +191,7 @@ TEST(CudaMoeStreamingTest, SharedGateScalesOnDeviceAndClearsAbsentBranch) {
     auto gate = cuda.upload_bytes(&logit, sizeof(float));
     ASSERT_TRUE(gate.is_ok());
     ASSERT_TRUE(drv.memcpy_htod(dst.value(), x.data(), n * sizeof(float)).is_ok());
+    ASSERT_TRUE(drv.stream_synchronize(nullptr).is_ok());
     ASSERT_TRUE(cuda.launch_shared_gate(dst.value(), gate.value(), n).is_ok());
     ASSERT_TRUE(cuda.synchronize().is_ok());
     ASSERT_TRUE(drv.memcpy_dtoh(result.data(), dst.value(), n * sizeof(float)).is_ok());
@@ -739,7 +740,8 @@ void check_packed_aq(aether::QuantFormat format, size_t slot, bool mixed = false
     GTEST_SKIP();
   aether::ModelConfig cfg;
   aether::QuantManifest manifest;
-  const std::string tag = std::string("aether_test_") + aether::quant_format_name(format);
+  const std::string tag = std::string("aether_test_") + aether::quant_format_name(format) +
+                          (mixed ? "_mixed" : "");
   auto packed = aether::SafetensorsArchive::open(
       write_synthetic_moe_checkpoint(tag.c_str(), cfg, format, &manifest, false, false, mixed));
   auto ref = aether::SafetensorsArchive::open(
@@ -1031,6 +1033,7 @@ TEST(CudaMoeStreamingTest, PrefetchOrderingAndOverlap) {
   std::vector<float> init((h + 9) * h);
   std::fill_n(init.begin() + h * h, h, 1.f);
   ASSERT_TRUE(drv.memcpy_htod(w, init.data(), init.size() * sizeof(float)).is_ok());
+  ASSERT_TRUE(drv.stream_synchronize(nullptr).is_ok());
   CuEvent begin, end, copy, copied;
   for (auto* ev : {&begin, &end, &copy, &copied}) {
     auto created = drv.create_event(true);
@@ -1164,6 +1167,10 @@ TEST(CudaMoeStreamingTest, AQ2ExactDyadicMatvec) {
   const auto dx = buf.value() + packed.size(), dy = dx + cols * sizeof(float);
   ASSERT_TRUE(drv.memcpy_htod(buf.value(), packed.data(), packed.size()).is_ok());
   ASSERT_TRUE(drv.memcpy_htod(dx, x.data(), cols * sizeof(float)).is_ok());
+  ASSERT_TRUE(drv.stream_synchronize(nullptr).is_ok());
+  const auto odd = gpu.value()->launch_matvec_gguf(dy, buf.value() + 1, ExpertTypes::aq2,
+                                                    dx, rows, cols);
+  ASSERT_EQ(odd.code, ErrorCode::InvalidArgument);
   ASSERT_TRUE(gpu.value()->launch_matvec_gguf(dy, buf.value(), ExpertTypes::aq2, dx, rows, cols));
   ASSERT_TRUE(drv.stream_synchronize(gpu.value()->stream()).is_ok());
   ASSERT_TRUE(drv.memcpy_dtoh(actual.data(), dy, rows * sizeof(float)).is_ok());
@@ -1209,6 +1216,7 @@ TEST(CudaMoeStreamingTest, PackedWeightsBitwiseAndReduction) {
     const auto dx = buf.value() + offset, dy = dx + in_bytes;
     ASSERT_TRUE(drv.memcpy_htod(buf.value(), packed.data(), packed.size()).is_ok());
     ASSERT_TRUE(drv.memcpy_htod(dx, inputs.data(), in_bytes).is_ok());
+    ASSERT_TRUE(drv.stream_synchronize(nullptr).is_ok());
     const auto type = fmt == QuantFormat::AQ2_0 ? ExpertTypes::aq2 : uint32_t(GgmlType::Q4_0);
     for (int i = 0; i <= cols; ++i)
       ASSERT_TRUE(gpu.value()->launch_matvec_gguf(dy + i * rows * sizeof(float), buf.value(),
