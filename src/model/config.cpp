@@ -196,7 +196,17 @@ Result<ModelConfig> ModelConfig::load_from_gguf(const GgufFile& gguf) {
   };
   Status st = req_i("block_count", cfg.num_hidden_layers);
   if (st) st = req_i("embedding_length", cfg.hidden_size);
-  if (st) st = req_i("feed_forward_length", cfg.intermediate_size);
+  if (auto count = gguf.get_int(arch + ".expert_count"); count && count.value() > 1) {
+    cfg.num_local_experts = static_cast<int32_t>(count.value());
+    if (st) st = req_i("expert_used_count", cfg.num_experts_per_tok);
+    if (auto m = gguf.get_int(arch + ".expert_feed_forward_length"); m)
+      cfg.moe_intermediate_size = static_cast<int32_t>(m.value());
+    if (cfg.num_experts_per_tok <= 0 || cfg.num_experts_per_tok > cfg.num_local_experts)
+      return Status::err(ErrorCode::InvalidArgument, "Invalid GGUF expert count");
+  }
+  if (cfg.moe_intermediate_size > 0 && !gguf.get_int(arch + ".feed_forward_length"))
+    cfg.intermediate_size = cfg.moe_intermediate_size;
+  else if (st) st = req_i("feed_forward_length", cfg.intermediate_size);
   if (st) st = req_i("attention.head_count", cfg.num_attention_heads);
   if (!st) return st;
 

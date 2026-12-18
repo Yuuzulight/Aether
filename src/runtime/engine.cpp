@@ -59,7 +59,9 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     if (!gf_res) return gf_res.status();
     auto cfg_res = ModelConfig::load_from_gguf(*gf_res.value());
     if (!cfg_res) return cfg_res.status();
-    if (cfg_res.value().is_qwen35_hybrid()) {
+    if (cfg_res.value().is_moe()) {
+      // GGUF slabs are mapped directly by the CUDA runner below.
+    } else if (cfg_res.value().is_qwen35_hybrid()) {
       auto q35_res = HybridTransformerModel::load_qwen35_gguf(cfg_res.value(), *gf_res.value());
       if (!q35_res) return q35_res.status();
       engine->hybrid_model_ = std::move(q35_res.value());
@@ -157,16 +159,17 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
                               options.ram_budget_bytes)
                         : CudaModelRunner::create_from_gguf(
                               *cb.value(), engine->config_, *engine->gguf_,
-                              std::max(1, options.context_limit), options.vram_budget_bytes, kv_q8);
+                              std::max(1, options.context_limit), options.vram_budget_bytes, kv_q8,
+                              options.ram_budget_bytes);
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());
         engine->cuda_runner_->set_expert_scheduler(engine->scheduler_.get());
         engine->memory_manager_.record_vram_allocation(engine->cuda_runner_->allocated_vram_bytes());
-      } else if (options.device == DeviceSelection::Cuda) {
+      } else if (options.device == DeviceSelection::Cuda || (is_gguf && engine->config_.is_moe())) {
         return runner.status();
       }
-    } else if (options.device == DeviceSelection::Cuda) {
+    } else if (options.device == DeviceSelection::Cuda || (is_gguf && engine->config_.is_moe())) {
       return cb.status();
     }
   } else if (options.device == DeviceSelection::Metal ||
@@ -181,6 +184,8 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     engine->backend_ = std::move(b_res.value());
   }
 
+  if (is_gguf && engine->config_.is_moe() && !engine->cuda_runner_)
+    return Status::err(ErrorCode::Unimplemented, "GGUF MoE requires CUDA");
   if (!options.engram_path.empty()) {
     Status est = engine->attach_engram(options.engram_path, options.engram_ram_budget_bytes,
                                        options.engram_vram_budget_bytes);
@@ -265,6 +270,8 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
     return logits;
   }
 
+  if (gguf_ && config_.is_moe())
+    return Status::err(ErrorCode::Unimplemented, "GGUF MoE requires CUDA without layer stats");
   const int32_t needed_ctx = std::max(options_.context_limit, static_cast<int32_t>(prompt_tokens.size()));
   auto state_res = hybrid_model_
                        ? hybrid_model_->create_state(needed_ctx)
@@ -308,6 +315,8 @@ Result<GenerationResult> InferenceEngine::generate(
   const bool is_hybrid_q35 = config_.is_qwen35_hybrid();
   const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35 || config_.is_moe()) &&
                         total_needed <= cuda_runner_->max_seq_len();
+  if (!use_cuda && gguf_ && config_.is_moe())
+    return Status::err(ErrorCode::BoundsError, "GGUF MoE requires CUDA within context_limit");
   const int32_t ctx_cap = use_cuda ? cuda_runner_->max_seq_len()
                                    : std::max(options_.context_limit, total_needed);
 
@@ -445,6 +454,8 @@ Result<GenerationResult> InferenceEngine::generate_multimodal(
   const bool is_hybrid_q35 = config_.is_qwen35_hybrid();
   const bool use_cuda = cuda_runner_ && (!hybrid_model_ || is_hybrid_q35 || config_.is_moe()) &&
                         total_needed <= cuda_runner_->max_seq_len();
+  if (!use_cuda && gguf_ && config_.is_moe())
+    return Status::err(ErrorCode::BoundsError, "GGUF MoE requires CUDA within context_limit");
   const int32_t ctx_cap = use_cuda ? cuda_runner_->max_seq_len()
                                    : std::max(options_.context_limit, total_needed);
 

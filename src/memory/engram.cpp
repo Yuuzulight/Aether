@@ -714,14 +714,15 @@ Status StandaloneEngramRuntime::allocate_cuda_layer_and_scratch() {
     return Status::ok();
   };
 
-  Status st = alloc_buf(d_e_, E * sizeof(float));
-  if (st) st = alloc_buf(d_k_, H * sizeof(float));
-  if (st) st = alloc_buf(d_v_, H * sizeof(float));
-  if (st) st = alloc_buf(d_h_norm_, H * sizeof(float));
-  if (st) st = alloc_buf(d_k_norm_, H * sizeof(float));
+  // Maximum supported CUDA prompt chunk.
+  Status st = alloc_buf(d_e_, 64 * E * sizeof(float));
+  if (st) st = alloc_buf(d_k_, 64 * H * sizeof(float));
+  if (st) st = alloc_buf(d_v_, 64 * H * sizeof(float));
+  if (st) st = alloc_buf(d_h_norm_, 64 * H * sizeof(float));
+  if (st) st = alloc_buf(d_k_norm_, 64 * H * sizeof(float));
   if (st) st = alloc_buf(d_alpha_, sizeof(float));
-  if (st) st = alloc_buf(d_gated_, H * sizeof(float));
-  if (st) st = alloc_buf(d_conv_in_, H * sizeof(float));
+  if (st) st = alloc_buf(d_gated_, 64 * H * sizeof(float));
+  if (st) st = alloc_buf(d_conv_in_, 64 * H * sizeof(float));
   if (!st) return st;
 
   for (auto& sl : slots_) {
@@ -919,7 +920,7 @@ Status StandaloneEngramRuntime::apply_layer_cpu(Backend& backend, int32_t layer_
 
 Status StandaloneEngramRuntime::apply_layer_cuda(CudaBackend& backend, int32_t layer_idx,
                                                  std::span<const int32_t> token_history,
-                                                 CuDevicePtr d_x_inout) {
+                                                 CuDevicePtr d_x_inout, uint32_t batch) {
   const int32_t slot_idx = find_slot(layer_idx);
   if (slot_idx < 0) return Status::ok();
 
@@ -932,33 +933,51 @@ Status StandaloneEngramRuntime::apply_layer_cuda(CudaBackend& backend, int32_t l
   const uint32_t E = static_cast<uint32_t>(cfg_.engram_dim());
   const uint32_t K = static_cast<uint32_t>(cfg_.conv_kernel_size);
 
-  Status st = gather_engram_vector(slot_idx, token_history, cpu_e_);
-  if (!st) return st;
-
+  if (!batch || batch > 64 || token_history.size() < batch)
+    return Status::err(ErrorCode::InvalidArgument, "Invalid Engram batch");
+  std::vector<float> rows;
+  std::span<float> features(cpu_e_);
+  if (batch > 1) {
+    rows.resize(size_t(batch) * E);
+    features = rows;
+  }
+  Status st;
+  for (uint32_t i = 0; i < batch; ++i) {
+    auto prefix = token_history.first(token_history.size() - batch + i + 1);
+    st = gather_engram_vector(slot_idx, prefix, features.subspan(size_t(i) * E, E));
+    if (!st) return st;
+  }
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend.context());
   st = drv.stream_synchronize(backend.stream());
-  if (st) st = drv.memcpy_htod(d_e_, cpu_e_.data(), cpu_e_.size() * sizeof(float));
-  if (st) st = backend.launch_matvec(d_k_, sl.d_w_k, sl.weights.w_k.dtype, d_e_, H, E);
-  if (st) st = backend.launch_matvec(d_v_, sl.d_w_v, sl.weights.w_v.dtype, d_e_, H, E);
+  if (st) st = drv.memcpy_htod(d_e_, features.data(), features.size_bytes());
+  auto project = [&](CuDevicePtr out, CuDevicePtr w, DType dtype) {
+    if (batch == 1) return backend.launch_matvec(out, w, dtype, d_e_, H, E);
+    return backend.launch_projection(out, w, dtype, QuantFormat::None, 0, false, d_e_, batch, H, E);
+  };
+  if (st) st = project(d_k_, sl.d_w_k, sl.weights.w_k.dtype);
+  if (st) st = project(d_v_, sl.d_w_v, sl.weights.w_v.dtype);
   if (st) st = backend.launch_rms_norm(d_h_norm_, d_x_inout, sl.d_norm_h, sl.weights.norm_h.dtype,
-                                       1, H, cfg_.rms_norm_eps);
+                                       batch, H, cfg_.rms_norm_eps);
   if (st) st = backend.launch_rms_norm(d_k_norm_, d_k_, sl.d_norm_k, sl.weights.norm_k.dtype,
-                                       1, H, cfg_.rms_norm_eps);
-  if (st) st = backend.launch_engram_gate_dot(
-      d_alpha_, d_h_norm_, d_k_norm_, H, 1.0f / std::sqrt(static_cast<float>(H)),
-      cfg_.use_sqrt_gate ? 1u : 0u);
-  if (st) st = backend.launch_engram_scale_ptr(d_gated_, d_v_, d_alpha_, H);
+                                       batch, H, cfg_.rms_norm_eps);
+  for (uint32_t i = 0; st && i < batch; ++i) {
+    const auto off = size_t(i) * H * sizeof(float);
+    st = backend.launch_engram_gate_dot(
+        d_alpha_, d_h_norm_ + off, d_k_norm_ + off, H, 1.0f / std::sqrt(static_cast<float>(H)),
+        cfg_.use_sqrt_gate ? 1u : 0u);
+    if (st) st = backend.launch_engram_scale_ptr(d_gated_ + off, d_v_ + off, d_alpha_, H);
+  }
 
   CuDevicePtr conv_in_ptr = d_gated_;
   if (st && sl.d_conv_norm) {
     st = backend.launch_rms_norm(d_conv_in_, d_gated_, sl.d_conv_norm, sl.weights.conv_norm->dtype,
-                                 1, H, cfg_.rms_norm_eps);
+                                 batch, H, cfg_.rms_norm_eps);
     conv_in_ptr = d_conv_in_;
   }
   if (st) {
     st = backend.launch_engram_shortconv_silu_add(
-        d_x_inout, d_gated_, conv_in_ptr, sl.d_conv_state, sl.d_conv_w, H, K);
+        d_x_inout, d_gated_, conv_in_ptr, sl.d_conv_state, sl.d_conv_w, H, K, batch);
   }
   return st;
 }

@@ -60,6 +60,7 @@ class CudaDriver {
 
   Result<CuEvent> create_event();
   Status destroy_event(CuEvent ev);
+  Status event_synchronize(CuEvent ev);
   Status event_record(CuEvent ev, CuStream stream);
   Status stream_wait_event(CuStream stream, CuEvent ev);
 

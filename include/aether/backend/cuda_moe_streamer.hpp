@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -23,10 +22,16 @@ namespace aether {
 
 class CudaBackend;
 
+// Nonzero types select the packed GGML layout (AQ4_0/AQ8_0 use Q4_0/Q8_0).
+struct ExpertTypes {
+  uint32_t gate = 0, up = 0, down = 0;
+};
+
 struct ExpertSourceSpec {
   TensorView gate_proj;
   TensorView up_proj;
   TensorView down_proj;
+  ExpertTypes types;
 };
 
 struct LayerExpertSources {
@@ -42,7 +47,9 @@ struct SharedExpertGpu {
   DType up_dtype = DType::F32;
   DType down_dtype = DType::F32;
   DType gate_scalar_dtype = DType::F32;
+  uint32_t gate_scalar_type = 0;
   int32_t intermediate_size = 0;
+  ExpertTypes types;
 };
 
 struct MoeStreamerStats {
@@ -85,7 +92,7 @@ class CudaMoeStreamer {
                        CuDevicePtr d_x, CuDevicePtr d_out, CuDevicePtr d_gate_buf,
                        CuDevicePtr d_up_buf, CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                        CuDevicePtr d_router_logits_buf, const SharedExpertGpu* shared_expert,
-                       ExpertScheduler* scheduler);
+                       ExpertScheduler* scheduler, uint32_t router_type = 0, uint32_t batch = 1);
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;
@@ -94,34 +101,15 @@ class CudaMoeStreamer {
   struct ExpertEntry {
     int32_t layer = 0;
     int32_t expert = 0;
-    TensorView gate_view;
-    TensorView up_view;
-    TensorView down_view;
-    DType gate_dtype = DType::F32;
-    DType up_dtype = DType::F32;
-    DType down_dtype = DType::F32;
+    ExpertSourceSpec source;
     size_t off_gate = 0;
     size_t off_up = 0;
     size_t off_down = 0;
     size_t packed_bytes = 0;
 
     MemoryTier tier = MemoryTier::NvmeStorage;
-    CuDevicePtr vram_ptr = 0;
-    void* host_ptr = nullptr;
-    bool host_pinned = false;
-    uint32_t pin_count = 0;
-    std::list<uint64_t>::iterator lru_it;
-    bool in_lru = false;
-  };
-
-  struct PinnedExpertHandle {
-    CuDevicePtr vram_ptr = 0;
-    size_t off_gate = 0;
-    size_t off_up = 0;
-    size_t off_down = 0;
-    DType gate_dtype = DType::F32;
-    DType up_dtype = DType::F32;
-    DType down_dtype = DType::F32;
+    size_t slot = 0;
+    uint64_t last_use = 0;
   };
 
   CudaMoeStreamer() = default;
@@ -130,19 +118,30 @@ class CudaMoeStreamer {
            static_cast<uint64_t>(expert);
   }
   void worker_loop();
-  void free_host_slot_locked(ExpertEntry& e);
-  void free_vram_slot_locked(ExpertEntry& e);
-  Status evict_one_ram_locked();
-  Status evict_one_vram_locked();
-  Status enforce_budgets_locked();
-  Status pin_and_ensure_vram(uint64_t eid, PinnedExpertHandle& out);
-  void unpin(uint64_t eid);
-
+  static constexpr uint64_t empty = UINT64_MAX;
+  struct DeviceSlot {
+    CuDevicePtr ptr = 0;
+    CuEvent consumed = nullptr;
+    uint64_t owner = empty;
+  };
+  struct HostSlot {
+    void* ptr = nullptr;
+    CuEvent dma_done = nullptr;
+    uint64_t owner = empty;
+  };
+  std::vector<DeviceSlot> device_;
+  std::vector<HostSlot> host_;
+  size_t next_host_ = 0;
+  uint64_t clock_ = 0;
+  float* logits_ = nullptr;
+  CuEvent router_done_ = nullptr;
+  Status resize_slots_locked(size_t devices, size_t hosts);
+  Status ensure_locked(uint64_t eid);
+  size_t take_host_locked();
   CudaBackend* backend_ = nullptr;
   MoeConfig moe_cfg_{};
   int32_t hidden_size_ = 0;
   int32_t num_layers_ = 0;
-  uint64_t vram_budget_bytes_ = 0;
   uint64_t ram_budget_bytes_ = 0;
   size_t max_expert_bytes_ = 0;
 
@@ -151,8 +150,6 @@ class CudaMoeStreamer {
 
   mutable std::mutex mu_;
   std::vector<ExpertEntry> entries_;
-  std::list<uint64_t> vram_lru_;  // front = MRU, back = LRU
-  std::list<uint64_t> ram_lru_;   // front = MRU, back = LRU
   uint64_t vram_used_ = 0;
   uint64_t ram_used_ = 0;
   uint64_t vram_hits_ = 0;

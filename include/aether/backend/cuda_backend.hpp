@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +22,10 @@
 namespace aether {
 
 class StandaloneEngramRuntime;
+
+struct CudaProjectionStats {
+  uint64_t b8, b32, b64, dp4a;
+};
 
 // Real CUDA Backend using the CUDA Driver API + PTX JIT (runs without nvcc/cudart).
 class CudaBackend final : public Backend {
@@ -75,6 +80,14 @@ class CudaBackend final : public Backend {
                              CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
   Status launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
                             CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
+  // DP4A quantizes activations. Enable only when approximate decode is acceptable.
+  CudaProjectionStats projection_stats() const {
+    return {b8_launches_, b32_launches_, b64_launches_, dp4a_launches_};
+  }
+  void enable_dp4a(bool enabled) { dp4a_ = enabled; }
+  Status launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtype, QuantFormat fmt,
+                           uint32_t type, bool gguf, CuDevicePtr x,
+                           uint32_t batch, uint32_t rows, uint32_t cols);
   Status launch_gemm_b8(CuDevicePtr d_out, CuDevicePtr d_w, DType w_dtype, QuantFormat qfmt,
                         uint32_t ggml_type, bool is_gguf_quant, CuDevicePtr d_x,
                         uint32_t batch, uint32_t out_dim, uint32_t in_dim);
@@ -111,6 +124,7 @@ class CudaBackend final : public Backend {
   Status launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z, CuDevicePtr d_w,
                                   uint32_t num_heads, uint32_t head_dim, double eps);
 
+  Status launch_shared_gate(CuDevicePtr dst, CuDevicePtr scalar, uint32_t n);
   Status launch_axpy(CuDevicePtr d_dst, CuDevicePtr d_src, float scale, uint32_t n);
   Status launch_engram_gate_dot(CuDevicePtr d_alpha_out, CuDevicePtr d_h_norm, CuDevicePtr d_k_norm,
                                 uint32_t n, float inv_sqrt_d, uint32_t use_sqrt_gate);
@@ -118,7 +132,7 @@ class CudaBackend final : public Backend {
                                  uint32_t n);
   Status launch_engram_shortconv_silu_add(CuDevicePtr d_x, CuDevicePtr d_gated, CuDevicePtr d_conv_in,
                                           CuDevicePtr d_conv_state, CuDevicePtr d_conv_w,
-                                          uint32_t dim, uint32_t kernel);
+                                          uint32_t dim, uint32_t kernel, uint32_t batch = 1);
 
  private:
   CudaBackend() = default;
@@ -128,6 +142,17 @@ class CudaBackend final : public Backend {
   CuContext ctx_ = nullptr;
   CuStream stream_ = nullptr;
   CuModule mod_ = nullptr;
+  Status launch_dp4a(CuDevicePtr out, CuDevicePtr w, uint32_t type, CuDevicePtr x,
+                     uint32_t rows, uint32_t cols);
+  Status load_projections();
+  std::mutex projection_mutex_;
+  std::atomic<uint64_t> b8_launches_{0}, b32_launches_{0}, b64_launches_{0}, dp4a_launches_{0};
+  bool dp4a_ = false;
+  CuDevicePtr packed_x_ = 0;
+  size_t packed_bytes_ = 0;
+  CuModule projection_mod_ = nullptr;
+  CuFunction pack_ = nullptr;
+  CuFunction projections_[3][3]{};  // AQ4, Q4_K, Q6_K by decode, b32, b64
   CuModule batch_mod_ = nullptr;
   CuModule hybrid_mod_ = nullptr;
   CuModule engram_mod_ = nullptr;
@@ -136,6 +161,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_rope_f32_ = nullptr;
   CuFunction fn_mv_f32_ = nullptr, fn_mv_bf16_ = nullptr, fn_mv_f16_ = nullptr;
   CuFunction fn_mv_aq8_ = nullptr, fn_mv_aq4_ = nullptr;
+  CuFunction fn_mv_q4k_unrolled_ = nullptr;
   CuFunction fn_mv_q4k_ = nullptr, fn_mv_q6k_ = nullptr;
   CuFunction fn_add_f32_ = nullptr, fn_bias_bf16_ = nullptr, fn_bias_f16_ = nullptr;
   CuFunction fn_swiglu_f32_ = nullptr;
@@ -150,6 +176,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_gemm_q4k_ = nullptr, fn_gemm_q6k_ = nullptr;
   CuFunction fn_rope_partial_ = nullptr, fn_split_q_gate_ = nullptr, fn_mul_sigmoid_ = nullptr;
   CuFunction fn_conv1d_silu_ = nullptr, fn_gated_delta_ = nullptr, fn_rmsnorm_silu_ = nullptr;
+  CuFunction fn_shared_gate_ = nullptr;
   CuFunction fn_axpy_f32_ = nullptr, fn_engram_gate_dot_ = nullptr;
   CuFunction fn_engram_scale_ptr_ = nullptr, fn_engram_shortconv_silu_add_ = nullptr;
 };
@@ -165,7 +192,8 @@ class CudaModelRunner {
       uint64_t ram_budget_bytes = 0);
   static Result<std::unique_ptr<CudaModelRunner>> create_from_gguf(
       CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
-      int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false);
+      int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false,
+      uint64_t ram_budget_bytes = 0);
   ~CudaModelRunner();
 
   CudaModelRunner(const CudaModelRunner&) = delete;
@@ -180,6 +208,7 @@ class CudaModelRunner {
       }
     }
   }
+  uint64_t prefill_batches() const { return prefill_batches_; }
   int32_t seq_len() const { return seq_len_; }
   int32_t max_seq_len() const { return max_seq_len_; }
   uint64_t allocated_vram_bytes() const {
@@ -207,7 +236,7 @@ class CudaModelRunner {
                           const std::atomic<bool>* cancel_flag = nullptr);
 
  private:
-  static constexpr int32_t kPrefillBatch = 8;
+  uint32_t prefill_batch_ = 8;
   CudaModelRunner() = default;
   struct GpuTensor {
     CuDevicePtr ptr = 0;
@@ -244,6 +273,7 @@ class CudaModelRunner {
                                   const QuantManifest* quant_manifest = nullptr);
   Result<GpuTensor> upload_gguf_tensor(const GgufFile& gguf, const std::string& name, bool required);
   Result<GpuTensor> upload_gguf_tensor_f32(const GgufFile& gguf, const std::string& name, bool required);
+  Status init_streamer(std::vector<LayerExpertSources> sources, uint64_t vram, uint64_t ram);
   Status allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg, int32_t max_seq_len,
                                   uint64_t vram_budget_bytes);
   Status forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t pos_h, int32_t pos_w,
@@ -282,6 +312,8 @@ class CudaModelRunner {
 
   GpuTensor embed_tokens_, final_norm_, lm_head_;
   bool tied_lm_head_ = false;
+  uint64_t prefill_batches_ = 0;
+  Status run_moe(int32_t l, const GpuLayer& gl, uint32_t batch);
   std::vector<GpuLayer> layers_;
 
   CuDevicePtr d_rope_cs_ = 0, d_mrope_cs_ = 0;

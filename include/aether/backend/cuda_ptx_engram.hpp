@@ -9,6 +9,39 @@ inline constexpr const char* kAetherCudaEngramPtx = R"ptx(
 .target sm_75
 .address_size 64
 
+// A null scalar initializes an empty shared branch to zero.
+.visible .entry shared_gate_f32(
+    .param .u64 dst, .param .u64 scalar, .param .u32 n
+) {
+    .reg .u64 %rd<4>;
+    .reg .u32 %r<4>;
+    .reg .f32 %f<3>;
+    .reg .pred %p;
+    ld.param.u64 %rd1, [dst];
+    ld.param.u64 %rd2, [scalar];
+    ld.param.u32 %r1, [n];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r2, %r2, 256, %r3;
+    setp.ge.u32 %p, %r2, %r1;
+    @%p ret;
+    mul.wide.u32 %rd3, %r2, 4;
+    add.u64 %rd1, %rd1, %rd3;
+    mov.f32 %f1, 0f00000000;
+    setp.eq.u64 %p, %rd2, 0;
+    @%p bra STORE_SHARED;
+    ld.global.f32 %f2, [%rd2];
+    mul.f32 %f2, %f2, 0fBFB8AA3B;
+    ex2.approx.f32 %f2, %f2;
+    add.f32 %f2, %f2, 0f3F800000;
+    rcp.approx.f32 %f2, %f2;
+    ld.global.f32 %f1, [%rd1];
+    mul.f32 %f1, %f1, %f2;
+STORE_SHARED:
+    st.global.f32 [%rd1], %f1;
+    ret;
+}
+
 // -----------------------------------------------------------------------------
 // axpy_f32(dst, src, scale, n): dst[i] += scale * src[i]
 // -----------------------------------------------------------------------------
@@ -195,10 +228,11 @@ L_ESC_DONE:
     .param .u64 p_state,
     .param .u64 p_w,
     .param .u32 p_dim,
-    .param .u32 p_k
+    .param .u32 p_k,
+    .param .u32 p_batch
 ) {
-    .reg .u64 %rd<19>;
-    .reg .u32 %r<10>;
+    .reg .u64 %rd<20>;
+    .reg .u32 %r<11>;
     .reg .f32 %f<15>;
     .reg .pred %p<4>;
 
@@ -216,6 +250,10 @@ L_ESC_DONE:
     setp.ge.u32 %p1, %r5, %r1;
     @%p1 bra L_ESC_ADD_DONE;
 
+    // Each thread owns one channel's persistent history across all rows.
+    ld.param.u32 %r10, [p_batch];
+    mul.wide.u32 %rd19, %r1, 4;
+L_ESC_ROW:
     sub.u32 %r6, %r2, 1;             // hist_len = k - 1
     cvt.u64.u32 %rd6, %r5;
     shl.b64 %rd7, %rd6, 2;
@@ -293,6 +331,12 @@ L_ESC_ADD_SILU:
     add.f32 %f14, %f14, %f11;
     st.global.f32 [%rd18], %f14;
 
+    add.u64 %rd1, %rd1, %rd19;
+    add.u64 %rd2, %rd2, %rd19;
+    add.u64 %rd3, %rd3, %rd19;
+    sub.u32 %r10, %r10, 1;
+    setp.ne.u32 %p1, %r10, 0;
+    @%p1 bra L_ESC_ROW;
 L_ESC_ADD_DONE:
     ret;
 }

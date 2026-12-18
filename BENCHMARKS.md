@@ -135,6 +135,34 @@ Clean-room CPU + CUDA PTX 7.5 JIT (`sm_120`) execution of `qwen35` hybrid GGUFs 
 | `Qwen3.5-4B-Q4_K_M.gguf` | `5` / `64` | `76.45` | `65.63` | `71.35` | `2,974,478,848` | `158.27` / `137.25` | **64 / 64 exact match** |
 | `Qwen3.5-4B-Q4_K_M.gguf` + `mmproj-Qwen3.5-4B-BF16.gguf` (`256x256` PNG -> `64` vision tokens) | `89` / `32` max (`--ctx 256`) | `78.96` | `1,127.55` *(ViT + prefill)* | `73.44` | `2,957,505,024` | `llama-mtmd-cli` output match | **Exact (`" red square"`)** |
 
+### v1.1 validation on RTX 5080 (sm_120), 2026-12-18
+
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_gpu_validation_1_1.ps1 -ModelPath <GGUF>` from the repository root. The Release build passed 69/69 enabled CTests in 10.67 s with zero skips. ProjectionProfile and ProjectionTiming are disabled microbenchmarks. The script saves logs and JSON under `benchmarks_out/gpu_1_1_*`.
+
+**Real Qwen3-1.7B-Q4_K_M.gguf** (1,282,439,136 B). Medians of three fresh processes per setting in rotating order, IDs 1 through 97, context 256, 32 greedy tokens, seed 42. All 12 runs returned identical generated IDs. The v1.0 table uses a different workload.
+
+| Requested setting | Prefill tok/s | Decode tok/s | Projection launches per process (b8 / b32 / b64 / DP4A) |
+| --- | ---: | ---: | ---: |
+| b8 default | 579.90 | 81.09 | 2352 / 0 / 0 / 0 |
+| b32 partial | 749.83 | 80.30 | 840 / 378 / 0 / 0 |
+| b64 partial | 900.73 | 80.43 | 280 / 126 / 196 / 0 |
+| b8 with opt-in DP4A | 518.58 | 62.93 | 2352 / 0 / 0 / 6304 |
+
+The validator reports `requested_mode` separately from `coverage`. Zero launches of the requested kernel means `unsupported`. A tiled run with b8 fallback is `partial`. Otherwise `dispatched` confirms the requested kernel ran. The b8 column counts batched projections of 2 to 8 tokens. DP4A counts successful dot launches across the process. For b64 the prompt includes a 32-token remainder before the final singleton, so large Q4_K projections still use b8 for part of the prompt.
+
+As a fallback check, Qwen3-1.7B-BF16.gguf issued 2,352 b8 launches and zero b32, b64 or DP4A launches per process. The validator marked all three optimized requests `unsupported` even when throughput increased.
+
+Against b8 on Q4_K_M, the b64 setting improved median prefill 55.3% with 0.8% lower median decode. The short run cannot resolve small differences. A separate `python scripts/compare_cuda_projections.py build/Release/aether-cli.exe <GGUF> --rounds 1` check found byte-identical final logits for b32 and b64 versus b8. M3 DP4A changed all 151,936 logits (maximum absolute difference 0.771494) and reduced median decode throughput 22.4%. Matching IDs on one prompt does not establish accuracy parity.
+
+**Synthetic CUDA fixtures** in ChunkedMoe and ChunkedEngram, eight copies of ID 5. Each row times one host call sequence. Serial runs first, then grouped after a continuation and KV reset on the same runner. Warm state and serial per-token logits affect timing.
+
+| Fixture | Serial tok/s | Grouped tok/s | Serial to grouped H2D uploads | H2D bytes | D2H evictions | VRAM hits / lookups |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One-slot MoE | 504.63 | 1,722.95 | 32 to 4 | 3,145,728 to 393,216 | 31 to 4 | 0/32 to 0/4 (both 0%) |
+| Dense + standalone Engram | 906.84 | 7,213.71 | N/A | N/A | N/A | N/A |
+
+MoE streamer counter deltas count logical expert uploads, without CUDA bus profiling. Lookups sum VRAM hits, RAM hits and backing misses (0+28+4 and 0+2+2). Grouping reduced requests without increasing the hit rate. These fixtures also checked 67-token chunking and continuation parity. No real MoE or trained Engram throughput was measured.
+
 ### 5. Standalone Engram (`arXiv:2601.07372`) & CUDA Dynamic MoE Expert Streaming (RTX 5080) `[MEASURED]`
 
 Verified on synthetic parity benchmarks on RTX 5080 (`sm_120`):

@@ -170,7 +170,7 @@ class StandaloneEngramRuntime {
   Status apply_layer_cpu(Backend& backend, int32_t layer_idx,
                          std::span<const int32_t> token_history, std::span<float> x_inout);
   Status apply_layer_cuda(CudaBackend& backend, int32_t layer_idx,
-                          std::span<const int32_t> token_history, CuDevicePtr d_x_inout);
+                          std::span<const int32_t> token_history, CuDevicePtr d_x_inout, uint32_t batch = 1);
 
   const EngramConfig& config() const { return cfg_; }
   const NgramHashMapping& mapping() const { return mapping_; }

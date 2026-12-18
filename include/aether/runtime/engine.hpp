@@ -118,6 +118,9 @@ class InferenceEngine {
   SchedulerTelemetry scheduler_telemetry() const {
     return scheduler_ ? scheduler_->telemetry() : SchedulerTelemetry{};
   }
+  CudaProjectionStats cuda_projection_stats() const {
+    return cuda_backend_ ? cuda_backend_->projection_stats() : CudaProjectionStats{};
+  }
   std::string active_device_name() const;
 
   Result<std::vector<float>> forward(std::span<const int32_t> prompt_tokens,

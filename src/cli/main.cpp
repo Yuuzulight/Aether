@@ -849,6 +849,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     const auto& r = gen_res.value();
+    const auto launches = engine.cuda_projection_stats();
     if (as_json) {
       std::cout << "{"
                 << "\"prompt_tokens\":[";
@@ -870,6 +871,9 @@ int main(int argc, char** argv) {
                 << ",\"decode_tok_per_sec\":" << r.decode_tok_per_sec
                 << ",\"mapped_model_bytes\":" << r.memory_stats.mapped_model_bytes
                 << ",\"ram_state_bytes\":" << r.memory_stats.ram_state_bytes
+                << ",\"cuda_projection_launches\":{\"b8\":" << launches.b8
+                << ",\"b32\":" << launches.b32 << ",\"b64\":" << launches.b64
+                << ",\"dp4a\":" << launches.dp4a << "}"
                 << ",\"vram_allocated_bytes\":" << r.memory_stats.vram_allocated_bytes
                 << ",\"nvme_backed_bytes\":" << r.memory_stats.nvme_backed_bytes
                 << ",\"speculative_drafted\":" << r.speculative_drafted

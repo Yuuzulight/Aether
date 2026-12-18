@@ -202,6 +202,8 @@ class AetherServerRuntime {
   getProps() { return this._requestJson('GET', '/props', null, 5000); }
   listModels() { return this._requestJson('GET', '/v1/models', null, 5000); }
   getTelemetry() { return this._requestJson('GET', '/aether/telemetry', null, 5000); }
+  getLoraAdapters() { return this._requestJson('GET', '/lora-adapters', null, 5000); }
+  setLoraAdapters(adapters) { return this._requestJson('POST', '/lora-adapters', adapters, 15000); }
   getMemory() { return this._requestJson('GET', '/aether/memory', null, 5000); }
   tokenize(text) { return this._requestJson('POST', '/tokenize', { content: text }, 15000); }
   unloadModel() { return this._requestJson('POST', '/aether/unload', {}, 15000); }
