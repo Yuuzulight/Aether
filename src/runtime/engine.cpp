@@ -245,16 +245,17 @@ Status InferenceEngine::register_loras(const std::vector<std::filesystem::path>&
     if (!st) return st;
     for (const auto& p : candidates[i].pairs()) {
       if (p.layer < 0) continue;
-      const bool attention = p.target <= Projection::O;
       bool present = true;
       if (cuda_runner_) {
         const auto& layer = cuda_runner_->layers_[p.layer];
-        present = attention ? !layer.is_delta_net : !layer.is_moe;
+        present = p.matches_layer(layer.is_delta_net, layer.is_moe, layer.shared_inter_size,
+                                  layer.shared_gate_scalar.ptr != 0);
       }
       if (hybrid_model_) {
         const auto& layer = hybrid_model_->layers_[p.layer];
-        present &= attention ? layer.attn_kind == LayerAttentionKind::GqaSoftmax
-                             : layer.ffn_kind == LayerFfnKind::DenseSwiGlu;
+        const auto& moe = layer.moe_ffn;
+        present &= p.matches_layer(bool(layer.qwen35_delta), layer.ffn_kind == LayerFfnKind::RoutedMoe,
+            moe.has_shared_expert ? moe.shared_expert.gate_proj.shape[0] : 0, moe.has_shared_expert_gate);
       }
       if (!present)
         return Status::err(ErrorCode::InvalidArgument, "LoRA projection absent from layer");
@@ -374,6 +375,8 @@ Result<GenerationResult> InferenceEngine::generate(
     return Status::err(ErrorCode::InvalidArgument, "max_new_tokens must be >= 0");
   }
 
+  if (prompt_tokens.size() > static_cast<size_t>(INT32_MAX - std::max(1, max_new_tokens)))
+    return Status::err(ErrorCode::BoundsError, "Prompt and generation exceed position range");
   const int32_t total_needed =
       static_cast<int32_t>(prompt_tokens.size()) + std::max(1, max_new_tokens);
   const bool is_hybrid_q35 = config_.is_qwen35_hybrid();
@@ -393,7 +396,7 @@ Result<GenerationResult> InferenceEngine::generate(
   } cache_guard{kv_tokens_};
 
   const bool can_reuse_cpu_state =
-      !use_cuda && !hybrid_model_ && cpu_kv_state_ && cpu_kv_state_->capacity() >= total_needed &&
+      !use_cuda && cpu_kv_state_ && cpu_kv_state_->capacity() >= total_needed &&
       cpu_kv_state_->kv_quant() == options_.kv_quant;
 
   // Keep the first prompt pinned across divergent turns. A shorter match is
@@ -406,8 +409,8 @@ Result<GenerationResult> InferenceEngine::generate(
       std::equal(kv_tokens_.begin(), kv_tokens_.end(), prompt_tokens.begin())) {
     lcp = static_cast<int32_t>(kv_tokens_.size());
   }
-  if (!hybrid_model_ && !is_hybrid_q35 && !engram_ && options_.enable_prefix_cache &&
-      !kv_tokens_.empty() && prompt_tokens.size() > 1) {
+  if (!is_hybrid_q35 && !engram_ && options_.enable_prefix_cache &&
+      hybrid_cuda_ == use_cuda && !kv_tokens_.empty() && prompt_tokens.size() > 1) {
     const int32_t cached_len =
         use_cuda ? cuda_runner_->seq_len() : (can_reuse_cpu_state ? cpu_kv_state_->seq_len() : 0);
     const size_t max_match = std::min<size_t>(
@@ -419,7 +422,6 @@ Result<GenerationResult> InferenceEngine::generate(
   }
 
   if (engram_) engram_->reset_state();
-  std::unique_ptr<SequenceState> hybrid_state;
   SequenceState* active_cpu_state = nullptr;
   if (use_cuda) {
     if (lcp && cache_hybrid) {
@@ -442,16 +444,10 @@ Result<GenerationResult> InferenceEngine::generate(
       memory_manager_.record_ram_state(cpu_kv_state_->total_byte_size());
     }
     active_cpu_state = cpu_kv_state_.get();
-  } else if (hybrid_model_) {
-    kv_tokens_.clear();
-    auto state_res = hybrid_model_->create_state(ctx_cap);
-    if (!state_res) return state_res.status();
-    hybrid_state = std::make_unique<SequenceState>(std::move(state_res.value()));
-    active_cpu_state = hybrid_state.get();
-    memory_manager_.record_ram_state(active_cpu_state->total_byte_size());
   } else {
-    if (!can_reuse_cpu_state) {
-      auto state_res = SequenceState::create_kv(config_, ctx_cap, options_.kv_quant);
+    if (!can_reuse_cpu_state || is_hybrid_q35) {
+      auto state_res = hybrid_model_ ? hybrid_model_->create_state(ctx_cap)
+                                     : SequenceState::create_kv(config_, ctx_cap, options_.kv_quant);
       if (!state_res) return state_res.status();
       cpu_kv_state_ = std::make_unique<SequenceState>(std::move(state_res.value()));
       memory_manager_.record_ram_state(cpu_kv_state_->total_byte_size());
@@ -497,6 +493,7 @@ Result<GenerationResult> InferenceEngine::generate(
     }
     if (st) {
       hybrid_cuda_ = use_cuda;
+      if (use_cuda) memory_manager_.record_vram_allocation(cuda_runner_->allocated_vram_bytes());
       hybrid_logits_ = logits;
       kv_tokens_ = res.prompt_tokens;
     }
@@ -519,7 +516,7 @@ Result<GenerationResult> InferenceEngine::generate(
       ctx_cap, use_cuda, active_cpu_state, sampling, on_token, cancel_flag, constraint);
   if (!out_res) return out_res.status();
 
-  if (!hybrid_model_ && !is_hybrid_q35 && !engram_ && options_.enable_prefix_cache) {
+  if (!is_hybrid_q35 && !engram_ && options_.enable_prefix_cache) {
     const int32_t final_len = use_cuda ? cuda_runner_->seq_len() : active_cpu_state->seq_len();
     std::vector<int32_t> full_hist = out_res.value().prompt_tokens;
     full_hist.insert(full_hist.end(), out_res.value().generated_tokens.begin(),
@@ -528,6 +525,7 @@ Result<GenerationResult> InferenceEngine::generate(
                                          static_cast<size_t>(std::max(0, final_len)));
     full_hist.resize(keep);
     kv_tokens_ = std::move(full_hist);
+    hybrid_cuda_ = use_cuda;
   } else if (!cache_hybrid) {
     kv_tokens_.clear();
   }

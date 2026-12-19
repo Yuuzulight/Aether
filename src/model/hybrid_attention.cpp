@@ -105,7 +105,8 @@ Status GatedDeltaNetBlock::forward(Backend& backend, const GatedDeltaNetWeights&
 
 Status Qwen35DeltaNetBlock::forward(Backend& backend, const Qwen35DeltaNetWeights& w,
                                     RecurrentDeltaLayerState& state, std::span<const float> x,
-                                    std::span<float> out, double rms_norm_eps) {
+                                    std::span<float> out, double rms_norm_eps,
+                                    std::span<const OutputLora> adapters, int layer) {
   const int32_t KH = w.num_k_heads;
   const int32_t VH = w.num_v_heads;
   const int32_t K = w.head_k_dim;
@@ -127,9 +128,13 @@ Status Qwen35DeltaNetBlock::forward(Backend& backend, const Qwen35DeltaNetWeight
   std::vector<float> attn_out(static_cast<size_t>(val_dim));
 
   Status st = eval_linear_weight(backend, qkv, w.qkv_proj, x);
+  if (st) for (const auto& a : adapters) a.apply(x, qkv, layer, Projection::Qkv);
   if (st) st = eval_linear_weight(backend, z, w.z_proj, x);
+  if (st) for (const auto& a : adapters) a.apply(x, z, layer, Projection::Z);
   if (st) st = eval_linear_weight(backend, alpha_raw, w.alpha_proj, x);
+  if (st) for (const auto& a : adapters) a.apply(x, alpha_raw, layer, Projection::Alpha);
   if (st) st = eval_linear_weight(backend, beta_raw, w.beta_proj, x);
+  if (st) for (const auto& a : adapters) a.apply(x, beta_raw, layer, Projection::Beta);
   if (!st) return st;
 
   // Depthwise causal Conv1D + SiLU activation across conv_dim channels
@@ -213,7 +218,9 @@ Status Qwen35DeltaNetBlock::forward(Backend& backend, const Qwen35DeltaNetWeight
     }
   }
 
-  return eval_linear_weight(backend, out, w.out_proj, attn_out);
+  st = eval_linear_weight(backend, out, w.out_proj, attn_out);
+  if (st) for (const auto& a : adapters) a.apply(attn_out, out, layer, Projection::SsmOut);
+  return st;
 }
 
 Status QwenSparseAttentionBlock::forward(Backend& backend, const QwenSparseAttentionWeights& w,

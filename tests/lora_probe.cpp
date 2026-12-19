@@ -105,7 +105,8 @@ int main(int argc, char** argv) {
     std::fill(scales.begin(), scales.end(), 0.f);
     if (!engine.set_lora_scales(scales) || !run()) return 10;
   }
-  if (cuda && (engine.decode_stats().captures != 1 || engine.decode_stats().launches != 3)) return 11;
+  // Each return to the base model must capture a fresh graph.
+  if (cuda && (engine.decode_stats().captures != 3 || engine.decode_stats().launches != 3)) return 11;
   if (cuda && !check_cuda_switches(engine, paths.size())) return 12;
   return 0;
 }

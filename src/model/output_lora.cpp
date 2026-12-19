@@ -67,6 +67,29 @@ Status OutputLora::load(const std::filesystem::path& path, const ModelConfig& cf
     if (st) st = add(p + "ffn_gate", l, Projection::Gate, h, f);
     if (st) st = add(p + "ffn_up", l, Projection::Up, h, f);
     if (st) st = add(p + "ffn_down", l, Projection::Down, f, h);
+    if (cfg.is_qwen35_hybrid()) {
+      const int64_t kh = cfg.ssm_group_count > 0 ? cfg.ssm_group_count : cfg.num_attention_heads;
+      const int64_t vh = cfg.ssm_time_step_rank > 0 ? cfg.ssm_time_step_rank : kh;
+      const int64_t dk = cfg.ssm_state_size > 0 ? cfg.ssm_state_size : 128;
+      const int64_t inner = cfg.ssm_inner_size > 0 ? cfg.ssm_inner_size : vh * dk;
+      if (st) st = add(p + "attn_qkv", l, Projection::Qkv, h, 2 * kh * dk + inner);
+      if (st) st = add(p + "attn_gate", l, Projection::Z, h, inner);
+      if (st) st = add(p + "ssm_alpha", l, Projection::Alpha, h, vh);
+      if (st) st = add(p + "ssm_beta", l, Projection::Beta, h, vh);
+      if (st) st = add(p + "ssm_out", l, Projection::SsmOut, inner, h);
+    }
+    if (cfg.is_moe()) {
+      // Shared width is layer-specific. Registration checks it against the base tensor.
+      auto shared = [&](std::string name, Projection target, bool down) {
+        const auto* t = gguf.find_tensor(p + name + (down ? ".weight.lora_a" : ".weight.lora_b"));
+        if (!t || t->dims.size() != 2) return Status::ok();
+        return add(p + name, l, target, down ? t->dims[0] : h, down ? h : t->dims[1]);
+      };
+      if (st) st = shared("ffn_gate_shexp", Projection::SharedGate, false);
+      if (st) st = shared("ffn_up_shexp", Projection::SharedUp, false);
+      if (st) st = shared("ffn_down_shexp", Projection::SharedDown, true);
+      if (st) st = add(p + "ffn_gate_inp_shexp", l, Projection::SharedScalar, h, 1);
+    }
   }
   if (!st) return st;
   if (pairs.size() * 2 != gguf.tensor_count())

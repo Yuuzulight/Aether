@@ -1,4 +1,4 @@
-#include "hybrid_cache.hpp"
+#include "lora_cache.hpp"
 #include <iostream>
 #include <cstdlib>
 #include "test_utils.hpp"
@@ -204,8 +204,8 @@ TEST(Qwen35HybridTest, MRopeAndPartialRopeMath) {
 }
 
 TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
-  const auto path = std::filesystem::temp_directory_path() / "aether_synth_qwen35.gguf";
-  std::filesystem::remove(path);
+  AdapterTemp tmp;
+  const auto path = tmp.dir / "qwen35.gguf";
 
   auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
     for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
@@ -372,6 +372,13 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
       EXPECT_EQ(gen.value().generated_tokens, cpu_gen.value().generated_tokens);
     }
     auto cb = aether::CudaBackend::create(0);
+    verify_adapters(path, tmp.dir, {
+        {"blk.0.attn_qkv", H, CONV_DIM}, {"blk.0.attn_gate", H, INNER},
+        {"blk.0.ssm_alpha", H, VH}, {"blk.0.ssm_beta", H, VH}, {"blk.0.ssm_out", INNER, H},
+        {"blk.0.ffn_gate", H, INTER}, {"blk.0.ffn_up", H, INTER}, {"blk.0.ffn_down", INTER, H},
+        {"blk.1.attn_q", H, 2 * QH * HD}, {"blk.1.attn_k", H, KVH * HD},
+        {"blk.1.attn_v", H, KVH * HD}, {"blk.1.attn_output", QH * HD, H},
+        {"output", H, V}}, true, cb.is_ok());
     if (cb.is_ok()) {
       aether::EngineOptions cuda_opts = cpu_opts;
       cuda_opts.device = aether::DeviceSelection::Cuda;

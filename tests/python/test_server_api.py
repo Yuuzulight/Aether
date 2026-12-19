@@ -33,7 +33,7 @@ def _find_cli() -> Path:
     pytest.skip("aether-cli binary not built")
 
 
-def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_heads=2) -> None:
+def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_heads=2, moe=False, pieces=()) -> None:
     model_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(7)
     vocab = 264
@@ -57,6 +57,14 @@ def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_head
     base_vocab["he"] = 259
     base_vocab["llo"] = 260
     base_vocab["hello"] = 261
+    # Script byte-level token transitions for live framing tests. Reuse the
+    # native byte ID for singletons and reserve new IDs for multi-byte pieces.
+    byte_symbols = dict(zip(bs, map(chr, cs)))
+    script = []
+    for piece in pieces:
+        symbol = "".join(byte_symbols[b] for b in piece)
+        script.append(base_vocab.setdefault(symbol, len(base_vocab)))
+    vocab = max(vocab, len(base_vocab))
 
     config = {
         "model_type": "qwen3",
@@ -101,7 +109,7 @@ def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_head
         "model.norm.weight": np.ones((hidden,), dtype=np.float32),
     }
 
-    if updates is not None or printable:
+    if updates is not None or printable or pieces:
         tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"].copy()
         config["tie_word_embeddings"] = False
         (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -110,6 +118,30 @@ def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_head
             tensors["lm_head.weight"][94:] = 0
         for name, delta in (updates or {}).items():
             tensors[name] += delta
+
+    if pieces:
+        # Zero attention and MLP so the last prompt newline and each following
+        # token select their successor through the residual and untied head.
+        for value in tensors.values():
+            if value.ndim == 2:
+                value.fill(0)
+        sequence = [base_vocab[byte_symbols[10]], *script, config["eos_token_id"]]
+        assert len(set(sequence)) == len(sequence) <= hidden + 1
+        for col, (current, following) in enumerate(zip(sequence, sequence[1:])):
+            tensors["model.embed_tokens.weight"][current, col] = 1
+            tensors["lm_head.weight"][following, col] = 1
+
+    if moe:
+        config.update(model_type="qwen3_moe", num_local_experts=2, num_experts_per_tok=1,
+                      moe_intermediate_size=inter)
+        (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        prefix = "model.layers.0.mlp."
+        tensors[prefix + "gate.weight"] = rng.normal(0, 0.1, (2, hidden)).astype("<f4")
+        for proj in ("gate_proj.weight", "up_proj.weight", "down_proj.weight"):
+            original = tensors.pop(prefix + proj)
+            tensors[prefix + "shared_expert." + proj] = original
+            for i in range(2):
+                tensors[prefix + f"experts.{i}." + proj] = original * 0.5
 
     header = {}
     offset = 0
@@ -129,6 +161,59 @@ def _write_mini_model(model_dir: Path, updates=None, *, printable=False, kv_head
         f.write(header_bytes)
         for c in raw_chunks:
             f.write(c)
+
+
+def _write_hybrid_gguf(model: Path) -> Path:
+    """Two tiny layers, a byte tokenizer and a printable output head."""
+    tokens = list(json.loads((model / "tokenizer.json").read_text())["model"]["vocab"])
+    tokens.extend(["<unused1>", "<unused2>"])
+    rng = np.random.default_rng(13)
+
+    def string(s):
+        raw = s.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    props = {"block_count": 2, "embedding_length": 16, "feed_forward_length": 32,
+             "attention.head_count": 2, "attention.head_count_kv": 1,
+             "attention.key_length": 8, "rope.dimension_count": 4, "full_attention_interval": 2,
+             "ssm.conv_kernel": 4, "ssm.state_size": 8, "ssm.group_count": 2,
+             "ssm.time_step_rank": 4, "ssm.inner_size": 32}
+    meta = string("general.architecture") + struct.pack("<I", 8) + string("qwen35")
+    meta += string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(tokens))
+    meta += b"".join(map(string, tokens))
+    for key, value in props.items():
+        meta += string("qwen35." + key) + struct.pack("<II", 4, value)
+    shapes = {"token_embd": (264, 16), "output": (264, 16), "output_norm": (16,),
+              "blk.0.attn_qkv": (64, 16), "blk.0.attn_gate": (32, 16),
+              "blk.0.ssm_alpha": (4, 16), "blk.0.ssm_beta": (4, 16),
+              "blk.0.ssm_conv1d": (64, 4), "blk.0.ssm_norm": (8,), "blk.0.ssm_out": (16, 32),
+              "blk.0.ssm_a": (4,), "blk.0.ssm_dt.bias": (4,),
+              "blk.1.attn_q": (32, 16), "blk.1.attn_k": (8, 16), "blk.1.attn_v": (8, 16),
+              "blk.1.attn_output": (16, 16)}
+    for layer in (0, 1):
+        for name, shape in {"attn_norm": (16,), "post_attention_norm": (16,),
+                            "ffn_gate": (32, 16), "ffn_up": (32, 16), "ffn_down": (16, 32)}.items():
+            shapes[f"blk.{layer}.{name}"] = shape
+    header = b"GGUF" + struct.pack("<IQQ", 3, len(shapes), len(props) + 2) + meta
+    data = bytearray()
+    for name, shape in shapes.items():
+        weights = rng.normal(0, 0.1, shape).astype("<f4")
+        if name == "output":
+            weights[94:] = 0
+        if name.endswith("norm"):
+            weights[:] = 1
+        if name.endswith("ssm_a"):
+            weights[:] = -0.2
+        else:
+            if not name.endswith(".bias"):
+                name += ".weight"
+        header += string(name) + struct.pack("<I", len(shape))
+        header += struct.pack("<" + "Q" * len(shape) + "IQ", *shape[::-1], 0, len(data))
+        data.extend(weights.tobytes())
+        data.extend(bytes(-len(data) % 32))
+    path = model / "hybrid.gguf"
+    path.write_bytes(header + bytes(-len(header) % 32) + data)
+    return path
 
 
 def _http_json(url: str, method: str = "GET", body=None, headers=None):
@@ -156,6 +241,67 @@ def _wait_ready(base_url: str, proc: subprocess.Popen, timeout: float = 15.0) ->
     raise TimeoutError("Timed out waiting for Aether server")
 
 
+def _stop_server(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        raise
+
+
+def _strict_sse(url, body, headers):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={**headers, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as response:
+        assert response.headers.get_content_type() == "text/event-stream"
+        frames = response.read().split(b"\n\n")
+    assert frames[-2:] == [b"data: [DONE]", b""]
+    events = []
+    for frame in frames[:-2]:
+        assert frame.startswith(b"data: ") and b"\n" not in frame
+        events.append(json.loads(frame[6:].decode("utf-8", errors="strict")))
+    assert events[0]["choices"][0]["delta"] == {"role": "assistant"}
+    assert all(e["choices"][0]["finish_reason"] is None for e in events[:-1])
+    assert events[-1]["choices"][0]["delta"] == {}
+    return events
+
+
+@pytest.mark.parametrize("pieces,limit,stops,content,reasoning,finish", [
+    ([b"A\xe2", b"\x82", b"\xac"], 2, [], "A\ufffd", "", "length"),
+    ([b"B\xf0\x9f"], 4, [], "B\ufffd", "", "stop"),
+    ([b"A\xe2", b"\x82", b"\xac"], 4, [], "A\u20ac", "", "stop"),
+    ([b"left<th", b"ink>secret</th", b"ink>right"], 5,
+     ["<think>X", "</think>Y"], "leftright", "secret", "stop"),
+    ([b"before<think>hidden</think>after"], 1, [], "beforeafter", "hidden", "length"),
+    ([b"<th", b"ink>private<", b"/think>okST", b"OPmore"], 6,
+     ["<think>other", "</think>other", "STOP"], "ok", "private", "stop"),
+    ([b"<think>hidden</thi", b"nk>public"], 3, ["</think>"], "", "hidden", "stop"),
+])
+def test_sse_bytes_and_reasoning(tmp_path, pieces, limit, stops, content, reasoning, finish):
+    model = tmp_path / "scripted"
+    _write_mini_model(model, pieces=pieces)
+    port = _pick_free_port()
+    base = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen([str(_find_cli()), "serve", "--model", str(model), "--device", "cpu",
+                             "--host", "127.0.0.1", "--ctx", "128", "--port", str(port)])
+    try:
+        _wait_ready(base, proc)
+        url = base + "/v1/chat/completions"
+        body = {"messages": [{"role": "user", "content": "hello"}],
+                "temperature": 0, "max_tokens": limit, "stop": stops}
+        events = _strict_sse(url, dict(body, stream=True), {})
+        assert events[-1]["choices"][0]["finish_reason"] == finish
+        deltas = [event["choices"][0]["delta"] for event in events]
+        _, plain = _http_json(url, "POST", body)
+        for field, expected in (("content", content), ("reasoning_content", reasoning)):
+            assert "".join(d.get(field, "") for d in deltas) == expected
+            assert plain["choices"][0]["message"].get(field, "") == expected
+    finally:
+        _stop_server(proc)
+
+
 def test_refuses_non_loopback_without_api_key(tmp_path: Path):
     cli = _find_cli()
     port = _pick_free_port()
@@ -175,7 +321,7 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
     m1 = models_root / "mini-qwen"
     m2 = models_root / "mini-qwen-2"
     _write_mini_model(m1)
-    _write_mini_model(m2)
+    _write_mini_model(m2, printable=True)
 
     port = _pick_free_port()
     api_key = "test-secret-key-123"
@@ -189,7 +335,7 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
             "--port", str(port),
             "--api-key", api_key,
             "--device", "cpu",
-            "--ctx", "128",
+            "--ctx", "512",  # Includes the serialized tool schema.
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -209,7 +355,7 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
 
         # /props (including model_path for Mana adoption), /lora-adapters, /v1/models, /tokenize
         _, props = _http_json(f"{base}/props", headers=auth)
-        assert props["default_generation_settings"]["n_ctx"] == 128
+        assert props["default_generation_settings"]["n_ctx"] == 512
         assert "mini-qwen" in props["model_path"]
         assert props["vision_loaded"] is False
 
@@ -452,19 +598,55 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         )
         assert rel["status"] == "loaded"
         assert rel["model"] == "mini-qwen-2"
+
+        # This engine has a smaller context than the startup model. Derive
+        # the exact remaining space from the formatted, tokenized chat.
+        url = base + "/v1/chat/completions"
+        turn = {"messages": [{"role": "user", "content": "hello"}], "temperature": 0}
+        _, probe = _http_json(url, "POST", dict(turn, max_tokens=1), auth)
+        remaining = 64 - probe["usage"]["prompt_tokens"]
+        assert remaining > 1
+        for alias in ("max_tokens", "max_completion_tokens"):
+            for stream in (False, True):
+                body = dict(turn, stream=stream)
+                for count in (remaining + 1, 1_000_000_000, 2**31 - 1, 2**63 - 1):
+                    with pytest.raises(urllib.error.HTTPError) as err:
+                        _http_json(url, "POST", {**body, alias: count}, auth)
+                    assert err.value.code == 400
+                    assert err.value.headers.get_content_type() == "application/json"
+                    assert json.load(err.value)["error"]["type"] == "invalid_request_error"
+                exact = {**body, alias: remaining}
+                if stream:
+                    tail = _strict_sse(url, exact, auth)[-1]
+                else:
+                    _, tail = _http_json(url, "POST", exact, auth)
+                assert tail["usage"]["total_tokens"] == 64
+                assert tail["timings"]["cache_n"] > 0
+        _, default = _http_json(url, "POST", turn, auth)
+        assert default["usage"]["total_tokens"] == 64
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _http_json(url, "POST", dict(turn, max_tokens=1, max_completion_tokens=1), auth)
+        assert err.value.code == 400
+        for extra in (remaining, remaining + 1):
+            full = {"messages": [{"role": "user", "content": "hello" + "!" * extra}]}
+            with pytest.raises(urllib.error.HTTPError) as err:
+                _http_json(url, "POST", dict(full, stream=True, max_tokens=1), auth)
+            assert err.value.code == 400
+            assert "Prompt fills" in json.load(err.value)["error"]["message"]
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _stop_server(proc)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"] if os.getenv("AETHER_TEST_CUDA") == "1" else ["cpu"])
-@pytest.mark.parametrize("target,cols,rows", [("output", 16, 264), ("blk.0.ffn_down", 32, 16)])
+@pytest.mark.parametrize("target,cols,rows", [
+    ("output", 16, 264), ("blk.0.ffn_down", 32, 16),
+    ("blk.0.ssm_out", 32, 16), ("blk.0.ffn_down_shexp", 32, 16),
+])
 def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int, rows: int):
     model = tmp_path / "mini-qwen"
-    _write_mini_model(model, printable=True)
+    _write_mini_model(model, printable=True, moe=target.endswith("_shexp"))
+    if target.endswith("ssm_out"):
+        model = _write_hybrid_gguf(model)
     adapter = tmp_path / "layer.gguf"
     second = tmp_path / "second.gguf"
 
@@ -492,7 +674,7 @@ def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int,
         base = f"http://127.0.0.1:{port}"
         _wait_ready(base, proc)
         client = Path(__file__).resolve().parents[2] / "integrations/mana/native_lora_client.js"
-        subprocess.run(["node", str(client), str(port)], check=True, timeout=30)
+        subprocess.run(["node", str(client), str(port), target], check=True, timeout=30)
         auth = {"Authorization": "Bearer local-test"}
         if device == "cuda":
             def usage():
@@ -515,5 +697,4 @@ def test_native_lora_client(tmp_path: Path, device: str, target: str, cols: int,
                 urllib.request.urlopen(req, timeout=5)
             assert exc.value.code == 400
     finally:
-        proc.terminate()
-        proc.wait(timeout=10)
+        _stop_server(proc)

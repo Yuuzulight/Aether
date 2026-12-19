@@ -62,7 +62,8 @@ Result<std::vector<RoutedExpert>> MoeRouter::route(Backend& backend, const Tenso
 
 Status MoeLayer::forward(Backend& backend, int32_t layer_index, const MoeConfig& cfg,
                          const MoeLayerWeights& weights, std::span<const float> x,
-                         std::span<float> out, ExpertScheduler* scheduler) {
+                         std::span<float> out, ExpertScheduler* scheduler,
+                         std::span<const OutputLora> adapters) {
   if (out.size() != x.size()) {
     return Status::err(ErrorCode::BoundsError, "MoeLayer input/output hidden_size mismatch");
   }
@@ -104,18 +105,22 @@ Status MoeLayer::forward(Backend& backend, int32_t layer_index, const MoeConfig&
   }
 
   if (weights.has_shared_expert) {
-    const size_t s_inter = static_cast<size_t>(cfg.shared_intermediate_size);
+    const size_t s_inter = static_cast<size_t>(weights.shared_expert.gate_proj.shape[0]);
     std::vector<float> sg(s_inter), su(s_inter), ss(s_inter), so(out.size());
     Status st = backend.matvec(sg, weights.shared_expert.gate_proj, x);
+    if (st) for (const auto& a : adapters) a.apply(x, sg, layer_index, Projection::SharedGate);
     if (st) st = backend.matvec(su, weights.shared_expert.up_proj, x);
+    if (st) for (const auto& a : adapters) a.apply(x, su, layer_index, Projection::SharedUp);
     if (st) st = backend.swiglu(ss, sg, su);
     if (st) st = backend.matvec(so, weights.shared_expert.down_proj, ss);
+    if (st) for (const auto& a : adapters) a.apply(ss, so, layer_index, Projection::SharedDown);
     if (!st) return st;
 
     float scale = 1.0f;
     if (weights.has_shared_expert_gate) {
       float gate_val[1] = {0.0f};
       st = backend.matvec(gate_val, weights.shared_expert_gate, x);
+      if (st) for (const auto& a : adapters) a.apply(x, gate_val, layer_index, Projection::SharedScalar);
       if (!st) return st;
       scale = 1.0f / (1.0f + std::exp(-gate_val[0]));
     }

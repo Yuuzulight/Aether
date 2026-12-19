@@ -1,4 +1,5 @@
 #pragma once
+#include "aether/model/output_lora.hpp"
 
 #include <cstdint>
 #include <span>
@@ -53,7 +54,8 @@ class Qwen35DeltaNetBlock {
  public:
   static Status forward(Backend& backend, const Qwen35DeltaNetWeights& w,
                         RecurrentDeltaLayerState& state, std::span<const float> x,
-                        std::span<float> out, double rms_norm_eps = 1e-6);
+                        std::span<float> out, double rms_norm_eps = 1e-6,
+                        std::span<const OutputLora> adapters = {}, int layer = -1);
 };
 
 // Qwen Sparse Attention (QSA) block: top-k indexer scoring + local window + causal GQA over selected tokens.
