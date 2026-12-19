@@ -576,8 +576,24 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         }
         url = f"{base}/v1/chat/completions"
         named = {"type": "function", "function": {"name": "ping"}}
-        for mode in ("required", named):
-            request = dict(required_body, tool_choice=mode)
+        implicit = {"type": "function", "function": {"name": "ping", "parameters": {
+            "properties": {"n": {"type": "boolean"}}, "required": ["n"],
+            "additionalProperties": False}}}
+        other = {"type": "function", "function": {"name": "pong", "parameters": {
+            "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}}
+        for stream in (False, True):
+            for invalid in ({"tools": [implicit, other]},
+                            {"messages": [{"content": "missing"}]},
+                            {"messages": [{"role": 1, "content": "number"}]},
+                            {"messages": [{"role": "developer", "content": "unknown"}]}):
+                with pytest.raises(urllib.error.HTTPError) as err:
+                    _http_json(url, "POST", dict(required_body, stream=stream, **invalid), auth)
+                assert err.value.code == 400
+                assert err.value.headers.get_content_type() == "application/json"
+                assert json.load(err.value)["error"]["type"] == "invalid_request_error"
+        for mode, tools in (("required", required_body["tools"]), ("required", [implicit]),
+                            (named, [implicit, other])):
+            request = dict(required_body, tool_choice=mode, tools=tools)
             _, response = _http_json(url, "POST", request, auth)
             assert response["choices"][0]["finish_reason"] == "tool_calls"
             fn = response["choices"][0]["message"]["tool_calls"][0]["function"]
@@ -764,5 +780,33 @@ def test_function_tools_loopback(tmp_path, pieces, count):
                     _http_json(url, "POST", dict(body, **bad))
                 assert err.value.code == 400
                 assert json.load(err.value)["error"]["type"] == "invalid_request_error"
+    finally:
+        _stop_server(proc)
+
+
+def test_json_response_preserves_split_tool_tags(tmp_path):
+    pieces = [b'{"text":"<tool_', b'call>literal</tool_', b'call><think>ok</think>"}']
+    model = tmp_path / "literal"
+    _write_mini_model(model, pieces=pieces)
+    port = _pick_free_port()
+    base = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen([str(_find_cli()), "serve", "--model", str(model), "--device", "cpu",
+                             "--host", "127.0.0.1", "--ctx", "512", "--port", str(port)])
+    try:
+        _wait_ready(base, proc)
+        url = base + "/v1/chat/completions"
+        schema = {"type": "object", "properties": {"text": {"type": "string"}},
+                  "required": ["text"], "additionalProperties": False}
+        for fmt in ({"type": "json_object"},
+                    {"type": "json_schema", "json_schema": {"name": "literal", "schema": schema}}):
+            body = {"messages": [{"role": "user", "content": "hello"}],
+                    "response_format": fmt, "temperature": 0, "max_tokens": 8}
+            _, plain = _http_json(url, "POST", body)
+            events = _strict_sse(url, dict(body, stream=True), {})
+            deltas = [event["choices"][0]["delta"] for event in events]
+            message = plain["choices"][0]["message"]
+            assert not any("tool_calls" in part for part in [message, *deltas])
+            assert message["content"] == b"".join(pieces).decode()
+            assert "".join(d.get("content", "") for d in deltas) == message["content"]
     finally:
         _stop_server(proc)

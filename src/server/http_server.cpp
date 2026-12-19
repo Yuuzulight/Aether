@@ -194,6 +194,7 @@ bool valid_name(const std::string& name) {
 }
 
 struct ToolPolicy {
+  bool json_response = false;
   std::map<std::string, const JsonValue*> functions;
   bool required = false;
   std::string forced;
@@ -360,6 +361,12 @@ class AssistantStream {
   void feed(std::string_view bytes, bool final, Emit emit, Call call) {
     buffer_.append(bytes);
     std::string_view rest(buffer_);
+    // Structured responses are opaque JSON, including literal chat markers in strings.
+    if (policy_ && policy_->json_response) {
+      emit(consume_utf8(rest, final), false);
+      buffer_.erase(0, buffer_.size() - rest.size());
+      return;
+    }
     constexpr std::string_view open = "<tool_call>", close = "</tool_call>";
     while (!rest.empty()) {
       if (in_call_) {
@@ -1309,6 +1316,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       }
     }
 
+    policy.json_response = json_mode;
     if (policy.required && json_mode) return reject("Conflicting response_format and tool_choice");
     std::lock_guard<std::mutex> lk(engine_mu_);
     if (!engine_ || !engine_->has_tokenizer()) {
@@ -1338,14 +1346,20 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       active_constraint = std::move(cres.value());
     } else if (policy.required) {
       std::vector<std::string> allowed_names;
-      std::string matched_params_json = "{\"type\":\"object\"}";
+      // The decoder supports one arguments schema per envelope. Never broaden
+      // distinct contracts to an unconstrained object when the name is undecided.
+      std::string matched_params_json;
       for (const auto& [name, fn] : policy.functions) {
         if (!policy.allows(name)) continue;
+        JsonObject schema;
+        if (auto* params = fn->get("parameters")) schema = params->as_object();
+        schema.try_emplace("type", JsonValue{std::string("object")});
+        auto normalized = serialize_json_compact(JsonValue{std::move(schema)});
+        if (!allowed_names.empty() && normalized != matched_params_json)
+          return reject("Distinct required tool schemas need a named tool_choice");
+        matched_params_json = std::move(normalized);
         allowed_names.push_back(name);
-        if (auto* params = fn->get("parameters"); params && params->get("type"))
-          matched_params_json = serialize_json_compact(*params);
       }
-      if (allowed_names.size() > 1) matched_params_json = "{\"type\":\"object\"}";
       if (!allowed_names.empty()) {
         std::ostringstream ss;
         ss << "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"enum\":[";
@@ -1384,8 +1398,9 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     ToolHistory history;
     for (const auto& m : msgs_v->as_array()) {
       if (!m.is_object()) return reject("Invalid message");
-      const auto* rv = m.get("role");
-      const std::string role = (rv && rv->is_string()) ? rv->as_string() : "user";
+      const auto role = field(m, "role");
+      if (role != "system" && role != "user" && role != "assistant" && role != "tool")
+        return reject("Expected message role system, user, assistant or tool");
       auto cres = extract_message_text_multimodal(m, vision_, use_vit_embeds, &attached_visions);
       if (!cres) {
         send_json_error(sock, 400, "Bad Request", "invalid_request_error", cres.status().message);
