@@ -167,7 +167,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_mv_f32_ = nullptr, fn_mv_bf16_ = nullptr, fn_mv_f16_ = nullptr;
   CuFunction fn_mv_aq8_ = nullptr, fn_mv_aq4_ = nullptr, fn_mv_aq2_ = nullptr;
   CuFunction fn_mv_q4k_unrolled_ = nullptr;
-  CuFunction fn_mv_q4k_ = nullptr, fn_mv_q6k_ = nullptr;
+  CuFunction fn_mv_q4k_ = nullptr, fn_mv_q5k_ = nullptr, fn_mv_q6k_ = nullptr;
   CuFunction fn_add_f32_ = nullptr, fn_bias_bf16_ = nullptr, fn_bias_f16_ = nullptr;
   CuFunction fn_swiglu_f32_ = nullptr;
   CuFunction fn_emb_f32_ = nullptr, fn_emb_bf16_ = nullptr, fn_emb_f16_ = nullptr;

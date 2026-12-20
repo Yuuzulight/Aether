@@ -80,7 +80,8 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   backend->mod_ = mod_res.value();
 
   const auto batch_ptx = std::string(kAetherCudaBatchPtx) + q4k_decode_ptx() + q4k_decode_ptx(true)
-                       + q4k_decode_ptx(false, false) + q4k_decode_ptx(true, false);
+                       + q4k_decode_ptx(false, false) + q4k_decode_ptx(true, false)
+                       + q4k_decode_ptx(false, false, true);
   auto batch_res = drv.load_ptx(batch_ptx.c_str());
   if (!batch_res) return batch_res.status();
   backend->batch_mod_ = batch_res.value();
@@ -143,6 +144,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_batch_fn(backend->fn_mv_q4k_unrolled_, "matvec_q4k_unrolled");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_scalar_, "matvec_q4k_unrolled_scalar");
   if (st) st = load_batch_fn(backend->fn_group_q4k_scalar_, "group_q4k_scalar");
+  if (st) st = load_batch_fn(backend->fn_mv_q5k_, "matvec_q5k_scalar");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_, "matvec_gguf_q4_k");
   if (st) st = load_batch_fn(backend->fn_mv_q6k_, "matvec_gguf_q6_k");
   if (st) st = load_batch_fn(backend->fn_rope_batch_, "rope_batch_f32");
@@ -263,7 +265,7 @@ Status CudaBackend::launch_matvec_quant(CuDevicePtr d_out, CuDevicePtr d_w, bool
 Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
                                        CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim) {
   CuFunction fn = nullptr;
-  if (in_dim == 0 || in_dim % (ggml_type == 12 || ggml_type == 14 ? 256 : 32))
+  if (in_dim == 0 || in_dim % (ggml_type >= 12 && ggml_type <= 14 ? 256 : 32))
     return Status::err(ErrorCode::InvalidArgument, "Incomplete GGUF block");
   if (dp4a_ && projection_index(ggml_type) >= 0 && in_dim >= 128)
     return launch_dp4a(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
@@ -279,7 +281,10 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
     else if (!(d_w & 15) && vector_q4k_header(in_dim)) fn = fn_mv_q4k_unrolled_;
     else fn = fn_mv_q4k_scalar_;
   }
-  else if (ggml_type == 14) fn = fn_mv_q6k_;
+  else if (ggml_type == 13) {
+    if (d_w & 3) return Status::err(ErrorCode::InvalidArgument, "Q5_K requires 4-byte alignment");
+    fn = fn_mv_q5k_;
+  } else if (ggml_type == 14) fn = fn_mv_q6k_;
   else return Status::err(ErrorCode::Unimplemented, "Unsupported GGUF CUDA weight type");
   void* params[] = {&d_out, &d_w, &d_x, &out_dim, &in_dim};
   return CudaDriver::instance().launch_kernel(
@@ -365,7 +370,7 @@ Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtyp
     // Count successful batched launches only. A singleton uses matvec.
     if (b == 64) ++b64_launches_;
     else if (b == 32) ++b32_launches_;
-    else if (b > 1) ++b8_launches_;
+    else if (b > 1 && !(gguf && type == 13)) ++b8_launches_;
     batch -= b;
     out += size_t(b) * rows * sizeof(float);
     x += size_t(b) * cols * sizeof(float);
@@ -379,6 +384,16 @@ Status CudaBackend::launch_gemm_b8(CuDevicePtr d_out, CuDevicePtr d_w, DType w_d
                                    uint32_t in_dim) {
   if (batch == 0 || batch > 8) {
     return Status::err(ErrorCode::InvalidArgument, "GEMM b8 batch must be in 1..8");
+  }
+  if (is_gguf_quant && ggml_type == 13) {
+    // Reuse the packed decode kernel for each prefill token.
+    for (uint32_t i = 0; i < batch; ++i) {
+      auto st = launch_matvec_gguf(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
+      if (!st) return st;
+      d_out += size_t(out_dim) * sizeof(float);
+      d_x += size_t(in_dim) * sizeof(float);
+    }
+    return Status::ok();
   }
   if (batch == 1) {
     if (is_gguf_quant) return launch_matvec_gguf(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
@@ -933,6 +948,7 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
       is_gguf_quant = true;
       break;
     case static_cast<uint32_t>(GgmlType::Q4_K):
+    case static_cast<uint32_t>(GgmlType::Q5_K):
     case static_cast<uint32_t>(GgmlType::Q6_K):
       dtype = DType::U8;
       qfmt = QuantFormat::None;
@@ -943,7 +959,6 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
     case static_cast<uint32_t>(GgmlType::Q5_1):
     case static_cast<uint32_t>(GgmlType::Q2_K):
     case static_cast<uint32_t>(GgmlType::Q3_K):
-    case static_cast<uint32_t>(GgmlType::Q5_K):
     case static_cast<uint32_t>(GgmlType::IQ4_NL):
     case static_cast<uint32_t>(GgmlType::IQ4_XS): {
       const int64_t eff_rows = (info->dims.size() >= 2) ? rows : 1;
@@ -1532,6 +1547,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
               if (!info->dims.empty() && info->dims[0] % 32 == 0) break;
               return Status::err(ErrorCode::InvalidArgument, "Invalid shared expert block");
             case GgmlType::Q4_K:
+            case GgmlType::Q5_K:
             case GgmlType::Q6_K:
               if (!info->dims.empty() && info->dims[0] % 256 == 0) break;
               return Status::err(ErrorCode::InvalidArgument, "Invalid shared expert K block");

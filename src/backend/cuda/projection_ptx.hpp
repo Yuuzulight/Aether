@@ -7,9 +7,10 @@ namespace aether {
 // Vector headers need 16-byte alignment, scalar headers need four. Keep scales
 // local here: per-subblock shuffles slowed both Qwen3 models. Lanes reuse four
 // packed bytes across eight FMAs, in the same order as matvec_gguf_q4_k.
-inline std::string q4k_decode_ptx(bool grouped = false, bool vector_header = true) {
+inline std::string q4k_decode_ptx(bool grouped = false, bool vector_header = true, bool q5 = false) {
+  const int stride = q5 ? 176 : 144;
   std::ostringstream p;
-  p << "\n.visible .entry " << (grouped ? "group_q4k" : "matvec_q4k_unrolled")
+  p << "\n.visible .entry " << (q5 ? "matvec_q5k" : grouped ? "group_q4k" : "matvec_q4k_unrolled")
     << (vector_header ? "" : "_scalar") << R"((
   .param .u64 dst, .param .u64 weights, .param .u64 src,
   .param .u32 rows, .param .u32 cols)";
@@ -17,7 +18,7 @@ inline std::string q4k_decode_ptx(bool grouped = false, bool vector_header = tru
   .param .u64 dst2, .param .u64 weights2, .param .u32 rows2,
   .param .u64 dst3, .param .u64 weights3)";
   p << R"() {
-  .reg .u32 tid,lane,row,n,blocks,warp,scales,mins,high,sc,mn,q,tmp,dm,packed<4>;
+  .reg .u32 tid,lane,row,n,blocks,warp,scales,mins,high,sc,mn,q,tmp,dm,qh,packed<4>;
   .reg .u64 w,x,y,off,ptr;
   .reg .b16 hd,hm;
   .reg .f32 d,m,a,v,s,b,f,act<8>;
@@ -39,7 +40,7 @@ SELECTED:
 )";
   p << R"(
   setp.ge.u32 done,row,n; @done ret;
-  mul.lo.u32 tmp,blocks,144; mul.wide.u32 off,row,tmp; add.u64 w,w,off;
+  mul.lo.u32 tmp,blocks,)" << stride << R"(; mul.wide.u32 off,row,tmp; add.u64 w,w,off;
   mul.wide.u32 off,lane,4; add.u64 x,x,off;
   cvt.u64.u32 off,lane; add.u64 ptr,w,off;
   mov.f32 a,0f00000000;
@@ -56,8 +57,10 @@ BLOCK:
   p << R"(
   cvt.f32.f16 d,hd; cvt.f32.f16 m,hm;
 )";
+  // Q5_K adds one high bit per subblock in each lane before the nibbles.
+  if (q5) p << "  ld.global.u8 qh,[ptr+16];\n";
   for (int i = 0; i < 4; ++i)
-    p << "  ld.global.u8 packed" << i << ",[ptr+" << 16 + i * 32 << "];\n";
+    p << "  ld.global.u8 packed" << i << ",[ptr+" << (stride - 128) + i * 32 << "];\n";
   for (int i = 0; i < 8; ++i)
     p << "  ld.global.f32 act" << i << ",[x+" << i * 128 << "];\n";
   for (int i = 0; i < 8; ++i) {
@@ -69,13 +72,15 @@ BLOCK:
   shr.u32 high,high,4; and.b32 high,high,0x0f0f0f0f; or.b32 mins,mins,high;
 )";
     p << "  bfe.u32 sc,scales," << i % 4 * 8 << ",6; bfe.u32 mn,mins," << i % 4 * 8 << ",6;\n"
-      << "  bfe.u32 q,packed" << i / 2 << "," << i % 2 * 4 << ",4;\n"
-      << "  cvt.rn.f32.u32 s,sc; mul.rn.f32 s,s,d; cvt.rn.f32.u32 b,mn; mul.rn.f32 b,b,m;\n"
+      << "  bfe.u32 q,packed" << i / 2 << "," << i % 2 * 4 << ",4;\n";
+    if (q5)
+      p << "  bfe.u32 tmp,qh," << i << ",1; mad.lo.u32 q,tmp,16,q;\n";
+    p << "  cvt.rn.f32.u32 s,sc; mul.rn.f32 s,s,d; cvt.rn.f32.u32 b,mn; mul.rn.f32 b,b,m;\n"
       << "  cvt.rn.f32.u32 f,q; mul.rn.f32 f,f,s; sub.rn.f32 f,f,b;\n"
       << "  fma.rn.f32 a,f,act" << i << ",a;\n";
   }
   p << R"(
-  add.u64 w,w,144; add.u64 ptr,ptr,144; add.u64 x,x,1024;
+  add.u64 w,w,)" << stride << "; add.u64 ptr,ptr," << stride << R"(; add.u64 x,x,1024;
   sub.u32 blocks,blocks,1; setp.ne.u32 done,blocks,0; @done bra BLOCK;
 )";
   for (int d = 16; d; d /= 2)

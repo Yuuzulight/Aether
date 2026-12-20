@@ -34,9 +34,11 @@ bool valid_projection(const TensorView& v, uint32_t type, int32_t rows, int32_t 
         row_bytes = size_t(cols / 32) * (type == uint32_t(GgmlType::Q4_0) ? 18 : 34);
         break;
       case GgmlType::Q4_K:
+      case GgmlType::Q5_K:
       case GgmlType::Q6_K:
         if (cols % 256) return false;
-        row_bytes = size_t(cols / 256) * (type == uint32_t(GgmlType::Q4_K) ? 144 : 210);
+        row_bytes = size_t(cols / 256) * (type == uint32_t(GgmlType::Q4_K) ? 144 :
+                                          type == uint32_t(GgmlType::Q5_K) ? 176 : 210);
         break;
       default: return false;
     }
@@ -56,6 +58,13 @@ void pack_expert_bytes(const TensorView& gate, const TensorView& up, const Tenso
 Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create_from_gguf(
     CudaBackend& backend, MoeConfig cfg, int32_t h, int32_t layers,
     const GgufFile& gguf, uint64_t vram, uint64_t ram) {
+  auto sources = load_gguf_experts(gguf, cfg, h, layers);
+  if (!sources) return sources.status();
+  return create(backend, cfg, h, std::move(sources.value()), vram, ram);
+}
+
+Result<std::vector<LayerExpertSources>> load_gguf_experts(
+    const GgufFile& gguf, const MoeConfig& cfg, int32_t h, int32_t layers) {
   const int m = cfg.moe_intermediate_size, n = cfg.num_routed_experts;
   if (layers <= 0 || h <= 0 || m <= 0 || n <= 0 || size_t(layers) > gguf.tensor_count())
     return Status::err(ErrorCode::InvalidArgument, "Invalid GGUF MoE dimensions");
@@ -116,7 +125,7 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create_from_gguf(
     if (st) st = split("ffn_down_exps.weight", h, m, &ExpertSourceSpec::down_proj, &ExpertTypes::down);
     if (!st) return st;
   }
-  return create(backend, cfg, h, std::move(sources), vram, ram);
+  return sources;
 }
 
 Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(

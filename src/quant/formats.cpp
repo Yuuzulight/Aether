@@ -698,6 +698,21 @@ Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
                      "GGUF block dequant unsupported for ggml_type=" + std::to_string(ggml_type));
 }
 
+Status q5k_to_aq2(std::span<const std::byte> src, std::span<std::byte> dst) {
+  if (src.size() % 176 || dst.size() != src.size() / 176 * 96)
+    return Status::err(ErrorCode::BoundsError, "Invalid Q5_K to AQ2 block sizes");
+  float block[256];
+  while (!src.empty()) {
+    auto st = gguf_dequantize_row(13, src.first(176), block);
+    if (!st) return st;
+    st = quantize_row(QuantFormat::AQ2_0, block, dst.first(96));
+    if (!st) return st;
+    src = src.subspan(176);
+    dst = dst.subspan(96);
+  }
+  return Status::ok();
+}
+
 Status matvec_gguf_cpu(std::span<float> out, std::span<const std::byte> raw_weights,
                        uint32_t ggml_type, int64_t rows, int64_t cols,
                        std::span<const float> x, ThreadPool* pool) {
