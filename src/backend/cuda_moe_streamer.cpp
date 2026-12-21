@@ -2,9 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <span>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <span>
 
 #include "aether/backend/cuda_backend.hpp"
 
@@ -64,7 +65,11 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create_from_gguf(
     const GgufFile& gguf, uint64_t vram, uint64_t ram) {
   auto sources = load_gguf_experts(gguf, cfg, h, layers);
   if (!sources) return sources.status();
-  return create(backend, cfg, h, std::move(sources.value()), vram, ram);
+  auto result = create(backend, cfg, h, std::move(sources.value()), vram, ram);
+  const char* stage = std::getenv("AETHER_MOE_PREAD");
+  if (result && stage && std::strcmp(stage, "1") == 0)
+    result.value()->mapped_source_ = gguf.positional_reader();
+  return result;
 }
 
 Result<std::vector<LayerExpertSources>> load_gguf_experts(
@@ -148,6 +153,8 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(
   streamer->moe_cfg_ = moe_cfg;
   streamer->hidden_size_ = hidden_size;
   streamer->previous_routes_.resize(layer_sources.size());
+  const char* reuse = std::getenv("AETHER_MOE_REUSE_RANK");
+  streamer->reuse_cache_ = reuse && std::strcmp(reuse, "1") == 0;
   streamer->num_layers_ = static_cast<int32_t>(layer_sources.size());
 
   auto s_res = drv.create_stream();
@@ -295,28 +302,39 @@ size_t CudaMoeStreamer::take_host_locked() {
   return i;
 }
 
-Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative) {
+MoePrefillWindow CudaMoeStreamer::begin_prefill() const {
+  if (!reuse_cache_) return {};
+  std::lock_guard<std::mutex> lock(mu_);
+  return {true, clock_};
+}
+
+Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t uses,
+                                      MoePrefillWindow window) {
   auto& e = entries_[eid];
   if (!e.packed_bytes) return Status::err(ErrorCode::InvalidArgument, "Missing expert");
-  if (!speculative) e.last_use = ++clock_;
+  if (!speculative) {
+    e.last_use = ++clock_;
+    if (window.active) {
+      e.reuse_rank = moe_reuse_rank(clock_, uses, device_.size());
+    }
+  }
   if (e.tier == MemoryTier::GpuVram) return Status::ok();
 
   auto& drv = CudaDriver::instance();
-  size_t index = device_.size();
+  MoeVictimScan victim{device_.size()};
   for (size_t i = 0; i < device_.size(); ++i) {
     const auto id = device_[i].owner;
     if (id == empty) {
-      index = i;
+      victim.index = i;
       break;
     }
     if (speculative && (entries_[id].layer == active_layer_ ||
                         !drv.event_ready(device_[i].consumed) ||
                         !drv.event_ready(device_[i].ready))) continue;
-    if (index == device_.size() || entries_[id].last_use < entries_[device_[index].owner].last_use)
-      index = i;
+    const auto& resident = entries_[id];
+    victim.consider(i, window.victim_key(resident.last_use, resident.reuse_rank));
   }
-
-
+  const size_t index = victim.index;
   if (index == device_.size()) return Status::ok();
   auto& slot = device_[index];
   // Same-stream DMA is ordered. Only CPU writes into the ring need a host fence.
@@ -335,8 +353,16 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative) {
   if (!cached) {
     Status st = speculative ? Status::ok() : drv.event_synchronize(host.dma_done);
     if (!st) return st;
-    pack_expert_bytes(e.source.gate_proj, e.source.up_proj, e.source.down_proj, e.off_gate, e.off_up, e.off_down,
-                      static_cast<std::byte*>(host.ptr));
+    auto* dst = static_cast<std::byte*>(host.ptr);
+    const auto read = [&](const TensorView& view, size_t off) {
+      return mapped_source_.read(view.data, {dst + off, view.byte_size});
+    };
+    const bool staged = mapped_source_.available() && read(e.source.gate_proj, e.off_gate) &&
+                        read(e.source.up_proj, e.off_up) && read(e.source.down_proj, e.off_down);
+    if (!staged) {
+      pack_expert_bytes(e.source.gate_proj, e.source.up_proj, e.source.down_proj,
+                        e.off_gate, e.off_up, e.off_down, dst);
+    }
     bytes_read_backing_ += e.packed_bytes;
     ++nvme_misses_;
   } else {
@@ -407,6 +433,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative) {
   slot.predicted = speculative;
   if (speculative) {
     e.last_use = ++clock_;
+    e.reuse_rank = e.last_use;
     ++counters_.prefetch_submitted;
   }
   return Status::ok();
@@ -522,7 +549,10 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
                                       const SharedExpertGpu* shared_expert,
                                       ExpertScheduler* scheduler, uint32_t router_type, uint32_t batch,
                                       VerificationStats* verification, uint32_t cap,
-                                      std::vector<int32_t>* predictions) {
+                                      std::vector<int32_t>* predictions, bool replay_tiles,
+                                      MoePrefillWindow window) {
+  if (verification) replay_tiles = false;
+  if (!reuse_cache_ || verification) window = {};
   if (!batch || batch > 64) return Status::err(ErrorCode::InvalidArgument, "Invalid MoE batch");
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
@@ -557,6 +587,8 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   std::vector<double> mass(E_tot);
   std::vector<std::vector<Assignment>> groups(E_tot);
   std::vector<int32_t> order;
+  MoeTiles tiles(replay_tiles ? (batch + moe_tile_rows - 1) / moe_tile_rows : 0);
+  size_t scratch = 0;
   std::vector<ExpertAccessRecord> recs;
   for (uint32_t row = 0; row < batch; ++row) {
     std::span<float> logits(logits_ + row * E_tot, E_tot);
@@ -600,7 +632,8 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     for (const auto& r : routed) {
       auto& group = groups[r.expert_id];
       if (group.empty()) order.push_back(r.expert_id);
-      group.push_back({row, r.weight, routes.size()});
+      if (replay_tiles) record_moe_tile(tiles, group, row, r.expert_id);
+      group.push_back({row, r.weight, replay_tiles ? scratch++ : routes.size()});
       if (verification) {
         routes.push_back(r.expert_id);
         mass[r.expert_id] += r.weight;
@@ -609,6 +642,13 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     }
   }
 
+  if (replay_tiles) {
+    // Prefer current hits. Prefetch may change residency before demand locks the slot.
+    std::lock_guard<std::mutex> lock(mu_);
+    std::stable_partition(order.begin(), order.end(), [&](int id) {
+      return entries_[flat_id(layer_idx, id)].tier == MemoryTier::GpuVram;
+    });
+  }
   // Freeze residency through the last read. Consume hits before any miss can evict them.
   std::unique_lock<std::mutex> snapshot(mu_, std::defer_lock);
   if (verification) {
@@ -655,7 +695,7 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     std::lock_guard<std::mutex> lock(mu_);
     const auto first = flat_id(layer_idx, order.front());
     if (entries_[first].tier == MemoryTier::GpuVram) ++vram_hits_;
-    st = ensure_locked(first);
+    st = ensure_locked(first, false, 1, window);
     if (!st) return st;
   }
 
@@ -722,7 +762,7 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     auto& pe = entries_[eid];
     if ((verification || batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
     const auto before = h2d_transfers_;
-    st = ensure_locked(eid);
+    st = ensure_locked(eid, false, verification ? 1 : groups[expert].size(), window);
     if (!st) return st;
     if (verification && before != h2d_transfers_) {
       ++verification->h2d;
@@ -748,7 +788,8 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       const auto result = d_exp_out_buf + r.index * stride;
       if (st) st = matvec(result, w_down, pe.source.down_proj.dtype,
                           pe.source.types.down, d_swi_buf, H, INTER);
-      if (st && !verification) st = backend_->launch_axpy(d_out + r.row * stride, d_exp_out_buf, r.weight, H);
+      if (st && !verification && !replay_tiles)
+        st = backend_->launch_axpy(d_out + r.row * stride, d_exp_out_buf, r.weight, H);
       if (!st) break;
     }
     Status fence = drv.event_record(slot.consumed, backend_->stream());
@@ -756,6 +797,14 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       drv.stream_synchronize(backend_->stream());
       return fence;
     }
+    if (!st) return st;
+  }
+  if (replay_tiles) {
+    replay_moe_tiles(groups, tiles, [&](const auto& r) {
+      st = backend_->launch_axpy(d_out + r.row * stride, d_exp_out_buf + r.index * stride,
+                                 r.weight, H);
+      return static_cast<bool>(st);
+    });
     if (!st) return st;
   }
   if (verification) {

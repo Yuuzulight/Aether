@@ -1130,6 +1130,9 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
     if (std::strcmp(batch, "32") == 0) prefill_batch_ = 32;
     if (std::strcmp(batch, "64") == 0) prefill_batch_ = 64;
   }
+  if (is_moe_ && is_qwen35_hybrid_) {
+    prefill_batch_ = moe_prefill_rows(std::getenv("AETHER_MOE_PREFILL_ROWS"));
+  }
   const size_t B = prefill_batch_;
   // Dense layers process the entire chunk. Routed and shared experts reuse one row.
   size_t inter_elements = 1;
@@ -2170,7 +2173,7 @@ Status CudaModelRunner::apply_lora(int layer, Projection target, CuDevicePtr x, 
 }
 
 Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
-                                VerificationStats* verification, uint32_t cap) {
+                                VerificationStats* verification, uint32_t cap, MoePrefillWindow window) {
   auto packed_type = [](const GpuTensor& w) -> uint32_t {
     if (w.is_gguf_quant) return w.ggml_type;
     if (w.qfmt == QuantFormat::AQ4_0) return uint32_t(GgmlType::Q4_0);
@@ -2215,7 +2218,8 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
   auto st = moe_streamer_->forward_layer(
       l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
       d_swi_, d_exp_out_, d_router_logits_, shared_ptr, verification ? nullptr : expert_scheduler_,
-      packed_type(gl.router_gate), batch, verification, cap, &predictions);
+      packed_type(gl.router_gate), batch, verification, cap, &predictions,
+      !verification && batch > moe_tile_rows && is_qwen35_hybrid_, window);
   if (!st || next == l) return st;
 
   // Queue after consumption fences are recorded. Before this layer runs,
@@ -2247,7 +2251,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
                                               std::span<float> logits_out, bool compute_logits,
                                               const std::atomic<bool>* cancel_flag,
                                               std::vector<std::vector<float>>* rows,
-                                              VerificationStats* verification, uint32_t cap) {
+                                              VerificationStats* verification, uint32_t cap, MoePrefillWindow window) {
   const uint32_t batch = static_cast<uint32_t>(tokens.size());
   if (batch == 0 || batch > static_cast<uint32_t>(prefill_batch_)) {
     return Status::err(ErrorCode::InvalidArgument, "Invalid CUDA prefill batch size");
@@ -2332,8 +2336,16 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       }
       return Status::ok();
     }
-    return backend_->launch_projection(
-        dst, w.ptr, w.dtype, w.qfmt, w.ggml_type, w.is_gguf_quant, x_ptr, batch, out_d, in_d);
+    // Preserve the original projection reduction order across wider MoE windows.
+    const auto tile = is_moe_ && is_qwen35_hybrid_ ? moe_tile_rows : batch;
+    for (uint32_t row = 0; row < batch; row += tile) {
+      auto status = backend_->launch_projection(
+          dst + size_t(row) * sizeof(float) * out_d, w.ptr, w.dtype, w.qfmt, w.ggml_type,
+          w.is_gguf_quant, x_ptr + size_t(row) * sizeof(float) * in_d,
+          std::min(tile, batch - row), out_d, in_d);
+      if (!status) return status;
+    }
+    return Status::ok();
   };
 
   if (engram_) {
@@ -2441,7 +2453,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
 
     if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, batch, H, cfg_.rms_norm_eps);
     if (gl.is_moe && moe_streamer_) {
-      if (st) st = run_moe(l, gl, batch, verification, cap);
+      if (st) st = run_moe(l, gl, batch, verification, cap, window);
     } else {
       if (st) st = launch_gemm(d_gate_, gl.gate_proj, d_xb_, INTER, H);
       if (st && lora_) st = apply_lora(l, Projection::Gate, d_xb_, d_gate_, H, INTER, batch);
@@ -2482,12 +2494,13 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
   if (tokens.size() == 1) {
     return forward_token(tokens[0], seq_len_, final_logits_out, cancel_flag);
   }
+  const auto window = moe_streamer_ ? moe_streamer_->begin_prefill() : MoePrefillWindow{};
   size_t offset = 0;
   while (offset < tokens.size()) {
     const size_t chunk = std::min(static_cast<size_t>(prefill_batch_), tokens.size() - offset);
     const bool is_last = (offset + chunk == tokens.size());
     Status st = forward_prefill_batch(tokens.subspan(offset, chunk), seq_len_,
-                                      final_logits_out, is_last, cancel_flag);
+                                      final_logits_out, is_last, cancel_flag, nullptr, nullptr, 0, window);
     if (!st) return st;
     offset += chunk;
   }
