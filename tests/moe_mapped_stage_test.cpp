@@ -1,0 +1,48 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "aether/format/mmap_file.hpp"
+
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <utility>
+
+int main() {
+  namespace fs = std::filesystem;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto dir = fs::temp_directory_path() / ("aether-stage-" + std::to_string(stamp));
+  assert(fs::create_directory(dir));
+  const auto path = dir / "weights";
+  std::array<std::byte, 8193> bytes{};
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = std::byte(i % 251);
+  {
+    std::ofstream file(path, std::ios::binary);
+    assert(file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+  }
+  {
+    auto file = aether::MmapFile::open(path);
+    assert(file);
+    auto reader = file.value().positional_reader();
+    auto moved = std::move(file.value());
+    std::array<std::byte, 4097> out{};
+    assert(!file.value().positional_reader().available());
+    assert(!reader.read(moved.data() + 4097, out));
+    assert(!reader.read(bytes.data(), out));
+#ifdef __linux__
+    assert(reader.available());
+    for (size_t offset : {4096u, 9u}) {
+      assert(reader.read(moved.data() + offset, out));
+      assert(!std::memcmp(out.data(), bytes.data() + offset, out.size()));
+    }
+#else
+    assert(!reader.available());
+    assert(!reader.read(moved.data(), out));
+#endif
+    assert(!std::memcmp(moved.data(), bytes.data(), bytes.size()));
+  }
+  assert(fs::remove(path));
+  assert(fs::remove(dir));
+}

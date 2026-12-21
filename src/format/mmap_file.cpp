@@ -1,5 +1,7 @@
 #include "aether/format/mmap_file.hpp"
 
+#include <cerrno>
+#include <cstdint>
 #include <limits>
 #include <utility>
 
@@ -151,6 +153,38 @@ Result<MmapFile> MmapFile::open(const std::filesystem::path& path) {
   out.data_ = static_cast<const std::byte*>(view);
   out.size_ = static_cast<size_t>(st.st_size);
   return out;
+#endif
+}
+
+MmapFile::Reader MmapFile::positional_reader() const {
+  Reader reader;
+#if defined(__linux__)
+  reader.fd_ = fd_;
+  reader.data_ = data_;
+  reader.size_ = size_;
+#endif
+  return reader;
+}
+
+bool MmapFile::Reader::read(const std::byte* src, std::span<std::byte> dst) const {
+#if defined(__linux__)
+  const auto begin = reinterpret_cast<std::uintptr_t>(data_);
+  const auto pos = reinterpret_cast<std::uintptr_t>(src);
+  if (fd_ < 0 || !data_ || pos < begin || pos - begin > size_) return false;
+  size_t offset = pos - begin;
+  if (dst.size() > size_ - offset) return false;
+  while (!dst.empty()) {
+    const auto n = ::pread(fd_, dst.data(), dst.size(), static_cast<off_t>(offset));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    offset += static_cast<size_t>(n);
+    dst = dst.subspan(static_cast<size_t>(n));
+  }
+  return true;
+#else
+  (void)src;
+  (void)dst;
+  return false;
 #endif
 }
 

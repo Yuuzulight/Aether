@@ -159,6 +159,12 @@ include(CPack)
 
 if(AETHER_BUILD_TESTS)
   enable_testing()
+  foreach(test_name IN ITEMS moe_tiles_test moe_prefill_scope_test moe_mapped_stage_test)
+    add_executable(${test_name} tests/${test_name}.cpp)
+    target_link_libraries(${test_name} PRIVATE aether_core)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+  endforeach()
+
   if(AETHER_GTEST_SOURCE_DIR AND EXISTS "${AETHER_GTEST_SOURCE_DIR}/CMakeLists.txt")
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
     add_subdirectory("${AETHER_GTEST_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/googletest-local" EXCLUDE_FROM_ALL)

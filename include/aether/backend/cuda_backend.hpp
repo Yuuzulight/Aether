@@ -341,7 +341,8 @@ class CudaModelRunner {
                                std::span<float> logits_out, bool compute_logits,
                                const std::atomic<bool>* cancel_flag,
                                std::vector<std::vector<float>>* rows = nullptr,
-                               VerificationStats* verification = nullptr, uint32_t cap = 0);
+                               VerificationStats* verification = nullptr, uint32_t cap = 0,
+                               MoePrefillWindow window = {});
   void release_all();
 
   CudaBackend* backend_ = nullptr;
@@ -369,7 +370,8 @@ class CudaModelRunner {
   bool tied_lm_head_ = false;
   uint64_t prefill_batches_ = 0;
   Status run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
-                 VerificationStats* verification = nullptr, uint32_t cap = 0);
+                 VerificationStats* verification = nullptr, uint32_t cap = 0,
+                 MoePrefillWindow window = {});
   std::vector<GpuLayer> layers_;
 
   CuDevicePtr d_rope_cs_ = 0, d_mrope_cs_ = 0;

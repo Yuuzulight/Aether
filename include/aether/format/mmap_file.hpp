@@ -23,6 +23,21 @@ class MmapFile {
   static Result<MmapFile> open(const std::filesystem::path& path);
 
   const std::byte* data() const { return data_; }
+  // Borrows the same backing storage as span(). Moving the owning mapping
+  // preserves this view. Closing it invalidates both views.
+  class Reader {
+   public:
+    bool available() const { return fd_ >= 0; }
+    // On failure the caller must overwrite the entire destination.
+    bool read(const std::byte* src, std::span<std::byte> dst) const;
+
+   private:
+    friend class MmapFile;
+    const std::byte* data_ = nullptr;
+    size_t size_ = 0;
+    int fd_ = -1;
+  };
+  Reader positional_reader() const;
   size_t size() const { return size_; }
   std::span<const std::byte> span() const { return {data_, size_}; }
   const std::filesystem::path& path() const { return path_; }

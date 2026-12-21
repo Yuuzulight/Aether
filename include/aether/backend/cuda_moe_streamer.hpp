@@ -16,7 +16,9 @@
 
 #include "aether/backend/cuda_driver.hpp"
 #include "aether/backend/device.hpp"
+#include "aether/backend/moe_tiles.hpp"
 #include "aether/core/dtype.hpp"
+#include "aether/format/mmap_file.hpp"
 #include "aether/core/status.hpp"
 #include "aether/core/tensor.hpp"
 #include "aether/model/moe.hpp"
@@ -117,13 +119,15 @@ class CudaMoeStreamer {
   Status synchronize_prefetch();
   Status resize_budget(uint64_t new_vram_budget_bytes, uint64_t new_ram_budget_bytes);
 
+  MoePrefillWindow begin_prefill() const;
   Status forward_layer(int32_t layer_idx, CuDevicePtr d_router_gate, DType router_dtype,
                        CuDevicePtr d_x, CuDevicePtr d_out, CuDevicePtr d_gate_buf,
                        CuDevicePtr d_up_buf, CuDevicePtr d_swi_buf, CuDevicePtr d_exp_out_buf,
                        CuDevicePtr d_router_logits_buf, const SharedExpertGpu* shared_expert,
                        ExpertScheduler* scheduler, uint32_t router_type = 0, uint32_t batch = 1,
                        VerificationStats* verification = nullptr, uint32_t cap = 0,
-                       std::vector<int32_t>* predictions = nullptr);
+                       std::vector<int32_t>* predictions = nullptr,
+                       bool replay_tiles = false, MoePrefillWindow window = {});
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;
@@ -141,6 +145,7 @@ class CudaMoeStreamer {
     MemoryTier tier = MemoryTier::NvmeStorage;
     size_t slot = 0;
     uint64_t last_use = 0;
+    uint64_t reuse_rank = 0;
   };
 
   CudaMoeStreamer() = default;
@@ -169,7 +174,10 @@ class CudaMoeStreamer {
   float* logits_ = nullptr;
   CuEvent router_done_ = nullptr;
   Status resize_slots_locked(size_t devices, size_t hosts);
-  Status ensure_locked(uint64_t eid, bool speculative = false);
+  MmapFile::Reader mapped_source_;  // Same lifetime as the borrowed expert views.
+  bool reuse_cache_ = false;
+  Status ensure_locked(uint64_t eid, bool speculative = false, size_t uses = 1,
+                       MoePrefillWindow window = {});
   size_t take_host_locked();
   CudaBackend* backend_ = nullptr;
   MoeConfig moe_cfg_{};

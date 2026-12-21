@@ -82,6 +82,7 @@ class GgufFile {
   uint32_t version() const { return version_; }
   uint32_t alignment() const { return alignment_; }
   uint64_t data_offset() const { return data_offset_; }
+  MmapFile::Reader positional_reader() const { return mmap_.positional_reader(); }
   size_t file_size() const { return mmap_.size(); }
   size_t kv_count() const { return metadata_.size(); }
   size_t tensor_count() const { return tensors_.size(); }
