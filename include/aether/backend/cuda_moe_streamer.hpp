@@ -44,6 +44,10 @@ struct LayerExpertSources {
   std::vector<ExpertSourceSpec> experts;
 };
 
+// Host-only views borrow the GGUF mapping. No CUDA context or weight expansion required.
+Result<std::vector<LayerExpertSources>> load_gguf_experts(
+    const GgufFile& gguf, const MoeConfig& cfg, int32_t hidden, int32_t layers);
+
 struct SharedExpertGpu {
   std::function<Status(Projection, CuDevicePtr, CuDevicePtr, uint32_t, uint32_t)> adapt;
   CuDevicePtr gate_ptr = 0;
