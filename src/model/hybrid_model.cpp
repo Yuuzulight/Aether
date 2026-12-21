@@ -494,8 +494,28 @@ Result<HybridTransformerModel> HybridTransformerModel::load_qwen35_gguf(const Mo
 
       auto qkv_w = load_gguf_linear_2d(gguf, p + "attn_qkv.weight", conv_dim, cfg.hidden_size);
       auto z_w = load_gguf_linear_2d(gguf, p + "attn_gate.weight", inner, cfg.hidden_size);
-      auto a_w = load_gguf_linear_2d(gguf, p + "ssm_alpha.weight", vh, cfg.hidden_size);
-      auto b_w = load_gguf_linear_2d(gguf, p + "ssm_beta.weight", vh, cfg.hidden_size);
+      const auto ba = p + "ssm_ba.weight";
+      if (gguf.find_tensor(ba)) {
+        auto rows = split_ssm_ba(gguf, ba, kh, vh, cfg.hidden_size);
+        if (!rows) return rows.status();
+        dw.fused_rows = std::make_shared<std::vector<std::byte>>(std::move(rows.value()));
+        auto w = load_gguf_linear_2d(gguf, ba, 2LL * vh, cfg.hidden_size);
+        if (!w) return w.status();
+        auto& beta = dw.beta_proj;
+        beta = w.value();
+        beta.rows = beta.view.shape[0] = vh;
+        beta.view.byte_size /= 2;
+        beta.view.data = dw.fused_rows->data();
+        dw.alpha_proj = beta;
+        dw.alpha_proj.view.data = dw.fused_rows->data() + beta.view.byte_size;
+      } else {
+        auto a = load_gguf_linear_2d(gguf, p + "ssm_alpha.weight", vh, cfg.hidden_size);
+        auto b = load_gguf_linear_2d(gguf, p + "ssm_beta.weight", vh, cfg.hidden_size);
+        if (!a) return a.status();
+        if (!b) return b.status();
+        dw.alpha_proj = a.value();
+        dw.beta_proj = b.value();
+      }
       auto out_w = load_gguf_linear_2d(gguf, p + "ssm_out.weight", cfg.hidden_size, inner);
       auto conv_w = gguf.tensor_view(p + "ssm_conv1d.weight");
       auto ssm_a = load_gguf_required_1d(gguf, p + "ssm_a", vh);
@@ -503,8 +523,6 @@ Result<HybridTransformerModel> HybridTransformerModel::load_qwen35_gguf(const Mo
       auto sn = load_gguf_required_1d(gguf, p + "ssm_norm.weight", dv);
       if (!qkv_w) return qkv_w.status();
       if (!z_w) return z_w.status();
-      if (!a_w) return a_w.status();
-      if (!b_w) return b_w.status();
       if (!out_w) return out_w.status();
       if (!conv_w) return conv_w.status();
       if (conv_w.value().shape.size() != 2 || conv_w.value().shape[0] != conv_dim ||
@@ -516,8 +534,6 @@ Result<HybridTransformerModel> HybridTransformerModel::load_qwen35_gguf(const Mo
       if (!sn) return sn.status();
       dw.qkv_proj = qkv_w.value();
       dw.z_proj = z_w.value();
-      dw.alpha_proj = a_w.value();
-      dw.beta_proj = b_w.value();
       dw.out_proj = out_w.value();
       dw.conv1d_weight = conv_w.value();
       dw.ssm_a = ssm_a.value();

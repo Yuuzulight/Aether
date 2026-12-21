@@ -8,6 +8,26 @@
 
 namespace aether {
 
+Result<std::vector<std::byte>> split_ssm_ba(const GgufFile& file, const std::string& name,
+                                            int kh, int vh, int hidden) {
+  if (kh <= 0 || vh <= 0 || vh % kh)
+    return Status::err(ErrorCode::BoundsError, "Invalid fused SSM groups");
+  auto w = load_gguf_linear_2d(file, name, 2LL * vh, hidden);
+  if (!w) return w.status();
+  auto raw = file.tensor_bytes(name);
+  if (!raw) return raw.status();
+  const auto src = raw.value();
+  if (src.empty() || src.size() % (2 * size_t(vh)))
+    return Status::err(ErrorCode::BoundsError, "Incomplete fused SSM rows");
+  const size_t group = src.size() / (2 * size_t(kh));
+  std::vector<std::byte> rows(src.size());
+  for (size_t k = 0; k < size_t(kh); ++k) {
+    std::copy_n(src.data() + 2 * k * group, group, rows.data() + k * group);
+    std::copy_n(src.data() + (2 * k + 1) * group, group, rows.data() + (kh + k) * group);
+  }
+  return rows;
+}
+
 namespace {
 
 void l2_normalize(std::span<float> v, float eps = 1e-6f) {
@@ -177,8 +197,8 @@ Status Qwen35DeltaNetBlock::forward(Backend& backend, const Qwen35DeltaNetWeight
   }
 
   for (int32_t h = 0; h < VH; ++h) {
-    // GGUF stores V/z/alpha/beta/ssm_a/dt_bias tiled across K-heads (repeat(KH, VH/KH)).
-    const int32_t kh = h % KH;
+    // Fused BA repeats each K head consecutively. Separate projections tile the full K set.
+    const int32_t kh = w.fused_rows ? h / (VH / KH) : h % KH;
     const float* qh = q_all + static_cast<size_t>(kh) * K;
     const float* kh_vec = k_all + static_cast<size_t>(kh) * K;
     const float* vh = v_all + static_cast<size_t>(h) * V;

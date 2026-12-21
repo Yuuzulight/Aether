@@ -46,6 +46,7 @@ enum class GgmlType : uint32_t {
   F64 = 28,
   IQ1_M = 29,
   BF16 = 30,
+  MXFP4 = 39,
 };
 
 const char* ggml_type_name(uint32_t type_id);

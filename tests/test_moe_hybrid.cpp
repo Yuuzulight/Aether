@@ -203,7 +203,9 @@ TEST(Qwen35HybridTest, MRopeAndPartialRopeMath) {
   }
 }
 
-TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
+enum class BadProjection { None, Alpha, Beta };
+
+void check_hybrid_gguf(bool fused, BadProjection bad = BadProjection::None) {
   AdapterTemp tmp;
   const auto path = tmp.dir / "qwen35.gguf";
 
@@ -248,6 +250,7 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
     std::string name;
     std::vector<uint64_t> dims;
     std::vector<uint8_t> bytes;
+    uint32_t type = 0;
   };
   std::vector<Spec> specs;
   auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, float base, float step) {
@@ -270,8 +273,18 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
   add_f32("blk.0.post_attention_norm.weight", {H}, 1.0f, 0.0f);
   add_f32("blk.0.attn_qkv.weight", {H, CONV_DIM}, 0.02f, 0.005f);
   add_f32("blk.0.attn_gate.weight", {H, INNER}, 0.02f, 0.004f);
-  add_f32("blk.0.ssm_alpha.weight", {H, VH}, 0.01f, 0.003f);
-  add_f32("blk.0.ssm_beta.weight", {H, VH}, 0.01f, 0.002f);
+  if (fused) {
+    add_f32("blk.0.ssm_ba.weight", {H, 2 * VH}, 0.01f, 0.002f);
+  } else {
+    add_f32("blk.0.ssm_alpha.weight", {H, VH}, 0.01f, 0.003f);
+    if (bad == BadProjection::Alpha) specs.back().dims.push_back(1);  // correct numel, wrong rank
+    if (bad == BadProjection::Beta) {
+      // A valid MXFP4 block, but only 32 of the required 64 elements.
+      specs.push_back({"blk.0.ssm_beta.weight", {32, 1}, std::vector<uint8_t>(17), 39});
+    } else {
+      add_f32("blk.0.ssm_beta.weight", {H, VH}, 0.01f, 0.002f);
+    }
+  }
   add_f32("blk.0.ssm_out.weight", {INNER, H}, 0.02f, 0.004f);
   add_f32("blk.0.ssm_conv1d.weight", {CONV_K, CONV_DIM}, 0.1f, 0.02f);
   add_f32("blk.0.ssm_a", {VH}, -0.2f, 0.01f);
@@ -326,7 +339,7 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
     push_str(buf, sp.name);
     push_u32(buf, static_cast<uint32_t>(sp.dims.size()));
     for (uint64_t d : sp.dims) push_u64(buf, d);
-    push_u32(buf, 0);
+    push_u32(buf, sp.type);
     push_u64(buf, data_off);
     data_off += sp.bytes.size();
   }
@@ -339,7 +352,37 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
     out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
   }
 
+  if (bad != BadProjection::None) {
+    if (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available())
+      GTEST_SKIP();
+    auto file = aether::GgufFile::open(path);
+    ASSERT_TRUE(file.is_ok()) << file.status().message;
+    auto cfg = aether::ModelConfig::load_from_gguf(*file.value());
+    ASSERT_TRUE(cfg.is_ok()) << cfg.status().message;
+    auto gpu = aether::CudaBackend::create(0);
+    ASSERT_TRUE(gpu.is_ok()) << gpu.status().message;
+    auto runner = aether::CudaModelRunner::create_from_gguf(*gpu.value(), cfg.value(), *file.value(), 32);
+    ASSERT_FALSE(runner.is_ok());
+    EXPECT_EQ(runner.status().code, aether::ErrorCode::BoundsError);
+    const char* name = bad == BadProjection::Alpha ? "blk.0.ssm_alpha.weight" : "blk.0.ssm_beta.weight";
+    EXPECT_NE(runner.status().message.find(name), std::string::npos) << runner.status().message;
+    return;
+  }
+
   {
+    if (fused) {
+      auto file = aether::GgufFile::open(path);
+      ASSERT_TRUE(file.is_ok());
+      auto split = aether::split_ssm_ba(*file.value(), "blk.0.ssm_ba.weight", 2, 4, H);
+      ASSERT_TRUE(split.is_ok());
+      auto raw = file.value()->tensor_bytes("blk.0.ssm_ba.weight");
+      ASSERT_TRUE(raw.is_ok());
+      constexpr int order[] = {0, 1, 4, 5, 2, 3, 6, 7};
+      for (int i = 0; i < 8; ++i)
+        EXPECT_EQ(0, std::memcmp(split.value().data() + i * H * 4,
+                                 raw.value().data() + order[i] * H * 4, H * 4));
+      EXPECT_FALSE(aether::split_ssm_ba(*file.value(), "blk.0.ssm_ba.weight", 3, 4, H));
+    }
     aether::EngineOptions cpu_opts;
     cpu_opts.context_limit = 32;
     cpu_opts.device = aether::DeviceSelection::Cpu;
@@ -388,6 +431,7 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
       ASSERT_TRUE(gpu_logits.is_ok()) << gpu_logits.status().message;
       float max_diff = 0.0f;
       for (size_t i = 0; i < cpu_logits.value().size(); ++i) {
+        ASSERT_TRUE(std::isfinite(gpu_logits.value()[i]));
         max_diff = std::max(max_diff, std::fabs(cpu_logits.value()[i] - gpu_logits.value()[i]));
       }
       EXPECT_LT(max_diff, 1e-3f);
@@ -399,5 +443,14 @@ TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) {
   }
   std::filesystem::remove(path);
 }
+
+TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) { check_hybrid_gguf(false); }
+TEST(Qwen35HybridTest, RejectsMalformedAlphaWithValidBeta) {
+  check_hybrid_gguf(false, BadProjection::Alpha);
+}
+TEST(Qwen35HybridTest, RejectsMalformedBetaWithValidAlpha) {
+  check_hybrid_gguf(false, BadProjection::Beta);
+}
+TEST(Qwen35HybridTest, GroupedFusedBetaAlpha) { check_hybrid_gguf(true); }
 
 }  // namespace

@@ -1,3 +1,4 @@
+#include <bit>
 #include "aether/quant/formats.hpp"
 
 #include <algorithm>
@@ -373,6 +374,22 @@ Status matvec_quantized_cpu(std::span<float> out, std::span<const std::byte> q_w
 Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
                            std::span<float> dst) {
   const size_t n = dst.size();
+  if (ggml_type == 39) {
+    if (n % 32 || src.size() != n / 32 * 17)
+      return Status::err(ErrorCode::BoundsError, "GGUF MXFP4 row size mismatch");
+    // GGML uses doubled E2M1 values and half the E8M0 scale (including code 255).
+    constexpr float levels[] = {0, 1, 2, 3, 4, 6, 8, 12};
+    for (size_t i = 0; i < n; i += 32) {
+      const unsigned e = std::to_integer<unsigned>(src[0]);
+      const float d = std::bit_cast<float>(e < 2 ? 0x200000u << e : (e - 1) << 23);
+      for (unsigned j = 0; j < 32; ++j) {
+        const unsigned q = std::to_integer<unsigned>(src[1 + j % 16]) >> (j / 16 * 4);
+        dst[i + j] = (q & 8 ? -d : d) * levels[q & 7];
+      }
+      src = src.subspan(17);
+    }
+    return Status::ok();
+  }
   if (ggml_type == 2) {  // Q4_0: 32 elems -> 2B f16 d + 16B qs
     if (n % 32 != 0 || src.size() != (n / 32) * 18) {
       return Status::err(ErrorCode::BoundsError, "GGUF Q4_0 row size mismatch");
@@ -732,6 +749,7 @@ Status matvec_gguf_cpu(std::span<float> out, std::span<const std::byte> raw_weig
   else if (ggml_type == 12) { blk_elems = 256; blk_bytes = 144; }
   else if (ggml_type == 13) { blk_elems = 256; blk_bytes = 176; }
   else if (ggml_type == 14) { blk_elems = 256; blk_bytes = 210; }
+  else if (ggml_type == 39) { blk_elems = 32; blk_bytes = 17; }
   else if (ggml_type == 20) { blk_elems = 32; blk_bytes = 18; }
   else if (ggml_type == 23) { blk_elems = 256; blk_bytes = 136; }
   else {

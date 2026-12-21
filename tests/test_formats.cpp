@@ -94,6 +94,38 @@ TEST(FormatsSafetensorsTest, ValidAndRejectsOutOfBounds) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(FormatsGgufTest, MXFP4RowLayout) {
+  const auto dir = make_temp_dir("mxfp4");
+  for (uint64_t cols : {16, 32}) {
+    std::vector<uint8_t> g;
+    push_le32(g, aether::GgufFile::kMagic);
+    push_le32(g, 3);
+    push_le64(g, 1);
+    push_le64(g, 0);
+    push_gguf_str(g, "blk.0.ffn_gate_shexp.weight");
+    push_le32(g, 2);
+    push_le64(g, cols);
+    push_le64(g, 2);
+    push_le32(g, 39);
+    push_le64(g, 0);
+    while (g.size() % 32) g.push_back(0);
+    g.resize(g.size() + 34, 127);
+    auto path = dir / "shared.gguf";
+    write_bytes(path, g);
+    auto file = aether::GgufFile::open(path);
+    if (cols == 16) {
+      EXPECT_FALSE(file.is_ok());
+      continue;
+    }
+    ASSERT_TRUE(file.is_ok()) << file.status().message;
+    auto raw = file.value()->tensor_bytes("blk.0.ffn_gate_shexp.weight");
+    ASSERT_TRUE(raw.is_ok());
+    EXPECT_EQ(raw.value().size(), 34u);
+    EXPECT_STREQ(aether::ggml_type_name(39), "MXFP4");
+  }
+  std::filesystem::remove_all(dir);
+}
+
 TEST(FormatsGgufTest, ValidV3AndCorruptRejection) {
   const auto dir = make_temp_dir("gguf");
   std::vector<uint8_t> g;

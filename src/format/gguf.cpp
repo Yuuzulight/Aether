@@ -198,6 +198,7 @@ GgmlLayout ggml_layout(uint32_t type_id) {
     case GgmlType::Q3_K: return {256, 110};
     case GgmlType::AQ2_0: return {32, 12};
     case GgmlType::Q4_K: return {256, 144};
+    case GgmlType::MXFP4: return {32, 17};
     case GgmlType::Q5_K: return {256, 176};
     case GgmlType::Q6_K: return {256, 210};
     case GgmlType::Q8_K: return {256, 292};
@@ -230,6 +231,7 @@ const char* ggml_type_name(uint32_t type_id) {
     case GgmlType::Q3_K: return "Q3_K";
     case GgmlType::AQ2_0: return "AQ2_0";
     case GgmlType::Q4_K: return "Q4_K";
+    case GgmlType::MXFP4: return "MXFP4";
     case GgmlType::Q5_K: return "Q5_K";
     case GgmlType::Q6_K: return "Q6_K";
     case GgmlType::Q8_K: return "Q8_K";
@@ -336,6 +338,10 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::filesystem::path& pa
     info.offset = off_res.value();
 
     const GgmlLayout layout = ggml_layout(info.type);
+    if (info.type == static_cast<uint32_t>(GgmlType::MXFP4) &&
+        (info.dims.empty() || info.dims[0] % 32 != 0)) {
+      return Status::err(ErrorCode::BoundsError, "Incomplete MXFP4 row: " + info.name);
+    }
     if (layout.block_size > 0) {
       auto numel_res = checked_numel(info.dims);
       if (!numel_res) return numel_res.status();

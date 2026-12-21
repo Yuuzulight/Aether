@@ -57,14 +57,14 @@ Status matvec_quantized_cpu(std::span<float> out, std::span<const std::byte> q_w
                             const SparseOutlierOverlay* outliers = nullptr,
                             ThreadPool* pool = nullptr);
 
-// Independent GGUF block dequantizers (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K) from public block layouts.
+// Independent GGUF block dequantizers (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4) from public block layouts.
 Status gguf_dequantize_row(uint32_t ggml_type, std::span<const std::byte> src,
                            std::span<float> dst);
 
 // Explicit lossy conversion for cold expert storage. Each Q5_K block yields eight AQ2 blocks.
 Status q5k_to_aq2(std::span<const std::byte> src, std::span<std::byte> dst);
 
-// Fused CPU matvec directly over quantized GGUF blocks (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K) without heap expansion.
+// Fused CPU matvec directly over quantized GGUF blocks (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4) without heap expansion.
 Status matvec_gguf_cpu(std::span<float> out, std::span<const std::byte> raw_weights,
                        uint32_t ggml_type, int64_t rows, int64_t cols,
                        std::span<const float> x, ThreadPool* pool = nullptr);
