@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdlib>
 #include "cuda/projection_ptx.hpp"
+#include "cuda/mxfp4_ptx.hpp"
+#include "aether/model/hybrid_attention.hpp"
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -79,7 +81,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (!mod_res) return mod_res.status();
   backend->mod_ = mod_res.value();
 
-  const auto batch_ptx = std::string(kAetherCudaBatchPtx) + q4k_decode_ptx() + q4k_decode_ptx(true)
+  const auto batch_ptx = std::string(kAetherCudaBatchPtx) + kMxFp4Ptx + q4k_decode_ptx() + q4k_decode_ptx(true)
                        + q4k_decode_ptx(false, false) + q4k_decode_ptx(true, false)
                        + q4k_decode_ptx(false, false, true);
   auto batch_res = drv.load_ptx(batch_ptx.c_str());
@@ -144,6 +146,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_batch_fn(backend->fn_mv_q4k_unrolled_, "matvec_q4k_unrolled");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_scalar_, "matvec_q4k_unrolled_scalar");
   if (st) st = load_batch_fn(backend->fn_group_q4k_scalar_, "group_q4k_scalar");
+  if (st) st = load_batch_fn(backend->fn_mv_mxfp4_, "matvec_mxfp4");
   if (st) st = load_batch_fn(backend->fn_mv_q5k_, "matvec_q5k_scalar");
   if (st) st = load_batch_fn(backend->fn_mv_q4k_, "matvec_gguf_q4_k");
   if (st) st = load_batch_fn(backend->fn_mv_q6k_, "matvec_gguf_q6_k");
@@ -281,6 +284,7 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
     else if (!(d_w & 15) && vector_q4k_header(in_dim)) fn = fn_mv_q4k_unrolled_;
     else fn = fn_mv_q4k_scalar_;
   }
+  else if (ggml_type == 39) fn = fn_mv_mxfp4_;
   else if (ggml_type == 13) {
     if (d_w & 3) return Status::err(ErrorCode::InvalidArgument, "Q5_K requires 4-byte alignment");
     fn = fn_mv_q5k_;
@@ -370,7 +374,7 @@ Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtyp
     // Count successful batched launches only. A singleton uses matvec.
     if (b == 64) ++b64_launches_;
     else if (b == 32) ++b32_launches_;
-    else if (b > 1 && !(gguf && type == 13)) ++b8_launches_;
+    else if (b > 1 && !(gguf && (type == 13 || type == 39))) ++b8_launches_;
     batch -= b;
     out += size_t(b) * rows * sizeof(float);
     x += size_t(b) * cols * sizeof(float);
@@ -385,7 +389,7 @@ Status CudaBackend::launch_gemm_b8(CuDevicePtr d_out, CuDevicePtr d_w, DType w_d
   if (batch == 0 || batch > 8) {
     return Status::err(ErrorCode::InvalidArgument, "GEMM b8 batch must be in 1..8");
   }
-  if (is_gguf_quant && ggml_type == 13) {
+  if (is_gguf_quant && (ggml_type == 13 || ggml_type == 39)) {
     // Reuse the packed decode kernel for each prefill token.
     for (uint32_t i = 0; i < batch; ++i) {
       auto st = launch_matvec_gguf(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
@@ -554,8 +558,8 @@ Status CudaBackend::launch_conv1d_silu_step(CuDevicePtr d_qkv, CuDevicePtr d_sta
 
 Status CudaBackend::launch_gated_delta_step(CuDevicePtr d_out, CuDevicePtr d_s, CuDevicePtr d_qkv,
                                             CuDevicePtr d_alpha, CuDevicePtr d_beta, CuDevicePtr d_ssma,
-                                            CuDevicePtr d_dt, uint32_t kh, uint32_t vh, uint32_t hd) {
-  void* params[] = {&d_out, &d_s, &d_qkv, &d_alpha, &d_beta, &d_ssma, &d_dt, &kh, &vh, &hd};
+                                            CuDevicePtr d_dt, uint32_t kh, uint32_t vh, uint32_t hd, uint32_t grouped) {
+  void* params[] = {&d_out, &d_s, &d_qkv, &d_alpha, &d_beta, &d_ssma, &d_dt, &kh, &vh, &hd, &grouped};
   return CudaDriver::instance().launch_kernel(
       fn_gated_delta_, vh, 1, 1, 256, 1, 1, 0, stream_, params);
 }
@@ -901,7 +905,8 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_tensor(
 }
 
 Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
-    const GgufFile& gguf, const std::string& name, bool required) {
+    const GgufFile& gguf, const std::string& name, bool required,
+    std::span<const std::byte> half) {
   const GgufTensorInfo* info = gguf.find_tensor(name);
   if (!info) {
     if (required) {
@@ -911,11 +916,11 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
   }
   auto bytes_res = gguf.tensor_bytes(name);
   if (!bytes_res) return bytes_res.status();
-  const auto raw = bytes_res.value();
+  const auto raw = half.empty() ? bytes_res.value() : half;
 
   // GGUF stores 2D dims as [cols, rows].
   const int64_t rows = info->dims.size() >= 2
-                           ? info->dims[1]
+                           ? info->dims[1] / (half.empty() ? 1 : 2)
                            : (info->dims.size() == 1 ? info->dims[0] : 0);
   const int64_t cols = info->dims.size() >= 2 ? info->dims[0] : 0;
 
@@ -948,6 +953,7 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor(
       is_gguf_quant = true;
       break;
     case static_cast<uint32_t>(GgmlType::Q4_K):
+    case static_cast<uint32_t>(GgmlType::MXFP4):
     case static_cast<uint32_t>(GgmlType::Q5_K):
     case static_cast<uint32_t>(GgmlType::Q6_K):
       dtype = DType::U8;
@@ -1485,8 +1491,24 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
       };
       if (st) st = check_and_upload(p + "attn_qkv.weight", true, gl.qkv_proj);
       if (st) st = check_and_upload(p + "attn_gate.weight", true, gl.z_proj);
-      if (st) st = check_and_upload(p + "ssm_alpha.weight", true, gl.alpha_proj);
-      if (st) st = check_and_upload(p + "ssm_beta.weight", true, gl.beta_proj);
+      const auto ba = p + "ssm_ba.weight";
+      if (st && gguf.find_tensor(ba)) {
+        gl.grouped = true;
+        auto rows = split_ssm_ba(gguf, ba, runner->delta_kh_, runner->delta_vh_, cfg.hidden_size);
+        if (!rows) return rows.status();
+        const std::span<const std::byte> data(rows.value());
+        auto beta = runner->upload_gguf_tensor(gguf, ba, true, data.first(data.size() / 2));
+        if (!beta) return beta.status();
+        gl.beta_proj = beta.value();
+        auto alpha = runner->upload_gguf_tensor(gguf, ba, true, data.last(data.size() / 2));
+        if (!alpha) return alpha.status();
+        gl.alpha_proj = alpha.value();
+        if (vram_budget_bytes && runner->total_vram_bytes_ > vram_budget_bytes)
+          return Status::err(ErrorCode::OutOfMemory, "VRAM budget exceeded uploading " + ba);
+      } else {
+        if (st) st = check_and_upload(p + "ssm_alpha.weight", true, gl.alpha_proj);
+        if (st) st = check_and_upload(p + "ssm_beta.weight", true, gl.beta_proj);
+      }
       if (st) st = check_and_upload(p + "ssm_out.weight", true, gl.ssm_out);
       if (st) st = up_f32(p + "ssm_conv1d.weight", gl.conv1d_w);
       if (st) st = up_f32(p + "ssm_a", gl.ssm_a);
@@ -1543,6 +1565,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
             case GgmlType::F16:
             case GgmlType::BF16: break;
             case GgmlType::Q4_0:
+            case GgmlType::MXFP4:
             case GgmlType::Q8_0:
               if (!info->dims.empty() && info->dims[0] % 32 == 0) break;
               return Status::err(ErrorCode::InvalidArgument, "Invalid shared expert block");
@@ -1792,7 +1815,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
         st = backend_->launch_gated_delta_step(
             d_attn_out_, gl.delta_s, d_qkv_, d_alpha_, d_beta_, gl.ssm_a.ptr, gl.dt_bias.ptr,
             static_cast<uint32_t>(delta_kh_), static_cast<uint32_t>(delta_vh_),
-            static_cast<uint32_t>(delta_hd_));
+            static_cast<uint32_t>(delta_hd_), gl.grouped);
       }
       if (st) {
         st = backend_->launch_rmsnorm_silu_gate(d_attn_out_, d_z_, gl.ssm_norm.ptr,
@@ -2344,7 +2367,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
         if (st) st = backend_->launch_gated_delta_step(
             d_attn_out_ + stride * inner, gl.delta_s, qkv, d_alpha_ + stride * delta_vh_,
             d_beta_ + stride * delta_vh_, gl.ssm_a.ptr, gl.dt_bias.ptr,
-            delta_kh_, delta_vh_, delta_hd_);
+            delta_kh_, delta_vh_, delta_hd_, gl.grouped);
       }
       if (st) st = backend_->launch_rmsnorm_silu_gate(
           d_attn_out_, d_z_, gl.ssm_norm.ptr, batch * delta_vh_, delta_hd_, cfg_.rms_norm_eps);

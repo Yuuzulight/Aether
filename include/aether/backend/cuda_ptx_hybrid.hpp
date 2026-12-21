@@ -297,7 +297,8 @@ L_C1D_DONE:
     .param .u64 p_dt,
     .param .u32 p_kh,
     .param .u32 p_vh,
-    .param .u32 p_hd
+    .param .u32 p_hd,
+    .param .u32 p_grouped
 ) {
     .shared .align 8 .f64 s_rq[256];
     .shared .align 8 .f64 s_rk[256];
@@ -326,7 +327,13 @@ L_C1D_DONE:
 
     mov.u32 %r4, %ctaid.x;           // h
     mov.u32 %r5, %tid.x;             // i
-    rem.u32 %r6, %r4, %r1;           // kh = h % KH (GGUF tiling)
+    .reg .pred grouped;
+    .reg .u32 ratio;
+    ld.param.u32 ratio, [p_grouped];
+    setp.ne.u32 grouped, ratio, 0;
+    div.u32 ratio, %r2, %r1;
+    @grouped div.u32 %r6, %r4, ratio;
+    @!grouped rem.u32 %r6, %r4, %r1;
     mul.lo.u32 %r7, %r1, %r3;        // key_dim
 
     mov.f32 %f1, 0f00000000;         // fq

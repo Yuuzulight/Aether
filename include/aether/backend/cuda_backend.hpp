@@ -122,7 +122,7 @@ class CudaBackend final : public Backend {
                                  uint32_t conv_dim, uint32_t conv_kernel);
   Status launch_gated_delta_step(CuDevicePtr d_out, CuDevicePtr d_s, CuDevicePtr d_qkv,
                                  CuDevicePtr d_alpha, CuDevicePtr d_beta, CuDevicePtr d_ssma,
-                                 CuDevicePtr d_dt, uint32_t kh, uint32_t vh, uint32_t hd);
+                                 CuDevicePtr d_dt, uint32_t kh, uint32_t vh, uint32_t hd, uint32_t grouped = 0);
   Status launch_rmsnorm_silu_gate(CuDevicePtr d_out, CuDevicePtr d_z, CuDevicePtr d_w,
                                   uint32_t num_heads, uint32_t head_dim, double eps);
 
@@ -167,7 +167,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_mv_f32_ = nullptr, fn_mv_bf16_ = nullptr, fn_mv_f16_ = nullptr;
   CuFunction fn_mv_aq8_ = nullptr, fn_mv_aq4_ = nullptr, fn_mv_aq2_ = nullptr;
   CuFunction fn_mv_q4k_unrolled_ = nullptr;
-  CuFunction fn_mv_q4k_ = nullptr, fn_mv_q5k_ = nullptr, fn_mv_q6k_ = nullptr;
+  CuFunction fn_mv_q4k_ = nullptr, fn_mv_q5k_ = nullptr, fn_mv_mxfp4_ = nullptr, fn_mv_q6k_ = nullptr;
   CuFunction fn_add_f32_ = nullptr, fn_bias_bf16_ = nullptr, fn_bias_f16_ = nullptr;
   CuFunction fn_swiglu_f32_ = nullptr;
   CuFunction fn_emb_f32_ = nullptr, fn_emb_bf16_ = nullptr, fn_emb_f16_ = nullptr;
@@ -301,6 +301,7 @@ class CudaModelRunner {
     GpuTensor in_ln, q_proj, k_proj, v_proj, o_proj;
     GpuTensor q_bias, k_bias, v_bias, o_bias;
     GpuTensor q_norm, k_norm;
+    bool grouped = false;
     GpuTensor qkv_proj, z_proj, alpha_proj, beta_proj, ssm_out;
     GpuTensor conv1d_w, ssm_a, dt_bias, ssm_norm;
     GpuTensor post_ln, gate_proj, up_proj, down_proj;
@@ -316,7 +317,8 @@ class CudaModelRunner {
 
   Result<GpuTensor> upload_tensor(SafetensorsArchive& archive, const std::string& name, bool required,
                                   const QuantManifest* quant_manifest = nullptr);
-  Result<GpuTensor> upload_gguf_tensor(const GgufFile& gguf, const std::string& name, bool required);
+  Result<GpuTensor> upload_gguf_tensor(const GgufFile& gguf, const std::string& name, bool required,
+                                        std::span<const std::byte> half = {});
   Result<GpuTensor> upload_gguf_tensor_f32(const GgufFile& gguf, const std::string& name, bool required);
   Status init_streamer(std::vector<LayerExpertSources> sources, uint64_t vram, uint64_t ram, const GgufFile* gguf = nullptr);
   Status allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg, int32_t max_seq_len,

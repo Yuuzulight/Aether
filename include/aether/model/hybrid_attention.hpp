@@ -2,6 +2,7 @@
 #include "aether/model/output_lora.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -33,7 +34,12 @@ class GatedDeltaNetBlock {
 };
 
 // Qwen3.5 Gated DeltaNet weights matching GGUF quantized projections + Conv1D/SSM tensors.
+// Split each key group's [beta..., alpha...] without changing the packed rows.
+Result<std::vector<std::byte>> split_ssm_ba(const GgufFile& file, const std::string& name,
+                                            int kh, int vh, int hidden);
+
 struct Qwen35DeltaNetWeights {
+  std::shared_ptr<std::vector<std::byte>> fused_rows;
   LinearWeight qkv_proj;    // [conv_dim, hidden_size]
   LinearWeight z_proj;      // [v_dim, hidden_size]
   LinearWeight alpha_proj;  // [num_v_heads, hidden_size]

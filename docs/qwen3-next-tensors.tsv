@@ -1,0 +1,844 @@
+name	ne	ggml_type	offset
+output.weight	(2048, 151936)	14	0
+output_norm.weight	(2048,)	0	255252480
+token_embd.weight	(2048, 151936)	12	255260672
+blk.0.attn_gate.weight	(2048, 4096)	12	430290944
+blk.0.attn_norm.weight	(2048,)	0	435009536
+blk.0.attn_qkv.weight	(2048, 8192)	13	435017728
+blk.0.ffn_down_exps.weight	(512, 2048, 512)	14	446552064
+blk.0.ffn_down_shexp.weight	(512, 2048)	14	886953984
+blk.0.ffn_gate_exps.weight	(2048, 512, 512)	12	887814144
+blk.0.ffn_gate_inp.weight	(2048, 512)	0	1189804032
+blk.0.ffn_gate_inp_shexp.weight	(2048,)	0	1193998336
+blk.0.ffn_gate_shexp.weight	(2048, 512)	39	1194006528
+blk.0.ffn_up_exps.weight	(2048, 512, 512)	12	1194563584
+blk.0.ffn_up_shexp.weight	(2048, 512)	39	1496553472
+blk.0.post_attention_norm.weight	(2048,)	0	1497110528
+blk.0.ssm_a	(32,)	0	1497118720
+blk.0.ssm_ba.weight	(2048, 64)	12	1497118848
+blk.0.ssm_conv1d.weight	(4, 8192)	0	1497192576
+blk.0.ssm_dt.bias	(32,)	0	1497323648
+blk.0.ssm_norm.weight	(128,)	0	1497323776
+blk.0.ssm_out.weight	(4096, 2048)	13	1497324288
+blk.1.attn_gate.weight	(2048, 4096)	12	1503091456
+blk.1.attn_norm.weight	(2048,)	0	1507810048
+blk.1.attn_qkv.weight	(2048, 8192)	13	1507818240
+blk.1.ffn_down_exps.weight	(512, 2048, 512)	14	1519352576
+blk.1.ffn_down_shexp.weight	(512, 2048)	14	1959754496
+blk.1.ffn_gate_exps.weight	(2048, 512, 512)	12	1960614656
+blk.1.ffn_gate_inp.weight	(2048, 512)	0	2262604544
+blk.1.ffn_gate_inp_shexp.weight	(2048,)	0	2266798848
+blk.1.ffn_gate_shexp.weight	(2048, 512)	39	2266807040
+blk.1.ffn_up_exps.weight	(2048, 512, 512)	12	2267364096
+blk.1.ffn_up_shexp.weight	(2048, 512)	39	2569353984
+blk.1.post_attention_norm.weight	(2048,)	0	2569911040
+blk.1.ssm_a	(32,)	0	2569919232
+blk.1.ssm_ba.weight	(2048, 64)	12	2569919360
+blk.1.ssm_conv1d.weight	(4, 8192)	0	2569993088
+blk.1.ssm_dt.bias	(32,)	0	2570124160
+blk.1.ssm_norm.weight	(128,)	0	2570124288
+blk.1.ssm_out.weight	(4096, 2048)	13	2570124800
+blk.2.attn_gate.weight	(2048, 4096)	12	2575891968
+blk.2.attn_norm.weight	(2048,)	0	2580610560
+blk.2.attn_qkv.weight	(2048, 8192)	13	2580618752
+blk.2.ffn_down_exps.weight	(512, 2048, 512)	14	2592153088
+blk.2.ffn_down_shexp.weight	(512, 2048)	14	3032555008
+blk.2.ffn_gate_exps.weight	(2048, 512, 512)	12	3033415168
+blk.2.ffn_gate_inp.weight	(2048, 512)	0	3335405056
+blk.2.ffn_gate_inp_shexp.weight	(2048,)	0	3339599360
+blk.2.ffn_gate_shexp.weight	(2048, 512)	39	3339607552
+blk.2.ffn_up_exps.weight	(2048, 512, 512)	12	3340164608
+blk.2.ffn_up_shexp.weight	(2048, 512)	39	3642154496
+blk.2.post_attention_norm.weight	(2048,)	0	3642711552
+blk.2.ssm_a	(32,)	0	3642719744
+blk.2.ssm_ba.weight	(2048, 64)	12	3642719872
+blk.2.ssm_conv1d.weight	(4, 8192)	0	3642793600
+blk.2.ssm_dt.bias	(32,)	0	3642924672
+blk.2.ssm_norm.weight	(128,)	0	3642924800
+blk.2.ssm_out.weight	(4096, 2048)	13	3642925312
+blk.3.attn_k.weight	(2048, 512)	12	3648692480
+blk.3.attn_k_norm.weight	(256,)	0	3649282304
+blk.3.attn_norm.weight	(2048,)	0	3649283328
+blk.3.attn_output.weight	(4096, 2048)	12	3649291520
+blk.3.attn_q.weight	(2048, 8192)	12	3654010112
+blk.3.attn_q_norm.weight	(256,)	0	3663447296
+blk.3.attn_v.weight	(2048, 512)	14	3663448320
+blk.3.ffn_down_exps.weight	(512, 2048, 512)	14	3664308480
+blk.3.ffn_down_shexp.weight	(512, 2048)	14	4104710400
+blk.3.ffn_gate_exps.weight	(2048, 512, 512)	12	4105570560
+blk.3.ffn_gate_inp.weight	(2048, 512)	0	4407560448
+blk.3.ffn_gate_inp_shexp.weight	(2048,)	0	4411754752
+blk.3.ffn_gate_shexp.weight	(2048, 512)	39	4411762944
+blk.3.ffn_up_exps.weight	(2048, 512, 512)	12	4412320000
+blk.3.ffn_up_shexp.weight	(2048, 512)	39	4714309888
+blk.3.post_attention_norm.weight	(2048,)	0	4714866944
+blk.4.attn_gate.weight	(2048, 4096)	12	4714875136
+blk.4.attn_norm.weight	(2048,)	0	4719593728
+blk.4.attn_qkv.weight	(2048, 8192)	13	4719601920
+blk.4.ffn_down_exps.weight	(512, 2048, 512)	14	4731136256
+blk.4.ffn_down_shexp.weight	(512, 2048)	14	5171538176
+blk.4.ffn_gate_exps.weight	(2048, 512, 512)	12	5172398336
+blk.4.ffn_gate_inp.weight	(2048, 512)	0	5474388224
+blk.4.ffn_gate_inp_shexp.weight	(2048,)	0	5478582528
+blk.4.ffn_gate_shexp.weight	(2048, 512)	39	5478590720
+blk.4.ffn_up_exps.weight	(2048, 512, 512)	12	5479147776
+blk.4.ffn_up_shexp.weight	(2048, 512)	39	5781137664
+blk.4.post_attention_norm.weight	(2048,)	0	5781694720
+blk.4.ssm_a	(32,)	0	5781702912
+blk.4.ssm_ba.weight	(2048, 64)	12	5781703040
+blk.4.ssm_conv1d.weight	(4, 8192)	0	5781776768
+blk.4.ssm_dt.bias	(32,)	0	5781907840
+blk.4.ssm_norm.weight	(128,)	0	5781907968
+blk.4.ssm_out.weight	(4096, 2048)	13	5781908480
+blk.5.attn_gate.weight	(2048, 4096)	12	5787675648
+blk.5.attn_norm.weight	(2048,)	0	5792394240
+blk.5.attn_qkv.weight	(2048, 8192)	13	5792402432
+blk.5.ffn_down_exps.weight	(512, 2048, 512)	14	5803936768
+blk.5.ffn_down_shexp.weight	(512, 2048)	14	6244338688
+blk.5.ffn_gate_exps.weight	(2048, 512, 512)	12	6245198848
+blk.5.ffn_gate_inp.weight	(2048, 512)	0	6547188736
+blk.5.ffn_gate_inp_shexp.weight	(2048,)	0	6551383040
+blk.5.ffn_gate_shexp.weight	(2048, 512)	39	6551391232
+blk.5.ffn_up_exps.weight	(2048, 512, 512)	12	6551948288
+blk.5.ffn_up_shexp.weight	(2048, 512)	39	6853938176
+blk.5.post_attention_norm.weight	(2048,)	0	6854495232
+blk.5.ssm_a	(32,)	0	6854503424
+blk.5.ssm_ba.weight	(2048, 64)	12	6854503552
+blk.5.ssm_conv1d.weight	(4, 8192)	0	6854577280
+blk.5.ssm_dt.bias	(32,)	0	6854708352
+blk.5.ssm_norm.weight	(128,)	0	6854708480
+blk.5.ssm_out.weight	(4096, 2048)	13	6854708992
+blk.6.attn_gate.weight	(2048, 4096)	12	6860476160
+blk.6.attn_norm.weight	(2048,)	0	6865194752
+blk.6.attn_qkv.weight	(2048, 8192)	13	6865202944
+blk.6.ffn_down_exps.weight	(512, 2048, 512)	12	6876737280
+blk.6.ffn_down_shexp.weight	(512, 2048)	14	7178727168
+blk.6.ffn_gate_exps.weight	(2048, 512, 512)	12	7179587328
+blk.6.ffn_gate_inp.weight	(2048, 512)	0	7481577216
+blk.6.ffn_gate_inp_shexp.weight	(2048,)	0	7485771520
+blk.6.ffn_gate_shexp.weight	(2048, 512)	39	7485779712
+blk.6.ffn_up_exps.weight	(2048, 512, 512)	12	7486336768
+blk.6.ffn_up_shexp.weight	(2048, 512)	39	7788326656
+blk.6.post_attention_norm.weight	(2048,)	0	7788883712
+blk.6.ssm_a	(32,)	0	7788891904
+blk.6.ssm_ba.weight	(2048, 64)	12	7788892032
+blk.6.ssm_conv1d.weight	(4, 8192)	0	7788965760
+blk.6.ssm_dt.bias	(32,)	0	7789096832
+blk.6.ssm_norm.weight	(128,)	0	7789096960
+blk.6.ssm_out.weight	(4096, 2048)	13	7789097472
+blk.7.attn_k.weight	(2048, 512)	12	7794864640
+blk.7.attn_k_norm.weight	(256,)	0	7795454464
+blk.7.attn_norm.weight	(2048,)	0	7795455488
+blk.7.attn_output.weight	(4096, 2048)	12	7795463680
+blk.7.attn_q.weight	(2048, 8192)	12	7800182272
+blk.7.attn_q_norm.weight	(256,)	0	7809619456
+blk.7.attn_v.weight	(2048, 512)	14	7809620480
+blk.7.ffn_down_exps.weight	(512, 2048, 512)	12	7810480640
+blk.7.ffn_down_shexp.weight	(512, 2048)	14	8112470528
+blk.7.ffn_gate_exps.weight	(2048, 512, 512)	12	8113330688
+blk.7.ffn_gate_inp.weight	(2048, 512)	0	8415320576
+blk.7.ffn_gate_inp_shexp.weight	(2048,)	0	8419514880
+blk.7.ffn_gate_shexp.weight	(2048, 512)	39	8419523072
+blk.7.ffn_up_exps.weight	(2048, 512, 512)	12	8420080128
+blk.7.ffn_up_shexp.weight	(2048, 512)	39	8722070016
+blk.7.post_attention_norm.weight	(2048,)	0	8722627072
+blk.8.attn_gate.weight	(2048, 4096)	12	8722635264
+blk.8.attn_norm.weight	(2048,)	0	8727353856
+blk.8.attn_qkv.weight	(2048, 8192)	13	8727362048
+blk.8.ffn_down_exps.weight	(512, 2048, 512)	14	8738896384
+blk.8.ffn_down_shexp.weight	(512, 2048)	14	9179298304
+blk.8.ffn_gate_exps.weight	(2048, 512, 512)	12	9180158464
+blk.8.ffn_gate_inp.weight	(2048, 512)	0	9482148352
+blk.8.ffn_gate_inp_shexp.weight	(2048,)	0	9486342656
+blk.8.ffn_gate_shexp.weight	(2048, 512)	39	9486350848
+blk.8.ffn_up_exps.weight	(2048, 512, 512)	12	9486907904
+blk.8.ffn_up_shexp.weight	(2048, 512)	39	9788897792
+blk.8.post_attention_norm.weight	(2048,)	0	9789454848
+blk.8.ssm_a	(32,)	0	9789463040
+blk.8.ssm_ba.weight	(2048, 64)	12	9789463168
+blk.8.ssm_conv1d.weight	(4, 8192)	0	9789536896
+blk.8.ssm_dt.bias	(32,)	0	9789667968
+blk.8.ssm_norm.weight	(128,)	0	9789668096
+blk.8.ssm_out.weight	(4096, 2048)	13	9789668608
+blk.9.attn_gate.weight	(2048, 4096)	12	9795435776
+blk.9.attn_norm.weight	(2048,)	0	9800154368
+blk.9.attn_qkv.weight	(2048, 8192)	13	9800162560
+blk.9.ffn_down_exps.weight	(512, 2048, 512)	12	9811696896
+blk.9.ffn_down_shexp.weight	(512, 2048)	14	10113686784
+blk.9.ffn_gate_exps.weight	(2048, 512, 512)	12	10114546944
+blk.9.ffn_gate_inp.weight	(2048, 512)	0	10416536832
+blk.9.ffn_gate_inp_shexp.weight	(2048,)	0	10420731136
+blk.9.ffn_gate_shexp.weight	(2048, 512)	39	10420739328
+blk.9.ffn_up_exps.weight	(2048, 512, 512)	12	10421296384
+blk.9.ffn_up_shexp.weight	(2048, 512)	39	10723286272
+blk.9.post_attention_norm.weight	(2048,)	0	10723843328
+blk.9.ssm_a	(32,)	0	10723851520
+blk.9.ssm_ba.weight	(2048, 64)	12	10723851648
+blk.9.ssm_conv1d.weight	(4, 8192)	0	10723925376
+blk.9.ssm_dt.bias	(32,)	0	10724056448
+blk.9.ssm_norm.weight	(128,)	0	10724056576
+blk.9.ssm_out.weight	(4096, 2048)	13	10724057088
+blk.10.attn_gate.weight	(2048, 4096)	12	10729824256
+blk.10.attn_norm.weight	(2048,)	0	10734542848
+blk.10.attn_qkv.weight	(2048, 8192)	13	10734551040
+blk.10.ffn_down_exps.weight	(512, 2048, 512)	12	10746085376
+blk.10.ffn_down_shexp.weight	(512, 2048)	14	11048075264
+blk.10.ffn_gate_exps.weight	(2048, 512, 512)	12	11048935424
+blk.10.ffn_gate_inp.weight	(2048, 512)	0	11350925312
+blk.10.ffn_gate_inp_shexp.weight	(2048,)	0	11355119616
+blk.10.ffn_gate_shexp.weight	(2048, 512)	39	11355127808
+blk.10.ffn_up_exps.weight	(2048, 512, 512)	12	11355684864
+blk.10.ffn_up_shexp.weight	(2048, 512)	39	11657674752
+blk.10.post_attention_norm.weight	(2048,)	0	11658231808
+blk.10.ssm_a	(32,)	0	11658240000
+blk.10.ssm_ba.weight	(2048, 64)	12	11658240128
+blk.10.ssm_conv1d.weight	(4, 8192)	0	11658313856
+blk.10.ssm_dt.bias	(32,)	0	11658444928
+blk.10.ssm_norm.weight	(128,)	0	11658445056
+blk.10.ssm_out.weight	(4096, 2048)	13	11658445568
+blk.11.attn_k.weight	(2048, 512)	12	11664212736
+blk.11.attn_k_norm.weight	(256,)	0	11664802560
+blk.11.attn_norm.weight	(2048,)	0	11664803584
+blk.11.attn_output.weight	(4096, 2048)	12	11664811776
+blk.11.attn_q.weight	(2048, 8192)	12	11669530368
+blk.11.attn_q_norm.weight	(256,)	0	11678967552
+blk.11.attn_v.weight	(2048, 512)	14	11678968576
+blk.11.ffn_down_exps.weight	(512, 2048, 512)	14	11679828736
+blk.11.ffn_down_shexp.weight	(512, 2048)	14	12120230656
+blk.11.ffn_gate_exps.weight	(2048, 512, 512)	12	12121090816
+blk.11.ffn_gate_inp.weight	(2048, 512)	0	12423080704
+blk.11.ffn_gate_inp_shexp.weight	(2048,)	0	12427275008
+blk.11.ffn_gate_shexp.weight	(2048, 512)	39	12427283200
+blk.11.ffn_up_exps.weight	(2048, 512, 512)	12	12427840256
+blk.11.ffn_up_shexp.weight	(2048, 512)	39	12729830144
+blk.11.post_attention_norm.weight	(2048,)	0	12730387200
+blk.12.attn_gate.weight	(2048, 4096)	12	12730395392
+blk.12.attn_norm.weight	(2048,)	0	12735113984
+blk.12.attn_qkv.weight	(2048, 8192)	13	12735122176
+blk.12.ffn_down_exps.weight	(512, 2048, 512)	12	12746656512
+blk.12.ffn_down_shexp.weight	(512, 2048)	14	13048646400
+blk.12.ffn_gate_exps.weight	(2048, 512, 512)	12	13049506560
+blk.12.ffn_gate_inp.weight	(2048, 512)	0	13351496448
+blk.12.ffn_gate_inp_shexp.weight	(2048,)	0	13355690752
+blk.12.ffn_gate_shexp.weight	(2048, 512)	39	13355698944
+blk.12.ffn_up_exps.weight	(2048, 512, 512)	12	13356256000
+blk.12.ffn_up_shexp.weight	(2048, 512)	39	13658245888
+blk.12.post_attention_norm.weight	(2048,)	0	13658802944
+blk.12.ssm_a	(32,)	0	13658811136
+blk.12.ssm_ba.weight	(2048, 64)	12	13658811264
+blk.12.ssm_conv1d.weight	(4, 8192)	0	13658884992
+blk.12.ssm_dt.bias	(32,)	0	13659016064
+blk.12.ssm_norm.weight	(128,)	0	13659016192
+blk.12.ssm_out.weight	(4096, 2048)	13	13659016704
+blk.13.attn_gate.weight	(2048, 4096)	12	13664783872
+blk.13.attn_norm.weight	(2048,)	0	13669502464
+blk.13.attn_qkv.weight	(2048, 8192)	13	13669510656
+blk.13.ffn_down_exps.weight	(512, 2048, 512)	12	13681044992
+blk.13.ffn_down_shexp.weight	(512, 2048)	14	13983034880
+blk.13.ffn_gate_exps.weight	(2048, 512, 512)	12	13983895040
+blk.13.ffn_gate_inp.weight	(2048, 512)	0	14285884928
+blk.13.ffn_gate_inp_shexp.weight	(2048,)	0	14290079232
+blk.13.ffn_gate_shexp.weight	(2048, 512)	39	14290087424
+blk.13.ffn_up_exps.weight	(2048, 512, 512)	12	14290644480
+blk.13.ffn_up_shexp.weight	(2048, 512)	39	14592634368
+blk.13.post_attention_norm.weight	(2048,)	0	14593191424
+blk.13.ssm_a	(32,)	0	14593199616
+blk.13.ssm_ba.weight	(2048, 64)	12	14593199744
+blk.13.ssm_conv1d.weight	(4, 8192)	0	14593273472
+blk.13.ssm_dt.bias	(32,)	0	14593404544
+blk.13.ssm_norm.weight	(128,)	0	14593404672
+blk.13.ssm_out.weight	(4096, 2048)	13	14593405184
+blk.14.attn_gate.weight	(2048, 4096)	12	14599172352
+blk.14.attn_norm.weight	(2048,)	0	14603890944
+blk.14.attn_qkv.weight	(2048, 8192)	13	14603899136
+blk.14.ffn_down_exps.weight	(512, 2048, 512)	14	14615433472
+blk.14.ffn_down_shexp.weight	(512, 2048)	14	15055835392
+blk.14.ffn_gate_exps.weight	(2048, 512, 512)	12	15056695552
+blk.14.ffn_gate_inp.weight	(2048, 512)	0	15358685440
+blk.14.ffn_gate_inp_shexp.weight	(2048,)	0	15362879744
+blk.14.ffn_gate_shexp.weight	(2048, 512)	39	15362887936
+blk.14.ffn_up_exps.weight	(2048, 512, 512)	12	15363444992
+blk.14.ffn_up_shexp.weight	(2048, 512)	39	15665434880
+blk.14.post_attention_norm.weight	(2048,)	0	15665991936
+blk.14.ssm_a	(32,)	0	15666000128
+blk.14.ssm_ba.weight	(2048, 64)	12	15666000256
+blk.14.ssm_conv1d.weight	(4, 8192)	0	15666073984
+blk.14.ssm_dt.bias	(32,)	0	15666205056
+blk.14.ssm_norm.weight	(128,)	0	15666205184
+blk.14.ssm_out.weight	(4096, 2048)	13	15666205696
+blk.15.attn_k.weight	(2048, 512)	12	15671972864
+blk.15.attn_k_norm.weight	(256,)	0	15672562688
+blk.15.attn_norm.weight	(2048,)	0	15672563712
+blk.15.attn_output.weight	(4096, 2048)	12	15672571904
+blk.15.attn_q.weight	(2048, 8192)	12	15677290496
+blk.15.attn_q_norm.weight	(256,)	0	15686727680
+blk.15.attn_v.weight	(2048, 512)	14	15686728704
+blk.15.ffn_down_exps.weight	(512, 2048, 512)	12	15687588864
+blk.15.ffn_down_shexp.weight	(512, 2048)	14	15989578752
+blk.15.ffn_gate_exps.weight	(2048, 512, 512)	12	15990438912
+blk.15.ffn_gate_inp.weight	(2048, 512)	0	16292428800
+blk.15.ffn_gate_inp_shexp.weight	(2048,)	0	16296623104
+blk.15.ffn_gate_shexp.weight	(2048, 512)	39	16296631296
+blk.15.ffn_up_exps.weight	(2048, 512, 512)	12	16297188352
+blk.15.ffn_up_shexp.weight	(2048, 512)	39	16599178240
+blk.15.post_attention_norm.weight	(2048,)	0	16599735296
+blk.16.attn_gate.weight	(2048, 4096)	12	16599743488
+blk.16.attn_norm.weight	(2048,)	0	16604462080
+blk.16.attn_qkv.weight	(2048, 8192)	13	16604470272
+blk.16.ffn_down_exps.weight	(512, 2048, 512)	12	16616004608
+blk.16.ffn_down_shexp.weight	(512, 2048)	14	16917994496
+blk.16.ffn_gate_exps.weight	(2048, 512, 512)	12	16918854656
+blk.16.ffn_gate_inp.weight	(2048, 512)	0	17220844544
+blk.16.ffn_gate_inp_shexp.weight	(2048,)	0	17225038848
+blk.16.ffn_gate_shexp.weight	(2048, 512)	39	17225047040
+blk.16.ffn_up_exps.weight	(2048, 512, 512)	12	17225604096
+blk.16.ffn_up_shexp.weight	(2048, 512)	39	17527593984
+blk.16.post_attention_norm.weight	(2048,)	0	17528151040
+blk.16.ssm_a	(32,)	0	17528159232
+blk.16.ssm_ba.weight	(2048, 64)	12	17528159360
+blk.16.ssm_conv1d.weight	(4, 8192)	0	17528233088
+blk.16.ssm_dt.bias	(32,)	0	17528364160
+blk.16.ssm_norm.weight	(128,)	0	17528364288
+blk.16.ssm_out.weight	(4096, 2048)	13	17528364800
+blk.17.attn_gate.weight	(2048, 4096)	12	17534131968
+blk.17.attn_norm.weight	(2048,)	0	17538850560
+blk.17.attn_qkv.weight	(2048, 8192)	13	17538858752
+blk.17.ffn_down_exps.weight	(512, 2048, 512)	14	17550393088
+blk.17.ffn_down_shexp.weight	(512, 2048)	14	17990795008
+blk.17.ffn_gate_exps.weight	(2048, 512, 512)	12	17991655168
+blk.17.ffn_gate_inp.weight	(2048, 512)	0	18293645056
+blk.17.ffn_gate_inp_shexp.weight	(2048,)	0	18297839360
+blk.17.ffn_gate_shexp.weight	(2048, 512)	39	18297847552
+blk.17.ffn_up_exps.weight	(2048, 512, 512)	12	18298404608
+blk.17.ffn_up_shexp.weight	(2048, 512)	39	18600394496
+blk.17.post_attention_norm.weight	(2048,)	0	18600951552
+blk.17.ssm_a	(32,)	0	18600959744
+blk.17.ssm_ba.weight	(2048, 64)	12	18600959872
+blk.17.ssm_conv1d.weight	(4, 8192)	0	18601033600
+blk.17.ssm_dt.bias	(32,)	0	18601164672
+blk.17.ssm_norm.weight	(128,)	0	18601164800
+blk.17.ssm_out.weight	(4096, 2048)	13	18601165312
+blk.18.attn_gate.weight	(2048, 4096)	12	18606932480
+blk.18.attn_norm.weight	(2048,)	0	18611651072
+blk.18.attn_qkv.weight	(2048, 8192)	13	18611659264
+blk.18.ffn_down_exps.weight	(512, 2048, 512)	12	18623193600
+blk.18.ffn_down_shexp.weight	(512, 2048)	14	18925183488
+blk.18.ffn_gate_exps.weight	(2048, 512, 512)	12	18926043648
+blk.18.ffn_gate_inp.weight	(2048, 512)	0	19228033536
+blk.18.ffn_gate_inp_shexp.weight	(2048,)	0	19232227840
+blk.18.ffn_gate_shexp.weight	(2048, 512)	39	19232236032
+blk.18.ffn_up_exps.weight	(2048, 512, 512)	12	19232793088
+blk.18.ffn_up_shexp.weight	(2048, 512)	39	19534782976
+blk.18.post_attention_norm.weight	(2048,)	0	19535340032
+blk.18.ssm_a	(32,)	0	19535348224
+blk.18.ssm_ba.weight	(2048, 64)	12	19535348352
+blk.18.ssm_conv1d.weight	(4, 8192)	0	19535422080
+blk.18.ssm_dt.bias	(32,)	0	19535553152
+blk.18.ssm_norm.weight	(128,)	0	19535553280
+blk.18.ssm_out.weight	(4096, 2048)	13	19535553792
+blk.19.attn_k.weight	(2048, 512)	12	19541320960
+blk.19.attn_k_norm.weight	(256,)	0	19541910784
+blk.19.attn_norm.weight	(2048,)	0	19541911808
+blk.19.attn_output.weight	(4096, 2048)	12	19541920000
+blk.19.attn_q.weight	(2048, 8192)	12	19546638592
+blk.19.attn_q_norm.weight	(256,)	0	19556075776
+blk.19.attn_v.weight	(2048, 512)	14	19556076800
+blk.19.ffn_down_exps.weight	(512, 2048, 512)	12	19556936960
+blk.19.ffn_down_shexp.weight	(512, 2048)	14	19858926848
+blk.19.ffn_gate_exps.weight	(2048, 512, 512)	12	19859787008
+blk.19.ffn_gate_inp.weight	(2048, 512)	0	20161776896
+blk.19.ffn_gate_inp_shexp.weight	(2048,)	0	20165971200
+blk.19.ffn_gate_shexp.weight	(2048, 512)	39	20165979392
+blk.19.ffn_up_exps.weight	(2048, 512, 512)	12	20166536448
+blk.19.ffn_up_shexp.weight	(2048, 512)	39	20468526336
+blk.19.post_attention_norm.weight	(2048,)	0	20469083392
+blk.20.attn_gate.weight	(2048, 4096)	12	20469091584
+blk.20.attn_norm.weight	(2048,)	0	20473810176
+blk.20.attn_qkv.weight	(2048, 8192)	13	20473818368
+blk.20.ffn_down_exps.weight	(512, 2048, 512)	14	20485352704
+blk.20.ffn_down_shexp.weight	(512, 2048)	14	20925754624
+blk.20.ffn_gate_exps.weight	(2048, 512, 512)	12	20926614784
+blk.20.ffn_gate_inp.weight	(2048, 512)	0	21228604672
+blk.20.ffn_gate_inp_shexp.weight	(2048,)	0	21232798976
+blk.20.ffn_gate_shexp.weight	(2048, 512)	39	21232807168
+blk.20.ffn_up_exps.weight	(2048, 512, 512)	12	21233364224
+blk.20.ffn_up_shexp.weight	(2048, 512)	39	21535354112
+blk.20.post_attention_norm.weight	(2048,)	0	21535911168
+blk.20.ssm_a	(32,)	0	21535919360
+blk.20.ssm_ba.weight	(2048, 64)	12	21535919488
+blk.20.ssm_conv1d.weight	(4, 8192)	0	21535993216
+blk.20.ssm_dt.bias	(32,)	0	21536124288
+blk.20.ssm_norm.weight	(128,)	0	21536124416
+blk.20.ssm_out.weight	(4096, 2048)	13	21536124928
+blk.21.attn_gate.weight	(2048, 4096)	12	21541892096
+blk.21.attn_norm.weight	(2048,)	0	21546610688
+blk.21.attn_qkv.weight	(2048, 8192)	13	21546618880
+blk.21.ffn_down_exps.weight	(512, 2048, 512)	12	21558153216
+blk.21.ffn_down_shexp.weight	(512, 2048)	14	21860143104
+blk.21.ffn_gate_exps.weight	(2048, 512, 512)	12	21861003264
+blk.21.ffn_gate_inp.weight	(2048, 512)	0	22162993152
+blk.21.ffn_gate_inp_shexp.weight	(2048,)	0	22167187456
+blk.21.ffn_gate_shexp.weight	(2048, 512)	39	22167195648
+blk.21.ffn_up_exps.weight	(2048, 512, 512)	12	22167752704
+blk.21.ffn_up_shexp.weight	(2048, 512)	39	22469742592
+blk.21.post_attention_norm.weight	(2048,)	0	22470299648
+blk.21.ssm_a	(32,)	0	22470307840
+blk.21.ssm_ba.weight	(2048, 64)	12	22470307968
+blk.21.ssm_conv1d.weight	(4, 8192)	0	22470381696
+blk.21.ssm_dt.bias	(32,)	0	22470512768
+blk.21.ssm_norm.weight	(128,)	0	22470512896
+blk.21.ssm_out.weight	(4096, 2048)	13	22470513408
+blk.22.attn_gate.weight	(2048, 4096)	12	22476280576
+blk.22.attn_norm.weight	(2048,)	0	22480999168
+blk.22.attn_qkv.weight	(2048, 8192)	13	22481007360
+blk.22.ffn_down_exps.weight	(512, 2048, 512)	12	22492541696
+blk.22.ffn_down_shexp.weight	(512, 2048)	14	22794531584
+blk.22.ffn_gate_exps.weight	(2048, 512, 512)	12	22795391744
+blk.22.ffn_gate_inp.weight	(2048, 512)	0	23097381632
+blk.22.ffn_gate_inp_shexp.weight	(2048,)	0	23101575936
+blk.22.ffn_gate_shexp.weight	(2048, 512)	39	23101584128
+blk.22.ffn_up_exps.weight	(2048, 512, 512)	12	23102141184
+blk.22.ffn_up_shexp.weight	(2048, 512)	39	23404131072
+blk.22.post_attention_norm.weight	(2048,)	0	23404688128
+blk.22.ssm_a	(32,)	0	23404696320
+blk.22.ssm_ba.weight	(2048, 64)	12	23404696448
+blk.22.ssm_conv1d.weight	(4, 8192)	0	23404770176
+blk.22.ssm_dt.bias	(32,)	0	23404901248
+blk.22.ssm_norm.weight	(128,)	0	23404901376
+blk.22.ssm_out.weight	(4096, 2048)	13	23404901888
+blk.23.attn_k.weight	(2048, 512)	12	23410669056
+blk.23.attn_k_norm.weight	(256,)	0	23411258880
+blk.23.attn_norm.weight	(2048,)	0	23411259904
+blk.23.attn_output.weight	(4096, 2048)	12	23411268096
+blk.23.attn_q.weight	(2048, 8192)	12	23415986688
+blk.23.attn_q_norm.weight	(256,)	0	23425423872
+blk.23.attn_v.weight	(2048, 512)	14	23425424896
+blk.23.ffn_down_exps.weight	(512, 2048, 512)	14	23426285056
+blk.23.ffn_down_shexp.weight	(512, 2048)	14	23866686976
+blk.23.ffn_gate_exps.weight	(2048, 512, 512)	12	23867547136
+blk.23.ffn_gate_inp.weight	(2048, 512)	0	24169537024
+blk.23.ffn_gate_inp_shexp.weight	(2048,)	0	24173731328
+blk.23.ffn_gate_shexp.weight	(2048, 512)	39	24173739520
+blk.23.ffn_up_exps.weight	(2048, 512, 512)	12	24174296576
+blk.23.ffn_up_shexp.weight	(2048, 512)	39	24476286464
+blk.23.post_attention_norm.weight	(2048,)	0	24476843520
+blk.24.attn_gate.weight	(2048, 4096)	12	24476851712
+blk.24.attn_norm.weight	(2048,)	0	24481570304
+blk.24.attn_qkv.weight	(2048, 8192)	13	24481578496
+blk.24.ffn_down_exps.weight	(512, 2048, 512)	12	24493112832
+blk.24.ffn_down_shexp.weight	(512, 2048)	14	24795102720
+blk.24.ffn_gate_exps.weight	(2048, 512, 512)	12	24795962880
+blk.24.ffn_gate_inp.weight	(2048, 512)	0	25097952768
+blk.24.ffn_gate_inp_shexp.weight	(2048,)	0	25102147072
+blk.24.ffn_gate_shexp.weight	(2048, 512)	39	25102155264
+blk.24.ffn_up_exps.weight	(2048, 512, 512)	12	25102712320
+blk.24.ffn_up_shexp.weight	(2048, 512)	39	25404702208
+blk.24.post_attention_norm.weight	(2048,)	0	25405259264
+blk.24.ssm_a	(32,)	0	25405267456
+blk.24.ssm_ba.weight	(2048, 64)	12	25405267584
+blk.24.ssm_conv1d.weight	(4, 8192)	0	25405341312
+blk.24.ssm_dt.bias	(32,)	0	25405472384
+blk.24.ssm_norm.weight	(128,)	0	25405472512
+blk.24.ssm_out.weight	(4096, 2048)	13	25405473024
+blk.25.attn_gate.weight	(2048, 4096)	12	25411240192
+blk.25.attn_norm.weight	(2048,)	0	25415958784
+blk.25.attn_qkv.weight	(2048, 8192)	13	25415966976
+blk.25.ffn_down_exps.weight	(512, 2048, 512)	12	25427501312
+blk.25.ffn_down_shexp.weight	(512, 2048)	14	25729491200
+blk.25.ffn_gate_exps.weight	(2048, 512, 512)	12	25730351360
+blk.25.ffn_gate_inp.weight	(2048, 512)	0	26032341248
+blk.25.ffn_gate_inp_shexp.weight	(2048,)	0	26036535552
+blk.25.ffn_gate_shexp.weight	(2048, 512)	39	26036543744
+blk.25.ffn_up_exps.weight	(2048, 512, 512)	12	26037100800
+blk.25.ffn_up_shexp.weight	(2048, 512)	39	26339090688
+blk.25.post_attention_norm.weight	(2048,)	0	26339647744
+blk.25.ssm_a	(32,)	0	26339655936
+blk.25.ssm_ba.weight	(2048, 64)	12	26339656064
+blk.25.ssm_conv1d.weight	(4, 8192)	0	26339729792
+blk.25.ssm_dt.bias	(32,)	0	26339860864
+blk.25.ssm_norm.weight	(128,)	0	26339860992
+blk.25.ssm_out.weight	(4096, 2048)	13	26339861504
+blk.26.attn_gate.weight	(2048, 4096)	12	26345628672
+blk.26.attn_norm.weight	(2048,)	0	26350347264
+blk.26.attn_qkv.weight	(2048, 8192)	13	26350355456
+blk.26.ffn_down_exps.weight	(512, 2048, 512)	14	26361889792
+blk.26.ffn_down_shexp.weight	(512, 2048)	14	26802291712
+blk.26.ffn_gate_exps.weight	(2048, 512, 512)	12	26803151872
+blk.26.ffn_gate_inp.weight	(2048, 512)	0	27105141760
+blk.26.ffn_gate_inp_shexp.weight	(2048,)	0	27109336064
+blk.26.ffn_gate_shexp.weight	(2048, 512)	39	27109344256
+blk.26.ffn_up_exps.weight	(2048, 512, 512)	12	27109901312
+blk.26.ffn_up_shexp.weight	(2048, 512)	39	27411891200
+blk.26.post_attention_norm.weight	(2048,)	0	27412448256
+blk.26.ssm_a	(32,)	0	27412456448
+blk.26.ssm_ba.weight	(2048, 64)	12	27412456576
+blk.26.ssm_conv1d.weight	(4, 8192)	0	27412530304
+blk.26.ssm_dt.bias	(32,)	0	27412661376
+blk.26.ssm_norm.weight	(128,)	0	27412661504
+blk.26.ssm_out.weight	(4096, 2048)	13	27412662016
+blk.27.attn_k.weight	(2048, 512)	12	27418429184
+blk.27.attn_k_norm.weight	(256,)	0	27419019008
+blk.27.attn_norm.weight	(2048,)	0	27419020032
+blk.27.attn_output.weight	(4096, 2048)	12	27419028224
+blk.27.attn_q.weight	(2048, 8192)	12	27423746816
+blk.27.attn_q_norm.weight	(256,)	0	27433184000
+blk.27.attn_v.weight	(2048, 512)	12	27433185024
+blk.27.ffn_down_exps.weight	(512, 2048, 512)	12	27433774848
+blk.27.ffn_down_shexp.weight	(512, 2048)	14	27735764736
+blk.27.ffn_gate_exps.weight	(2048, 512, 512)	12	27736624896
+blk.27.ffn_gate_inp.weight	(2048, 512)	0	28038614784
+blk.27.ffn_gate_inp_shexp.weight	(2048,)	0	28042809088
+blk.27.ffn_gate_shexp.weight	(2048, 512)	39	28042817280
+blk.27.ffn_up_exps.weight	(2048, 512, 512)	12	28043374336
+blk.27.ffn_up_shexp.weight	(2048, 512)	39	28345364224
+blk.27.post_attention_norm.weight	(2048,)	0	28345921280
+blk.28.attn_gate.weight	(2048, 4096)	12	28345929472
+blk.28.attn_norm.weight	(2048,)	0	28350648064
+blk.28.attn_qkv.weight	(2048, 8192)	13	28350656256
+blk.28.ffn_down_exps.weight	(512, 2048, 512)	12	28362190592
+blk.28.ffn_down_shexp.weight	(512, 2048)	14	28664180480
+blk.28.ffn_gate_exps.weight	(2048, 512, 512)	12	28665040640
+blk.28.ffn_gate_inp.weight	(2048, 512)	0	28967030528
+blk.28.ffn_gate_inp_shexp.weight	(2048,)	0	28971224832
+blk.28.ffn_gate_shexp.weight	(2048, 512)	39	28971233024
+blk.28.ffn_up_exps.weight	(2048, 512, 512)	12	28971790080
+blk.28.ffn_up_shexp.weight	(2048, 512)	39	29273779968
+blk.28.post_attention_norm.weight	(2048,)	0	29274337024
+blk.28.ssm_a	(32,)	0	29274345216
+blk.28.ssm_ba.weight	(2048, 64)	12	29274345344
+blk.28.ssm_conv1d.weight	(4, 8192)	0	29274419072
+blk.28.ssm_dt.bias	(32,)	0	29274550144
+blk.28.ssm_norm.weight	(128,)	0	29274550272
+blk.28.ssm_out.weight	(4096, 2048)	13	29274550784
+blk.29.attn_gate.weight	(2048, 4096)	12	29280317952
+blk.29.attn_norm.weight	(2048,)	0	29285036544
+blk.29.attn_qkv.weight	(2048, 8192)	13	29285044736
+blk.29.ffn_down_exps.weight	(512, 2048, 512)	14	29296579072
+blk.29.ffn_down_shexp.weight	(512, 2048)	14	29736980992
+blk.29.ffn_gate_exps.weight	(2048, 512, 512)	12	29737841152
+blk.29.ffn_gate_inp.weight	(2048, 512)	0	30039831040
+blk.29.ffn_gate_inp_shexp.weight	(2048,)	0	30044025344
+blk.29.ffn_gate_shexp.weight	(2048, 512)	39	30044033536
+blk.29.ffn_up_exps.weight	(2048, 512, 512)	12	30044590592
+blk.29.ffn_up_shexp.weight	(2048, 512)	39	30346580480
+blk.29.post_attention_norm.weight	(2048,)	0	30347137536
+blk.29.ssm_a	(32,)	0	30347145728
+blk.29.ssm_ba.weight	(2048, 64)	12	30347145856
+blk.29.ssm_conv1d.weight	(4, 8192)	0	30347219584
+blk.29.ssm_dt.bias	(32,)	0	30347350656
+blk.29.ssm_norm.weight	(128,)	0	30347350784
+blk.29.ssm_out.weight	(4096, 2048)	13	30347351296
+blk.30.attn_gate.weight	(2048, 4096)	12	30353118464
+blk.30.attn_norm.weight	(2048,)	0	30357837056
+blk.30.attn_qkv.weight	(2048, 8192)	13	30357845248
+blk.30.ffn_down_exps.weight	(512, 2048, 512)	12	30369379584
+blk.30.ffn_down_shexp.weight	(512, 2048)	14	30671369472
+blk.30.ffn_gate_exps.weight	(2048, 512, 512)	12	30672229632
+blk.30.ffn_gate_inp.weight	(2048, 512)	0	30974219520
+blk.30.ffn_gate_inp_shexp.weight	(2048,)	0	30978413824
+blk.30.ffn_gate_shexp.weight	(2048, 512)	39	30978422016
+blk.30.ffn_up_exps.weight	(2048, 512, 512)	12	30978979072
+blk.30.ffn_up_shexp.weight	(2048, 512)	39	31280968960
+blk.30.post_attention_norm.weight	(2048,)	0	31281526016
+blk.30.ssm_a	(32,)	0	31281534208
+blk.30.ssm_ba.weight	(2048, 64)	12	31281534336
+blk.30.ssm_conv1d.weight	(4, 8192)	0	31281608064
+blk.30.ssm_dt.bias	(32,)	0	31281739136
+blk.30.ssm_norm.weight	(128,)	0	31281739264
+blk.30.ssm_out.weight	(4096, 2048)	13	31281739776
+blk.31.attn_k.weight	(2048, 512)	12	31287506944
+blk.31.attn_k_norm.weight	(256,)	0	31288096768
+blk.31.attn_norm.weight	(2048,)	0	31288097792
+blk.31.attn_output.weight	(4096, 2048)	12	31288105984
+blk.31.attn_q.weight	(2048, 8192)	12	31292824576
+blk.31.attn_q_norm.weight	(256,)	0	31302261760
+blk.31.attn_v.weight	(2048, 512)	12	31302262784
+blk.31.ffn_down_exps.weight	(512, 2048, 512)	12	31302852608
+blk.31.ffn_down_shexp.weight	(512, 2048)	14	31604842496
+blk.31.ffn_gate_exps.weight	(2048, 512, 512)	12	31605702656
+blk.31.ffn_gate_inp.weight	(2048, 512)	0	31907692544
+blk.31.ffn_gate_inp_shexp.weight	(2048,)	0	31911886848
+blk.31.ffn_gate_shexp.weight	(2048, 512)	39	31911895040
+blk.31.ffn_up_exps.weight	(2048, 512, 512)	12	31912452096
+blk.31.ffn_up_shexp.weight	(2048, 512)	39	32214441984
+blk.31.post_attention_norm.weight	(2048,)	0	32214999040
+blk.32.attn_gate.weight	(2048, 4096)	12	32215007232
+blk.32.attn_norm.weight	(2048,)	0	32219725824
+blk.32.attn_qkv.weight	(2048, 8192)	13	32219734016
+blk.32.ffn_down_exps.weight	(512, 2048, 512)	14	32231268352
+blk.32.ffn_down_shexp.weight	(512, 2048)	14	32671670272
+blk.32.ffn_gate_exps.weight	(2048, 512, 512)	12	32672530432
+blk.32.ffn_gate_inp.weight	(2048, 512)	0	32974520320
+blk.32.ffn_gate_inp_shexp.weight	(2048,)	0	32978714624
+blk.32.ffn_gate_shexp.weight	(2048, 512)	39	32978722816
+blk.32.ffn_up_exps.weight	(2048, 512, 512)	12	32979279872
+blk.32.ffn_up_shexp.weight	(2048, 512)	39	33281269760
+blk.32.post_attention_norm.weight	(2048,)	0	33281826816
+blk.32.ssm_a	(32,)	0	33281835008
+blk.32.ssm_ba.weight	(2048, 64)	12	33281835136
+blk.32.ssm_conv1d.weight	(4, 8192)	0	33281908864
+blk.32.ssm_dt.bias	(32,)	0	33282039936
+blk.32.ssm_norm.weight	(128,)	0	33282040064
+blk.32.ssm_out.weight	(4096, 2048)	13	33282040576
+blk.33.attn_gate.weight	(2048, 4096)	12	33287807744
+blk.33.attn_norm.weight	(2048,)	0	33292526336
+blk.33.attn_qkv.weight	(2048, 8192)	13	33292534528
+blk.33.ffn_down_exps.weight	(512, 2048, 512)	12	33304068864
+blk.33.ffn_down_shexp.weight	(512, 2048)	14	33606058752
+blk.33.ffn_gate_exps.weight	(2048, 512, 512)	12	33606918912
+blk.33.ffn_gate_inp.weight	(2048, 512)	0	33908908800
+blk.33.ffn_gate_inp_shexp.weight	(2048,)	0	33913103104
+blk.33.ffn_gate_shexp.weight	(2048, 512)	39	33913111296
+blk.33.ffn_up_exps.weight	(2048, 512, 512)	12	33913668352
+blk.33.ffn_up_shexp.weight	(2048, 512)	39	34215658240
+blk.33.post_attention_norm.weight	(2048,)	0	34216215296
+blk.33.ssm_a	(32,)	0	34216223488
+blk.33.ssm_ba.weight	(2048, 64)	12	34216223616
+blk.33.ssm_conv1d.weight	(4, 8192)	0	34216297344
+blk.33.ssm_dt.bias	(32,)	0	34216428416
+blk.33.ssm_norm.weight	(128,)	0	34216428544
+blk.33.ssm_out.weight	(4096, 2048)	13	34216429056
+blk.34.attn_gate.weight	(2048, 4096)	12	34222196224
+blk.34.attn_norm.weight	(2048,)	0	34226914816
+blk.34.attn_qkv.weight	(2048, 8192)	13	34226923008
+blk.34.ffn_down_exps.weight	(512, 2048, 512)	12	34238457344
+blk.34.ffn_down_shexp.weight	(512, 2048)	14	34540447232
+blk.34.ffn_gate_exps.weight	(2048, 512, 512)	12	34541307392
+blk.34.ffn_gate_inp.weight	(2048, 512)	0	34843297280
+blk.34.ffn_gate_inp_shexp.weight	(2048,)	0	34847491584
+blk.34.ffn_gate_shexp.weight	(2048, 512)	39	34847499776
+blk.34.ffn_up_exps.weight	(2048, 512, 512)	12	34848056832
+blk.34.ffn_up_shexp.weight	(2048, 512)	39	35150046720
+blk.34.post_attention_norm.weight	(2048,)	0	35150603776
+blk.34.ssm_a	(32,)	0	35150611968
+blk.34.ssm_ba.weight	(2048, 64)	12	35150612096
+blk.34.ssm_conv1d.weight	(4, 8192)	0	35150685824
+blk.34.ssm_dt.bias	(32,)	0	35150816896
+blk.34.ssm_norm.weight	(128,)	0	35150817024
+blk.34.ssm_out.weight	(4096, 2048)	13	35150817536
+blk.35.attn_k.weight	(2048, 512)	12	35156584704
+blk.35.attn_k_norm.weight	(256,)	0	35157174528
+blk.35.attn_norm.weight	(2048,)	0	35157175552
+blk.35.attn_output.weight	(4096, 2048)	12	35157183744
+blk.35.attn_q.weight	(2048, 8192)	12	35161902336
+blk.35.attn_q_norm.weight	(256,)	0	35171339520
+blk.35.attn_v.weight	(2048, 512)	14	35171340544
+blk.35.ffn_down_exps.weight	(512, 2048, 512)	14	35172200704
+blk.35.ffn_down_shexp.weight	(512, 2048)	14	35612602624
+blk.35.ffn_gate_exps.weight	(2048, 512, 512)	12	35613462784
+blk.35.ffn_gate_inp.weight	(2048, 512)	0	35915452672
+blk.35.ffn_gate_inp_shexp.weight	(2048,)	0	35919646976
+blk.35.ffn_gate_shexp.weight	(2048, 512)	39	35919655168
+blk.35.ffn_up_exps.weight	(2048, 512, 512)	12	35920212224
+blk.35.ffn_up_shexp.weight	(2048, 512)	39	36222202112
+blk.35.post_attention_norm.weight	(2048,)	0	36222759168
+blk.36.attn_gate.weight	(2048, 4096)	12	36222767360
+blk.36.attn_norm.weight	(2048,)	0	36227485952
+blk.36.attn_qkv.weight	(2048, 8192)	13	36227494144
+blk.36.ffn_down_exps.weight	(512, 2048, 512)	12	36239028480
+blk.36.ffn_down_shexp.weight	(512, 2048)	14	36541018368
+blk.36.ffn_gate_exps.weight	(2048, 512, 512)	12	36541878528
+blk.36.ffn_gate_inp.weight	(2048, 512)	0	36843868416
+blk.36.ffn_gate_inp_shexp.weight	(2048,)	0	36848062720
+blk.36.ffn_gate_shexp.weight	(2048, 512)	39	36848070912
+blk.36.ffn_up_exps.weight	(2048, 512, 512)	12	36848627968
+blk.36.ffn_up_shexp.weight	(2048, 512)	39	37150617856
+blk.36.post_attention_norm.weight	(2048,)	0	37151174912
+blk.36.ssm_a	(32,)	0	37151183104
+blk.36.ssm_ba.weight	(2048, 64)	12	37151183232
+blk.36.ssm_conv1d.weight	(4, 8192)	0	37151256960
+blk.36.ssm_dt.bias	(32,)	0	37151388032
+blk.36.ssm_norm.weight	(128,)	0	37151388160
+blk.36.ssm_out.weight	(4096, 2048)	13	37151388672
+blk.37.attn_gate.weight	(2048, 4096)	12	37157155840
+blk.37.attn_norm.weight	(2048,)	0	37161874432
+blk.37.attn_qkv.weight	(2048, 8192)	13	37161882624
+blk.37.ffn_down_exps.weight	(512, 2048, 512)	12	37173416960
+blk.37.ffn_down_shexp.weight	(512, 2048)	14	37475406848
+blk.37.ffn_gate_exps.weight	(2048, 512, 512)	12	37476267008
+blk.37.ffn_gate_inp.weight	(2048, 512)	0	37778256896
+blk.37.ffn_gate_inp_shexp.weight	(2048,)	0	37782451200
+blk.37.ffn_gate_shexp.weight	(2048, 512)	39	37782459392
+blk.37.ffn_up_exps.weight	(2048, 512, 512)	12	37783016448
+blk.37.ffn_up_shexp.weight	(2048, 512)	39	38085006336
+blk.37.post_attention_norm.weight	(2048,)	0	38085563392
+blk.37.ssm_a	(32,)	0	38085571584
+blk.37.ssm_ba.weight	(2048, 64)	12	38085571712
+blk.37.ssm_conv1d.weight	(4, 8192)	0	38085645440
+blk.37.ssm_dt.bias	(32,)	0	38085776512
+blk.37.ssm_norm.weight	(128,)	0	38085776640
+blk.37.ssm_out.weight	(4096, 2048)	13	38085777152
+blk.38.attn_gate.weight	(2048, 4096)	12	38091544320
+blk.38.attn_norm.weight	(2048,)	0	38096262912
+blk.38.attn_qkv.weight	(2048, 8192)	13	38096271104
+blk.38.ffn_down_exps.weight	(512, 2048, 512)	14	38107805440
+blk.38.ffn_down_shexp.weight	(512, 2048)	14	38548207360
+blk.38.ffn_gate_exps.weight	(2048, 512, 512)	12	38549067520
+blk.38.ffn_gate_inp.weight	(2048, 512)	0	38851057408
+blk.38.ffn_gate_inp_shexp.weight	(2048,)	0	38855251712
+blk.38.ffn_gate_shexp.weight	(2048, 512)	39	38855259904
+blk.38.ffn_up_exps.weight	(2048, 512, 512)	12	38855816960
+blk.38.ffn_up_shexp.weight	(2048, 512)	39	39157806848
+blk.38.post_attention_norm.weight	(2048,)	0	39158363904
+blk.38.ssm_a	(32,)	0	39158372096
+blk.38.ssm_ba.weight	(2048, 64)	12	39158372224
+blk.38.ssm_conv1d.weight	(4, 8192)	0	39158445952
+blk.38.ssm_dt.bias	(32,)	0	39158577024
+blk.38.ssm_norm.weight	(128,)	0	39158577152
+blk.38.ssm_out.weight	(4096, 2048)	13	39158577664
+blk.39.attn_k.weight	(2048, 512)	12	39164344832
+blk.39.attn_k_norm.weight	(256,)	0	39164934656
+blk.39.attn_norm.weight	(2048,)	0	39164935680
+blk.39.attn_output.weight	(4096, 2048)	12	39164943872
+blk.39.attn_q.weight	(2048, 8192)	12	39169662464
+blk.39.attn_q_norm.weight	(256,)	0	39179099648
+blk.39.attn_v.weight	(2048, 512)	12	39179100672
+blk.39.ffn_down_exps.weight	(512, 2048, 512)	12	39179690496
+blk.39.ffn_down_shexp.weight	(512, 2048)	14	39481680384
+blk.39.ffn_gate_exps.weight	(2048, 512, 512)	12	39482540544
+blk.39.ffn_gate_inp.weight	(2048, 512)	0	39784530432
+blk.39.ffn_gate_inp_shexp.weight	(2048,)	0	39788724736
+blk.39.ffn_gate_shexp.weight	(2048, 512)	39	39788732928
+blk.39.ffn_up_exps.weight	(2048, 512, 512)	12	39789289984
+blk.39.ffn_up_shexp.weight	(2048, 512)	39	40091279872
+blk.39.post_attention_norm.weight	(2048,)	0	40091836928
+blk.40.attn_gate.weight	(2048, 4096)	12	40091845120
+blk.40.attn_norm.weight	(2048,)	0	40096563712
+blk.40.attn_qkv.weight	(2048, 8192)	13	40096571904
+blk.40.ffn_down_exps.weight	(512, 2048, 512)	12	40108106240
+blk.40.ffn_down_shexp.weight	(512, 2048)	14	40410096128
+blk.40.ffn_gate_exps.weight	(2048, 512, 512)	12	40410956288
+blk.40.ffn_gate_inp.weight	(2048, 512)	0	40712946176
+blk.40.ffn_gate_inp_shexp.weight	(2048,)	0	40717140480
+blk.40.ffn_gate_shexp.weight	(2048, 512)	39	40717148672
+blk.40.ffn_up_exps.weight	(2048, 512, 512)	12	40717705728
+blk.40.ffn_up_shexp.weight	(2048, 512)	39	41019695616
+blk.40.post_attention_norm.weight	(2048,)	0	41020252672
+blk.40.ssm_a	(32,)	0	41020260864
+blk.40.ssm_ba.weight	(2048, 64)	12	41020260992
+blk.40.ssm_conv1d.weight	(4, 8192)	0	41020334720
+blk.40.ssm_dt.bias	(32,)	0	41020465792
+blk.40.ssm_norm.weight	(128,)	0	41020465920
+blk.40.ssm_out.weight	(4096, 2048)	13	41020466432
+blk.41.attn_gate.weight	(2048, 4096)	12	41026233600
+blk.41.attn_norm.weight	(2048,)	0	41030952192
+blk.41.attn_qkv.weight	(2048, 8192)	13	41030960384
+blk.41.ffn_down_exps.weight	(512, 2048, 512)	14	41042494720
+blk.41.ffn_down_shexp.weight	(512, 2048)	14	41482896640
+blk.41.ffn_gate_exps.weight	(2048, 512, 512)	12	41483756800
+blk.41.ffn_gate_inp.weight	(2048, 512)	0	41785746688
+blk.41.ffn_gate_inp_shexp.weight	(2048,)	0	41789940992
+blk.41.ffn_gate_shexp.weight	(2048, 512)	39	41789949184
+blk.41.ffn_up_exps.weight	(2048, 512, 512)	12	41790506240
+blk.41.ffn_up_shexp.weight	(2048, 512)	39	42092496128
+blk.41.post_attention_norm.weight	(2048,)	0	42093053184
+blk.41.ssm_a	(32,)	0	42093061376
+blk.41.ssm_ba.weight	(2048, 64)	12	42093061504
+blk.41.ssm_conv1d.weight	(4, 8192)	0	42093135232
+blk.41.ssm_dt.bias	(32,)	0	42093266304
+blk.41.ssm_norm.weight	(128,)	0	42093266432
+blk.41.ssm_out.weight	(4096, 2048)	13	42093266944
+blk.42.attn_gate.weight	(2048, 4096)	12	42099034112
+blk.42.attn_norm.weight	(2048,)	0	42103752704
+blk.42.attn_qkv.weight	(2048, 8192)	13	42103760896
+blk.42.ffn_down_exps.weight	(512, 2048, 512)	14	42115295232
+blk.42.ffn_down_shexp.weight	(512, 2048)	14	42555697152
+blk.42.ffn_gate_exps.weight	(2048, 512, 512)	12	42556557312
+blk.42.ffn_gate_inp.weight	(2048, 512)	0	42858547200
+blk.42.ffn_gate_inp_shexp.weight	(2048,)	0	42862741504
+blk.42.ffn_gate_shexp.weight	(2048, 512)	39	42862749696
+blk.42.ffn_up_exps.weight	(2048, 512, 512)	12	42863306752
+blk.42.ffn_up_shexp.weight	(2048, 512)	39	43165296640
+blk.42.post_attention_norm.weight	(2048,)	0	43165853696
+blk.42.ssm_a	(32,)	0	43165861888
+blk.42.ssm_ba.weight	(2048, 64)	12	43165862016
+blk.42.ssm_conv1d.weight	(4, 8192)	0	43165935744
+blk.42.ssm_dt.bias	(32,)	0	43166066816
+blk.42.ssm_norm.weight	(128,)	0	43166066944
+blk.42.ssm_out.weight	(4096, 2048)	13	43166067456
+blk.43.attn_k.weight	(2048, 512)	12	43171834624
+blk.43.attn_k_norm.weight	(256,)	0	43172424448
+blk.43.attn_norm.weight	(2048,)	0	43172425472
+blk.43.attn_output.weight	(4096, 2048)	12	43172433664
+blk.43.attn_q.weight	(2048, 8192)	12	43177152256
+blk.43.attn_q_norm.weight	(256,)	0	43186589440
+blk.43.attn_v.weight	(2048, 512)	12	43186590464
+blk.43.ffn_down_exps.weight	(512, 2048, 512)	14	43187180288
+blk.43.ffn_down_shexp.weight	(512, 2048)	14	43627582208
+blk.43.ffn_gate_exps.weight	(2048, 512, 512)	12	43628442368
+blk.43.ffn_gate_inp.weight	(2048, 512)	0	43930432256
+blk.43.ffn_gate_inp_shexp.weight	(2048,)	0	43934626560
+blk.43.ffn_gate_shexp.weight	(2048, 512)	39	43934634752
+blk.43.ffn_up_exps.weight	(2048, 512, 512)	12	43935191808
+blk.43.ffn_up_shexp.weight	(2048, 512)	39	44237181696
+blk.43.post_attention_norm.weight	(2048,)	0	44237738752
+blk.44.attn_gate.weight	(2048, 4096)	12	44237746944
+blk.44.attn_norm.weight	(2048,)	0	44242465536
+blk.44.attn_qkv.weight	(2048, 8192)	13	44242473728
+blk.44.ffn_down_exps.weight	(512, 2048, 512)	14	44254008064
+blk.44.ffn_down_shexp.weight	(512, 2048)	14	44694409984
+blk.44.ffn_gate_exps.weight	(2048, 512, 512)	12	44695270144
+blk.44.ffn_gate_inp.weight	(2048, 512)	0	44997260032
+blk.44.ffn_gate_inp_shexp.weight	(2048,)	0	45001454336
+blk.44.ffn_gate_shexp.weight	(2048, 512)	39	45001462528
+blk.44.ffn_up_exps.weight	(2048, 512, 512)	12	45002019584
+blk.44.ffn_up_shexp.weight	(2048, 512)	39	45304009472
+blk.44.post_attention_norm.weight	(2048,)	0	45304566528
+blk.44.ssm_a	(32,)	0	45304574720
+blk.44.ssm_ba.weight	(2048, 64)	12	45304574848
+blk.44.ssm_conv1d.weight	(4, 8192)	0	45304648576
+blk.44.ssm_dt.bias	(32,)	0	45304779648
+blk.44.ssm_norm.weight	(128,)	0	45304779776
+blk.44.ssm_out.weight	(4096, 2048)	13	45304780288
+blk.45.attn_gate.weight	(2048, 4096)	12	45310547456
+blk.45.attn_norm.weight	(2048,)	0	45315266048
+blk.45.attn_qkv.weight	(2048, 8192)	13	45315274240
+blk.45.ffn_down_exps.weight	(512, 2048, 512)	14	45326808576
+blk.45.ffn_down_shexp.weight	(512, 2048)	14	45767210496
+blk.45.ffn_gate_exps.weight	(2048, 512, 512)	12	45768070656
+blk.45.ffn_gate_inp.weight	(2048, 512)	0	46070060544
+blk.45.ffn_gate_inp_shexp.weight	(2048,)	0	46074254848
+blk.45.ffn_gate_shexp.weight	(2048, 512)	39	46074263040
+blk.45.ffn_up_exps.weight	(2048, 512, 512)	12	46074820096
+blk.45.ffn_up_shexp.weight	(2048, 512)	39	46376809984
+blk.45.post_attention_norm.weight	(2048,)	0	46377367040
+blk.45.ssm_a	(32,)	0	46377375232
+blk.45.ssm_ba.weight	(2048, 64)	12	46377375360
+blk.45.ssm_conv1d.weight	(4, 8192)	0	46377449088
+blk.45.ssm_dt.bias	(32,)	0	46377580160
+blk.45.ssm_norm.weight	(128,)	0	46377580288
+blk.45.ssm_out.weight	(4096, 2048)	13	46377580800
+blk.46.attn_gate.weight	(2048, 4096)	12	46383347968
+blk.46.attn_norm.weight	(2048,)	0	46388066560
+blk.46.attn_qkv.weight	(2048, 8192)	13	46388074752
+blk.46.ffn_down_exps.weight	(512, 2048, 512)	14	46399609088
+blk.46.ffn_down_shexp.weight	(512, 2048)	14	46840011008
+blk.46.ffn_gate_exps.weight	(2048, 512, 512)	12	46840871168
+blk.46.ffn_gate_inp.weight	(2048, 512)	0	47142861056
+blk.46.ffn_gate_inp_shexp.weight	(2048,)	0	47147055360
+blk.46.ffn_gate_shexp.weight	(2048, 512)	39	47147063552
+blk.46.ffn_up_exps.weight	(2048, 512, 512)	12	47147620608
+blk.46.ffn_up_shexp.weight	(2048, 512)	39	47449610496
+blk.46.post_attention_norm.weight	(2048,)	0	47450167552
+blk.46.ssm_a	(32,)	0	47450175744
+blk.46.ssm_ba.weight	(2048, 64)	12	47450175872
+blk.46.ssm_conv1d.weight	(4, 8192)	0	47450249600
+blk.46.ssm_dt.bias	(32,)	0	47450380672
+blk.46.ssm_norm.weight	(128,)	0	47450380800
+blk.46.ssm_out.weight	(4096, 2048)	13	47450381312
+blk.47.attn_k.weight	(2048, 512)	12	47456148480
+blk.47.attn_k_norm.weight	(256,)	0	47456738304
+blk.47.attn_norm.weight	(2048,)	0	47456739328
+blk.47.attn_output.weight	(4096, 2048)	12	47456747520
+blk.47.attn_q.weight	(2048, 8192)	12	47461466112
+blk.47.attn_q_norm.weight	(256,)	0	47470903296
+blk.47.attn_v.weight	(2048, 512)	14	47470904320
+blk.47.ffn_down_exps.weight	(512, 2048, 512)	14	47471764480
+blk.47.ffn_down_shexp.weight	(512, 2048)	14	47912166400
+blk.47.ffn_gate_exps.weight	(2048, 512, 512)	12	47913026560
+blk.47.ffn_gate_inp.weight	(2048, 512)	0	48215016448
+blk.47.ffn_gate_inp_shexp.weight	(2048,)	0	48219210752
+blk.47.ffn_gate_shexp.weight	(2048, 512)	39	48219218944
+blk.47.ffn_up_exps.weight	(2048, 512, 512)	12	48219776000
+blk.47.ffn_up_shexp.weight	(2048, 512)	39	48521765888
+blk.47.post_attention_norm.weight	(2048,)	0	48522322944

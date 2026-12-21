@@ -855,7 +855,8 @@ TEST(CudaMoeStreamingTest, PackedAQ8) { check_packed_aq(aether::QuantFormat::AQ8
 // Zero attention and an identity LM head expose every residual component as a logit.
 void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, int tokens = 0,
                       bool fused = false, int malformed = 0,
-                      std::vector<float>* parity = nullptr, bool host_only = false) {
+                      std::vector<float>* parity = nullptr, bool host_only = false,
+                      bool shared_mx = false) {
   if (!host_only && (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available()))
     GTEST_SKIP();
   constexpr int h = 256, m = 512;
@@ -890,7 +891,7 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   file.write("GGUF", 4);
   put(3u);
   constexpr int dense = 3 * h;
-  put(uint64_t((tokens ? 22 : 13) - int(fused)));
+  put(uint64_t((tokens ? 22 : 13) - int(fused) + 4 * int(shared_mx)));
   put(uint64_t(tokens ? 8 : 7));
   str("general.architecture");
   put(8u);
@@ -940,11 +941,16 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   std::vector<std::byte> gates;
   auto slab = [&](std::string name, int rows, int cols, uint32_t type) {
     const bool aq2 = type == aether::ExpertTypes::aq2;
-    const int stride = type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : aq2 ? 12 : 18;
-    const int block = aq2 || type == 2 ? 32 : 256;
+    const int stride = type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 :
+                       type == 39 ? 17 : aq2 ? 12 : 18;
+    const int block = aq2 || type == 2 || type == 39 ? 32 : 256;
     std::vector<std::byte> bytes(2 * rows * cols / block * stride);
     for (size_t i = 0; i < bytes.size(); i += stride) {
       for (int j = 0; j < stride; ++j) bytes[i + j] = std::byte(rng() & 255);
+      if (type == 39) {
+        bytes[i] = std::byte{119};
+        continue;
+      }
       const auto d = aether::f32_to_f16(type == 13 ? 0.00004f : type == 12 ? 0.00008f : type == 14 ? 0.00002f : 0.002f);
       std::memcpy(bytes.data() + i + (type == 14 ? 208 : 0), &d, 2);
       if (type == 12 || type == 13 || aq2) {
@@ -979,6 +985,21 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
   auto g = slab("gate", m, h, gate);
   auto u = slab("up", m, h, up);
   auto d = slab("down", h, m, down);
+  if (shared_mx) {
+    // Identity E2M1 projections, F32 down and a zero scalar gate (sigmoid = 1/2).
+    std::vector<std::byte> packed(h * h / 32 * 17);
+    std::vector<float> identity(h * h);
+    for (int i = 0; i < h; ++i) {
+      int pos = (i * h + i) / 32 * 17;
+      packed[pos] = std::byte{127};
+      packed[pos + 1 + i % 16] = std::byte(i % 32 < 16 ? 2 : 32);
+      identity[i * h + i] = 1;
+    }
+    tensor("blk.0.ffn_gate_shexp", {h, h}, 39, packed);
+    tensor("blk.0.ffn_up_shexp", {h, h}, 39, packed);
+    tensor("blk.0.ffn_down_shexp", {h, h}, 0, std::as_bytes(std::span(identity)));
+    tensor("blk.0.ffn_gate_inp_shexp", {h}, 0, std::as_bytes(std::span(matrix).first(h)));
+  }
   if (tokens) {
     for (auto name : {"blk.1.attn_norm", "blk.1.ffn_norm"})
       tensor(name, {h}, 0, std::as_bytes(std::span(ones)));
@@ -1008,6 +1029,9 @@ void check_gguf_slabs(uint32_t gate, uint32_t up, uint32_t down, size_t slot, in
     return float(std::inner_product(v.begin(), v.end(), w.begin() + row * v.size(), 0.));
   };
   auto input = normalize(x);
+  if (shared_mx) {
+    for (int i = 0; i < h; ++i) x[i] += .5f * input[i] * input[i] / (1 + std::exp(-input[i]));
+  }
   std::vector<float> first_only;
   for (int e = 0; e < 2; ++e) {
     std::vector<float> swi(m);
@@ -1146,6 +1170,10 @@ TEST(QuantTest, HostFusedSlabQ5K) {
   check_gguf_slabs(13, 13, 13, 270336, 0, true, 0, nullptr, true);
 }
 TEST(CudaMoeStreamingTest, SlabQ5K) { check_gguf_slabs(13, 13, 13, 270336); }
+TEST(CudaMoeStreamingTest, MXFP4RoutedMixed) { check_gguf_slabs(39, 12, 14, 250880); }
+TEST(CudaMoeStreamingTest, MXFP4SharedMixedRouted) {
+  check_gguf_slabs(12, 13, 14, 271360, 0, false, 0, nullptr, false, true);
+}
 TEST(CudaMoeStreamingTest, SlabMixedQ5K) { check_gguf_slabs(12, 13, 14, 271360); }
 TEST(CudaMoeStreamingTest, SlabQ6K) { check_gguf_slabs(14, 14, 14, 322560); }
 TEST(CudaMoeStreamingTest, FusedAndSeparateForwardPrefetchParity) {
@@ -1487,3 +1515,61 @@ void check_q5k_reference(bool cuda) {
 
 TEST(QuantTest, Q5KIndependentReference) { check_q5k_reference(false); }
 TEST(CudaMoeStreamingTest, Q5KIndependentReference) { check_q5k_reference(true); }
+
+namespace {
+void check_mxfp4(bool cuda) {
+  using namespace aether;
+  constexpr int rows = 12, cols = 64;
+  constexpr float levels[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+  std::vector<std::byte> raw(rows * 34);
+  std::vector<float> x(cols * cols), expected(rows * cols), got(expected.size());
+  for (int i = 0; i < cols; ++i) x[i * cols + i] = 1;
+  for (int b = 0; b < rows * 2; ++b) {
+    int e = b < 3 ? b : b == 3 ? 252 : 120 + b;
+    auto block = std::span(raw).subspan(17 * b, 17);
+    block[0] = std::byte(e);
+    for (int j = 0; j < 16; ++j) block[j + 1] = std::byte(j | ((15 - j) << 4));
+    float decoded[32];
+    ASSERT_TRUE(gguf_dequantize_row(39, block, decoded));
+    for (int j = 0; j < 32; ++j) {
+      int code = j < 16 ? j : 31 - j;
+      float ref = std::ldexp(levels[code % 8], e - 127);
+      if (code >= 8) ref = -ref;
+      EXPECT_EQ(decoded[j], ref);
+      expected[(b % 2 * 32 + j) * rows + b / 2] = ref;
+    }
+  }
+  float edge[32];
+  raw[0] = std::byte{255};
+  ASSERT_TRUE(gguf_dequantize_row(39, std::span(raw).first(17), edge));
+  EXPECT_EQ(edge[1], std::ldexp(1.f, 127));
+  EXPECT_TRUE(std::isinf(edge[2]));
+  EXPECT_FALSE(gguf_dequantize_row(39, std::span(raw).first(16), edge));
+  raw[0] = std::byte{0};
+  if (!cuda) {
+    for (int b = 0; b < cols; ++b)
+      ASSERT_TRUE(matvec_gguf_cpu(std::span(got).subspan(b * rows, rows), raw, 39, rows, cols,
+                                  std::span(x).subspan(b * cols, cols)));
+  } else {
+    auto& drv = CudaDriver::instance();
+    if (aether::testing::aether_skip_gpu_tests() || !drv.available()) GTEST_SKIP();
+    auto gpu = CudaBackend::create(0);
+    ASSERT_TRUE(gpu.is_ok());
+    auto buf = drv.mem_alloc(raw.size() + (x.size() + got.size()) * sizeof(float));
+    ASSERT_TRUE(buf.is_ok());
+    auto dx = buf.value() + raw.size(), dy = dx + x.size() * sizeof(float);
+    ASSERT_TRUE(drv.memcpy_htod(buf.value(), raw.data(), raw.size()));
+    ASSERT_TRUE(drv.memcpy_htod(dx, x.data(), x.size() * sizeof(float)));
+    ASSERT_TRUE(drv.stream_synchronize(nullptr));
+    ASSERT_TRUE(gpu.value()->launch_projection(dy, buf.value(), DType::U8, QuantFormat::None,
+                                                39, true, dx, cols, rows, cols));
+    ASSERT_TRUE(drv.stream_synchronize(gpu.value()->stream()));
+    ASSERT_TRUE(drv.memcpy_dtoh(got.data(), dy, got.size() * sizeof(float)));
+    drv.mem_free(buf.value());
+  }
+  EXPECT_EQ(got, expected);
+}
+}  // namespace
+
+TEST(QuantTest, MXFP4IndependentReference) { check_mxfp4(false); }
+TEST(CudaMoeStreamingTest, MXFP4IndependentReference) { check_mxfp4(true); }

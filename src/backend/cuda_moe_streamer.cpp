@@ -28,6 +28,10 @@ bool valid_projection(const TensorView& v, uint32_t type, int32_t rows, int32_t 
       if (cols % 32) return false;
       row_bytes = size_t(cols / 32) * 12;
     } else switch (static_cast<GgmlType>(type)) {
+      case GgmlType::MXFP4:
+        if (cols % 32) return false;
+        row_bytes = size_t(cols / 32) * 17;
+        break;
       case GgmlType::Q4_0:
       case GgmlType::Q8_0:
         if (cols % 32) return false;
