@@ -203,7 +203,9 @@ TEST(Qwen35HybridTest, MRopeAndPartialRopeMath) {
   }
 }
 
-void check_hybrid_gguf(bool fused) {
+enum class BadProjection { None, Alpha, Beta };
+
+void check_hybrid_gguf(bool fused, BadProjection bad = BadProjection::None) {
   AdapterTemp tmp;
   const auto path = tmp.dir / "qwen35.gguf";
 
@@ -248,6 +250,7 @@ void check_hybrid_gguf(bool fused) {
     std::string name;
     std::vector<uint64_t> dims;
     std::vector<uint8_t> bytes;
+    uint32_t type = 0;
   };
   std::vector<Spec> specs;
   auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, float base, float step) {
@@ -274,7 +277,13 @@ void check_hybrid_gguf(bool fused) {
     add_f32("blk.0.ssm_ba.weight", {H, 2 * VH}, 0.01f, 0.002f);
   } else {
     add_f32("blk.0.ssm_alpha.weight", {H, VH}, 0.01f, 0.003f);
-    add_f32("blk.0.ssm_beta.weight", {H, VH}, 0.01f, 0.002f);
+    if (bad == BadProjection::Alpha) specs.back().dims.push_back(1);  // correct numel, wrong rank
+    if (bad == BadProjection::Beta) {
+      // A valid MXFP4 block, but only 32 of the required 64 elements.
+      specs.push_back({"blk.0.ssm_beta.weight", {32, 1}, std::vector<uint8_t>(17), 39});
+    } else {
+      add_f32("blk.0.ssm_beta.weight", {H, VH}, 0.01f, 0.002f);
+    }
   }
   add_f32("blk.0.ssm_out.weight", {INNER, H}, 0.02f, 0.004f);
   add_f32("blk.0.ssm_conv1d.weight", {CONV_K, CONV_DIM}, 0.1f, 0.02f);
@@ -330,7 +339,7 @@ void check_hybrid_gguf(bool fused) {
     push_str(buf, sp.name);
     push_u32(buf, static_cast<uint32_t>(sp.dims.size()));
     for (uint64_t d : sp.dims) push_u64(buf, d);
-    push_u32(buf, 0);
+    push_u32(buf, sp.type);
     push_u64(buf, data_off);
     data_off += sp.bytes.size();
   }
@@ -341,6 +350,23 @@ void check_hybrid_gguf(bool fused) {
     std::ofstream out(path, std::ios::binary);
     ASSERT_TRUE(out.good());
     out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+  }
+
+  if (bad != BadProjection::None) {
+    if (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available())
+      GTEST_SKIP();
+    auto file = aether::GgufFile::open(path);
+    ASSERT_TRUE(file.is_ok()) << file.status().message;
+    auto cfg = aether::ModelConfig::load_from_gguf(*file.value());
+    ASSERT_TRUE(cfg.is_ok()) << cfg.status().message;
+    auto gpu = aether::CudaBackend::create(0);
+    ASSERT_TRUE(gpu.is_ok()) << gpu.status().message;
+    auto runner = aether::CudaModelRunner::create_from_gguf(*gpu.value(), cfg.value(), *file.value(), 32);
+    ASSERT_FALSE(runner.is_ok());
+    EXPECT_EQ(runner.status().code, aether::ErrorCode::BoundsError);
+    const char* name = bad == BadProjection::Alpha ? "blk.0.ssm_alpha.weight" : "blk.0.ssm_beta.weight";
+    EXPECT_NE(runner.status().message.find(name), std::string::npos) << runner.status().message;
+    return;
   }
 
   {
@@ -419,6 +445,12 @@ void check_hybrid_gguf(bool fused) {
 }
 
 TEST(Qwen35HybridTest, SyntheticQwen35GgufExecutesAndIgnoresNextnLayer) { check_hybrid_gguf(false); }
+TEST(Qwen35HybridTest, RejectsMalformedAlphaWithValidBeta) {
+  check_hybrid_gguf(false, BadProjection::Alpha);
+}
+TEST(Qwen35HybridTest, RejectsMalformedBetaWithValidAlpha) {
+  check_hybrid_gguf(false, BadProjection::Beta);
+}
 TEST(Qwen35HybridTest, GroupedFusedBetaAlpha) { check_hybrid_gguf(true); }
 
 }  // namespace

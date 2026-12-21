@@ -57,3 +57,5 @@ Rates come from server timings. One request per mode, zero prefix hits, SSE seco
 Windows Release with CMake --parallel 2 and MSVC /MP1. Serial CTest (-C Release -j 1) passed 97/97 enabled, zero skips, ProjectionProfile and ProjectionTiming disabled. The focused subset (MXFP4, SlabMixed, GroupedFused and SyntheticQwen35) passed 9/9. Live test_server_api.py passed 21/21 with AETHER_TEST_CUDA=1. The Python MoE hybrid and PyTorch parity suites passed 4/4 using tokenizers 0.22.2 from an isolated temporary directory.
 
 An initial incremental binary returned HTTP 500 with nonfinite shared expert outputs. Rebuilding the GGUF reader restored the expected packed bytes. MXFP4RowLayout now asserts that a 32 by 2 tensor maps to 34 bytes and rejects partial rows. Both final requests above used the rebuilt binary without debugging instrumentation.
+
+The separate-projection validation follow-up passed 99/99 enabled Release tests, zero skips and the same two disabled profiles. The expanded focused set passed 11/11 including separate CUDA rejection of rank-three alpha and undersized MXFP4 beta. Live metrics above were measured before this follow-up on the unchanged fused path.

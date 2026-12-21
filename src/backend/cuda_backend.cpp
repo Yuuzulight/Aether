@@ -1505,9 +1505,17 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
         gl.alpha_proj = alpha.value();
         if (vram_budget_bytes && runner->total_vram_bytes_ > vram_budget_bytes)
           return Status::err(ErrorCode::OutOfMemory, "VRAM budget exceeded uploading " + ba);
-      } else {
-        if (st) st = check_and_upload(p + "ssm_alpha.weight", true, gl.alpha_proj);
-        if (st) st = check_and_upload(p + "ssm_beta.weight", true, gl.beta_proj);
+      } else if (st) {
+        // Decode and prefill use the configured dimensions. Check both descriptors
+        // before allocating either projection, including packed GGUF weights.
+        const auto alpha = p + "ssm_alpha.weight";
+        const auto beta = p + "ssm_beta.weight";
+        for (const auto& name : {alpha, beta}) {
+          auto weight = load_gguf_linear_2d(gguf, name, runner->delta_vh_, cfg.hidden_size);
+          if (!weight) return weight.status();
+        }
+        st = check_and_upload(alpha, true, gl.alpha_proj);
+        if (st) st = check_and_upload(beta, true, gl.beta_proj);
       }
       if (st) st = check_and_upload(p + "ssm_out.weight", true, gl.ssm_out);
       if (st) st = up_f32(p + "ssm_conv1d.weight", gl.conv1d_w);
