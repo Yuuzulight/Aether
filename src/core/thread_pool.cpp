@@ -4,7 +4,12 @@
 
 namespace aether {
 
-ThreadPool::ThreadPool(size_t num_threads) {
+ThreadPool::ThreadPool(size_t num_threads)
+    : ThreadPool(num_threads, [](std::function<void()> run) {
+        return std::thread(std::move(run));
+      }) {}
+
+ThreadPool::ThreadPool(size_t num_threads, const Spawn& spawn) {
   if (num_threads == 0) {
     const unsigned hw = std::thread::hardware_concurrency();
     num_threads_ = hw > 0 ? static_cast<size_t>(hw) : 1;
@@ -15,13 +20,19 @@ ThreadPool::ThreadPool(size_t num_threads) {
   if (num_threads_ > 1) {
     // Spawn (num_threads_ - 1) workers; the caller participates as well.
     workers_.reserve(num_threads_ - 1);
-    for (size_t i = 0; i < num_threads_ - 1; ++i) {
-      workers_.emplace_back([this] { worker_loop(); });
+    try {
+      for (size_t i = 0; i < num_threads_ - 1; ++i)
+        workers_.push_back(spawn([this] { worker_loop(); }));
+    } catch (...) {
+      shutdown();
+      throw;
     }
   }
 }
 
-ThreadPool::~ThreadPool() {
+ThreadPool::~ThreadPool() { shutdown(); }
+
+void ThreadPool::shutdown() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stop_ = true;

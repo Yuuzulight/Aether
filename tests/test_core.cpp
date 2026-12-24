@@ -94,3 +94,25 @@ TEST(CoreThreadPoolTest, ParallelForCoversAllIndices) {
 }
 
 }  // namespace
+
+namespace aether {
+struct ThreadPoolTestAccess {
+  static void fail_second(int& attempts, std::atomic<int>& exits) {
+    ThreadPool pool(3, [&](std::function<void()> run) {
+      if (++attempts == 2) throw std::runtime_error("spawn");
+      return std::thread([run, &exits] {
+        run();
+        ++exits;
+      });
+    });
+  }
+};
+
+TEST(ThreadPoolConstruction, JoinsBeforeRethrowing) {
+  int attempts = 0;
+  std::atomic<int> exits{0};
+  EXPECT_THROW(ThreadPoolTestAccess::fail_second(attempts, exits), std::runtime_error);
+  EXPECT_EQ(attempts, 2);
+  EXPECT_EQ(exits.load(), 1);
+}
+}  // namespace aether
