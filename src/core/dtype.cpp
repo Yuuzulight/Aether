@@ -97,7 +97,8 @@ uint16_t f32_to_f16(float value) {
   if (unbiased > 15) {
     return static_cast<uint16_t>(sign | 0x7C00u);  // overflow to inf
   }
-  if (unbiased < -24) {
+  // Exponent -25 straddles the tie between zero and the smallest half.
+  if (unbiased < -25) {
     return sign;  // underflow to signed zero
   }
   if (unbiased < -14) {

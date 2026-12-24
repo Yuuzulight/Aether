@@ -221,9 +221,9 @@ Result<SequenceState> SequenceState::create_kv(const ModelConfig& cfg, int32_t m
     return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be positive");
   }
   const int32_t kv_stride = cfg.num_key_value_heads * cfg.head_dim;
-  if ((kv_stride % 32) != 0) {
+  if (kv_quant == QuantFormat::AQ8_0 && (kv_stride % 32) != 0) {
     return Status::err(ErrorCode::InvalidArgument,
-                       "Quantized KV cache requires num_key_value_heads * head_dim divisible by 32");
+                       "AQ8_0 KV cache requires num_key_value_heads * head_dim divisible by 32");
   }
   SequenceState state;
   state.max_seq_len_ = max_seq_len;

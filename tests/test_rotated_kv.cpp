@@ -15,6 +15,54 @@ namespace {
 using namespace aether;
 using Vec = std::vector<float>;
 
+TEST(RotatedKV, FactoryTail) {
+  ModelConfig cfg{};
+  cfg.num_hidden_layers = 1;
+  cfg.num_key_value_heads = 2;
+  cfg.head_dim = 50;
+  EXPECT_FALSE(SequenceState::create_kv(cfg, 2, QuantFormat::AQ8_0));
+  auto state = SequenceState::create_kv(cfg, 2, QuantFormat::AQ4_0);
+  ASSERT_TRUE(state);
+  EXPECT_EQ(state.value().total_byte_size(), 2 * 2 * 2 * 2 * 18);
+  auto* layer = state.value().quantized_kv_layer(0);
+  ASSERT_NE(layer, nullptr);
+  Vec row(100), k, v;
+  row[49] = 100;
+  row[50] = -0.01f;
+  ASSERT_TRUE(layer->write_kv(1, row, row));
+  ASSERT_TRUE(layer->read_kv_range(2, k, v));
+  EXPECT_EQ(k, v);
+  EXPECT_NEAR(k.at(149), 100, 0.1);
+  EXPECT_NEAR(k.at(150), -0.01, 1e-5);
+}
+
+// Single impulses whose normalized FWHT peak / 7 rounds to the float
+// immediately below, exactly at, and immediately above the half-way point.
+std::array<float, 4> tiny_impulses() {
+  constexpr float tie = 1.1801117807408446e-6f;
+  return {std::nextafter(tie, 0.f), tie, std::nextafter(tie, 1.f), 0x1p-19f};
+}
+
+TEST(RotatedKV, Underflow) {
+  constexpr float tie = 0x1p-25f;
+  const float below = std::nextafter(tie, 0.f), above = std::nextafter(tie, 1.f);
+  const float scales[] = {below, tie, above};
+  EXPECT_EQ(f32_to_f16(-tie), 0x8000);
+  EXPECT_EQ(f32_to_f16(-above), 0x8001);
+  const unsigned codes[] = {0x88, 0x88, 0xcc, 0xee};
+  for (int i = 0; i < 4; ++i) {
+    Vec x(32);
+    x[0] = tiny_impulses()[i];
+    std::array<std::byte, 18> block{};
+    ASSERT_TRUE(pack_kv4(x, 32, block));
+    ASSERT_TRUE(fwht_inplace(x));
+    if (i < 3) EXPECT_EQ(x[0] / 7, scales[i]);
+    EXPECT_EQ(block[0], std::byte(i >= 2));
+    EXPECT_EQ(block[1], std::byte{0});
+    for (int j = 2; j < 18; ++j) EXPECT_EQ(block[j], std::byte(codes[i]));
+  }
+}
+
 TEST(RotatedKV, Cpu) {
   for (int d : {1, 15, 31, 32, 33, 65, 128}) {
     QuantizedKvCacheLayerState cache(2, 2, d, QuantFormat::AQ4_0);
@@ -89,9 +137,17 @@ void exercise(CudaBackend& gpu, int d) {
   for (Vec* x : {&q, &k, &v})
     for (float& f : *x) f = float(int(rng() % 8193) - 4096) / 4096;
   std::fill_n(k.begin(), d, 0.f);
+  if (d == 32) {
+    // Device K and V are checked byte for byte against pack_kv4 below.
+    for (int i = 0; i < 4; ++i) {
+      std::fill_n(k.begin() + i*d, d, 0.f);
+      std::fill_n(v.begin() + i*d, d, 0.f);
+      k[i*d] = v[i*d] = tiny_impulses()[i];
+    }
+  }
   Vec f16, q8;
   for (auto mode : {CudaKV::F16, CudaKV::AQ8, CudaKV::AQ4}) {
-    if (d % 32 && mode != CudaKV::AQ4) continue;
+    if ((d % 32 || d == 32) && mode != CudaKV::AQ4) continue;
     const int cap = d == 64 ? 32768 : total;
     const size_t bytes = cap * kh * kv_head_bytes(mode, d);
     std::cout << "dim=" << d << " mode=" << int(mode) << " KV=" << 2*bytes << '\n';
@@ -183,7 +239,7 @@ TEST(RotatedKV, Device) {
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
   auto gpu = CudaBackend::create();
   ASSERT_TRUE(gpu) << gpu.status().message;
-  for (int d : {1, 31, 33, 64, 97, 129}) {
+  for (int d : {1, 31, 32, 33, 50, 64, 97, 129}) {
     exercise(*gpu.value(), d);
     ASSERT_FALSE(HasFatalFailure());
   }
