@@ -94,3 +94,60 @@ TEST(CoreThreadPoolTest, ParallelForCoversAllIndices) {
 }
 
 }  // namespace
+
+namespace aether {
+struct ThreadPoolTestAccess {
+  static void fail_second(int& attempts, std::atomic<int>& exits) {
+    ThreadPool pool(3, [&](std::function<void()> run) {
+      if (++attempts == 2) throw std::runtime_error("spawn");
+      return std::thread([run, &exits] {
+        run();
+        ++exits;
+      });
+    });
+  }
+};
+
+TEST(ThreadPoolConstruction, JoinsBeforeRethrowing) {
+  int attempts = 0;
+  std::atomic<int> exits{0};
+  EXPECT_THROW(ThreadPoolTestAccess::fail_second(attempts, exits), std::runtime_error);
+  EXPECT_EQ(attempts, 2);
+  EXPECT_EQ(exits.load(), 1);
+}
+}  // namespace aether
+
+#include "aether/backend/projection_reads.hpp"
+#include <chrono>
+
+TEST(ProjectionReads, OverlapAndDrainEvenOnPartialFailure) {
+  aether::ThreadPool pool(3);
+  for (int fail : {-1, 0, 1, 2}) {
+    std::mutex mutex;
+    std::condition_variable ready;
+    int entered = 0;
+    int finished[3]{};
+    bool timeout = false;
+    const bool staged = aether::read_projections(&pool, [&](size_t i) {
+      std::unique_lock lock(mutex);
+      ++entered;
+      ready.notify_all();
+      if (!ready.wait_for(lock, std::chrono::seconds(2), [&] { return entered == 3; }))
+        timeout = true;
+      ++finished[i];
+      return static_cast<int>(i) != fail;
+    });
+    EXPECT_EQ(staged, fail < 0);
+    EXPECT_FALSE(timeout);
+    for (int count : finished) EXPECT_EQ(count, 1);
+  }
+}
+
+TEST(ProjectionReads, SerialStopsOnFailure) {
+  int calls = 0;
+  EXPECT_FALSE(aether::read_projections(nullptr, [&](size_t i) {
+    ++calls;
+    return i != 1;
+  }));
+  EXPECT_EQ(calls, 2);
+}

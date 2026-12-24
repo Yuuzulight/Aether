@@ -26,6 +26,10 @@ class ThreadPool {
                     size_t min_chunk = 1);
 
  private:
+  friend struct ThreadPoolTestAccess;
+  using Spawn = std::function<std::thread(std::function<void()>)>;
+  ThreadPool(size_t num_threads, const Spawn& spawn);
+  void shutdown();
   struct TaskState {
     const std::function<void(size_t, size_t)>* fn = nullptr;
     size_t total = 0;
