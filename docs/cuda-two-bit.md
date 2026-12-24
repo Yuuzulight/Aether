@@ -35,7 +35,12 @@ runtime, model download or third-party kernel required.
   with 1 KiB shared scratch per CTA and no global expanded matrix. Synchronize
   the backend stream before consuming output and order any other-stream
   uploads first. launch_projection accepts AQ2_0 via QuantFormat and
-  FWHT256 via the private kFwht256 packed tag. Prefill repeats GEMV per
+  FWHT256 via the private kFwht256 packed tag. Both require a TwoBitBuffers
+  argument carrying the actual logical rows and columns, exact packed
+  tensor bytes, output capacity and input capacity in bytes. The runner
+  obtains these from upload and runtime allocations. External callers must
+  supply truthful sizes. The entire batch is checked before its first
+  launch, including overlap and pointer overflow. Prefill repeats GEMV per
   token. This is a backend interface for caller-packed Trellis buffers.
   No Trellis GGUF type, exporter, model loader or quality claim is implied.
 
@@ -134,3 +139,22 @@ free VRAM 13,313 MiB in the continuous log through testing. No game match
 or guard stop occurred. After test exit no test process remained, GPU
 utilization was 0%, and 14,002 MiB was free (1,978 MiB used compared
 with 1,973 MiB at initial inspection).
+
+## Prefill bounds regression after 8ee3e968
+
+Release CPU CTest with GPU skips recorded 69 passes, 42 skips, two
+disabled and zero failures. On RTX 5080 all four two-bit tests and seven
+Packed* MoE tests passed. A second two-bit run with the large cases enabled
+reproduced the MAE and cosine table above. The synthetic AQ2 model rejected
+a 16 x 64 output head (384 bytes against 768 required), a 64 x 32 head
+with the same byte count as the expected 32 x 64, and a reshaped attention
+matrix at runner creation. The valid model passed decode, forward_sequence
+and verify_draft. Its maximum decode error was 2.98023e-7.
+
+Both formats also rejected short capacities and equal-byte wrong shapes
+at projection dispatch. A nine-token sentinel test checks that no earlier
+output changes on a short final token. FWHT256 remains caller-packed, so
+these are backend tests, with no FWHT model loader coverage. The guard
+sampled at most 58.7% host RAM and at least 13,331 MiB free VRAM through
+testing, with no game match. After exit no test process remained and the
+GPU reported 14,030 MiB free at 0% utilization.

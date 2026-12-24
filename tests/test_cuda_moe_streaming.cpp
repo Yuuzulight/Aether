@@ -30,7 +30,7 @@ namespace {
 std::filesystem::path write_synthetic_moe_checkpoint(const std::filesystem::path& tag, aether::ModelConfig& cfg_out,
     aether::QuantFormat format = aether::QuantFormat::None, aether::QuantManifest* manifest = nullptr,
     bool dense = false, bool embedding_only = false, bool mixed = false, bool hybrid = false,
-    bool pack_attention = false) {
+    bool pack_attention = false, bool short_head = false) {
   auto dir = std::filesystem::temp_directory_path() / tag;
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -98,7 +98,7 @@ std::filesystem::path write_synthetic_moe_checkpoint(const std::filesystem::path
   std::vector<std::pair<std::string, aether::Tensor>> tensors;
   tensors.emplace_back("model.embed_tokens.weight", make_f32({32, 64}, 0.25f));
   tensors.emplace_back("model.norm.weight", make_f32({64}, 0.1f, 1.0f));
-  tensors.emplace_back("lm_head.weight", make_f32({32, 64}, 0.2f));
+  tensors.emplace_back("lm_head.weight", make_f32({short_head ? 16 : 32, 64}, 0.2f));
 
   for (int l = 0; l < 2; ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
@@ -839,6 +839,15 @@ void check_packed_aq(aether::QuantFormat format, size_t slot, bool mixed = false
   ASSERT_TRUE(runner.value()->forward_sequence(packed_prompt, observed).is_ok());
   EXPECT_EQ(runner.value()->prefill_batches(), 1u);
   for (int i = 0; i < cfg.vocab_size; ++i) EXPECT_NEAR(expected[i], observed[i], 1e-3f);
+  if (pack_attention) {
+    runner.value()->reset_kv();
+    aether::VerificationStats verification;
+    std::vector<std::vector<float>> logits;
+    ASSERT_TRUE(runner.value()->verify_draft(packed_prompt, logits, verification));
+    ASSERT_EQ(logits.size(), packed_prompt.size());
+    ASSERT_TRUE(aether::CudaDriver::instance().stream_synchronize(cuda.value()->stream()));
+    for (int i = 0; i < cfg.vocab_size; ++i) EXPECT_NEAR(expected[i], logits.back()[i], 1e-3f);
+  }
   EXPECT_EQ(stats.bytes_padding, 0u);
   if (format == aether::QuantFormat::AQ2_0) {
     EXPECT_EQ(stats.bytes_aq2, mixed ? 122880u : 184320u);
@@ -849,6 +858,43 @@ void check_packed_aq(aether::QuantFormat format, size_t slot, bool mixed = false
 }
 
 TEST(CudaMoeStreamingTest, PackedAQ2) { check_packed_aq(aether::QuantFormat::AQ2_0, 9216); }
+TEST(CudaMoeStreamingTest, PackedAQ2RejectsWrongModelShapeBeforePrefill) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  auto cuda = CudaBackend::create();
+  ASSERT_TRUE(cuda);
+  for (bool short_head : {true, false}) {
+    ModelConfig cfg;
+    QuantManifest manifest;
+    auto archive = SafetensorsArchive::open(write_synthetic_moe_checkpoint(
+        short_head ? "aether_aq2_short_head" : "aether_aq2_wrong_shape", cfg,
+        QuantFormat::AQ2_0, &manifest, false, false, false, false, true, short_head));
+    ASSERT_TRUE(archive);
+    auto& head = manifest.tensors.at("lm_head.weight");
+    ASSERT_EQ(head.rows, short_head ? 16 : 32);
+    ASSERT_EQ(head.cols, 64);
+    auto tensor = archive.value()->tensor(head.name);
+    ASSERT_TRUE(tensor);
+    ASSERT_EQ(tensor.value().byte_size, short_head ? 384u : 768u);
+    auto reject = [&](const std::string& name) {
+      auto runner = CudaModelRunner::create(*cuda.value(), cfg, *archive.value(), 16, 0, &manifest);
+      ASSERT_FALSE(runner);
+      EXPECT_EQ(runner.status().code, ErrorCode::BoundsError);
+      EXPECT_NE(runner.status().message.find(name), std::string::npos);
+      EXPECT_TRUE(CudaDriver::instance().stream_synchronize(cuda.value()->stream()));
+    };
+    if (!short_head) std::swap(head.rows, head.cols);
+    reject(head.name);
+    if (!short_head) {
+      std::swap(head.rows, head.cols);
+      auto& q = manifest.tensors.at("model.layers.0.self_attn.q_proj.weight");
+      q.rows = 32;
+      q.cols = 128;
+      reject(q.name);
+    }
+  }
+}
+
 TEST(CudaMoeStreamingTest, PackedAQ2AttentionAndHead) {
   check_packed_aq(aether::QuantFormat::AQ2_0, 9216, false, true);
 }

@@ -271,6 +271,44 @@ Status CudaBackend::launch_matvec_quant(CuDevicePtr d_out, CuDevicePtr d_w, bool
       fn, ceil_div(out_dim, 8), 1, 1, 256, 1, 1, 0, stream_, params);
 }
 
+Status CudaBackend::validate_two_bit_weights(TwoBit format, int64_t rows, int64_t cols,
+                                              TwoBitBuffers buffers) {
+  if (rows <= 0 || cols <= 0 || rows > INT32_MAX || cols > INT32_MAX ||
+      buffers.rows != rows || buffers.cols != cols ||
+      (format != TwoBit::AQ2_0 && format != TwoBit::FWHT256))
+    return Status::err(ErrorCode::BoundsError, "Invalid two-bit tensor shape");
+  // With both dimensions bounded by INT32_MAX even a padded matrix fits uint64_t.
+  const uint64_t stride = format == TwoBit::AQ2_0 ? ((cols + 31) / 32) * 12
+                                                  : ((cols + 255) / 256) * kTrellisBlockBytes;
+  if (stride * rows != buffers.weights)
+    return Status::err(ErrorCode::BoundsError, "Invalid packed tensor byte count");
+  return Status::ok();
+}
+
+Status CudaBackend::launch_two_bit_batch(TwoBit format, uint32_t batch, uint32_t rows,
+                                         uint32_t cols, CuDevicePtr w, CuDevicePtr y,
+                                         CuDevicePtr x, TwoBitBuffers buffers) {
+  auto st = validate_two_bit_weights(format, rows, cols, buffers);
+  if (!st) return st;
+  const uint64_t step_y = uint64_t(rows) * 4, step_x = uint64_t(cols) * 4;
+  if (!batch || !x || !y || !w || batch > buffers.output / step_y ||
+      batch > buffers.input / step_x || w > UINT64_MAX - buffers.weights ||
+      y > UINT64_MAX - step_y * batch || x > UINT64_MAX - step_x * batch)
+    return Status::err(ErrorCode::BoundsError, "Invalid two-bit batch range");
+  // Check all rows before the first enqueue, including cross-token overlaps.
+  const auto end_y = y + step_y * batch, end_x = x + step_x * batch;
+  if ((y < end_x && x < end_y) || (w < end_y && y < w + buffers.weights) ||
+      (w < end_x && x < w + buffers.weights))
+    return Status::err(ErrorCode::BoundsError, "Overlapping two-bit batch");
+  for (uint32_t i = 0; i < batch; ++i) {
+    st = launch_two_bit(format, rows, cols, w, buffers.weights,
+                        y + i * step_y, buffers.output - i * step_y,
+                        x + i * step_x, buffers.input - i * step_x);
+    if (!st) return st;
+  }
+  return Status::ok();
+}
+
 Status CudaBackend::launch_two_bit(TwoBit format, uint32_t rows, uint32_t cols,
                                     CuDevicePtr weights, size_t weight_bytes,
                                     CuDevicePtr out, size_t out_bytes,
@@ -295,15 +333,11 @@ Status CudaBackend::launch_two_bit(TwoBit format, uint32_t rows, uint32_t cols,
 }
 
 Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
-                                       CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim) {
+                                       CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim,
+                                       TwoBitBuffers buffers) {
   CuFunction fn = nullptr;
-  if (ggml_type == kFwht256) {
-    if (!d_x || in_dim > INT32_MAX || out_dim > INT32_MAX)
-      return Status::err(ErrorCode::InvalidArgument, "Invalid FWHT projection");
-    return launch_two_bit(TwoBit::FWHT256, out_dim, in_dim, d_w,
-                          size_t(out_dim) * ceil_div(in_dim, 256) * kTrellisBlockBytes,
-                          d_out, size_t(out_dim) * 4, d_x, size_t(in_dim) * 4);
-  }
+  if (ggml_type == kFwht256)
+    return launch_two_bit_batch(TwoBit::FWHT256, 1, out_dim, in_dim, d_w, d_out, d_x, buffers);
   if (in_dim == 0 || in_dim % (ggml_type >= 12 && ggml_type <= 14 ? 256 : 32))
     return Status::err(ErrorCode::InvalidArgument, "Incomplete GGUF block");
   if (dp4a_ && projection_index(ggml_type) >= 0 && in_dim >= 128)
@@ -387,7 +421,12 @@ Status CudaBackend::launch_dp4a(CuDevicePtr out, CuDevicePtr w, uint32_t type, C
 
 Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtype, QuantFormat fmt,
                                       uint32_t type, bool gguf, CuDevicePtr x,
-                                      uint32_t batch, uint32_t rows, uint32_t cols) {
+                                      uint32_t batch, uint32_t rows, uint32_t cols,
+                                      TwoBitBuffers buffers) {
+  if ((!gguf && fmt == QuantFormat::AQ2_0) ||
+      (gguf && (type == kFwht256 || type == ExpertTypes::aq2)))
+    return launch_two_bit_batch(gguf && type == kFwht256 ? TwoBit::FWHT256 : TwoBit::AQ2_0,
+                                batch, rows, cols, w, out, x, buffers);
   auto index = projection_index(gguf ? type : fmt == QuantFormat::AQ4_0 ? 2 : 0);
   if (!batch || !rows || !cols || (index >= 0 && cols % (index ? 256 : 32)))
     return Status::err(ErrorCode::InvalidArgument, "Invalid projection dimensions");
@@ -410,8 +449,7 @@ Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtyp
     // Count successful batched launches only. A singleton uses matvec.
     if (b == 64) ++b64_launches_;
     else if (b == 32) ++b32_launches_;
-    else if (b > 1 && (gguf ? type != 13 && type != 39 && type != ExpertTypes::aq2 &&
-                              type != kFwht256 : fmt != QuantFormat::AQ2_0))
+    else if (b > 1 && !(gguf && (type == 13 || type == 39)))
       ++b8_launches_;
     batch -= b;
     out += size_t(b) * rows * sizeof(float);
@@ -423,25 +461,16 @@ Status CudaBackend::launch_projection(CuDevicePtr out, CuDevicePtr w, DType dtyp
 Status CudaBackend::launch_gemm_b8(CuDevicePtr d_out, CuDevicePtr d_w, DType w_dtype,
                                    QuantFormat qfmt, uint32_t ggml_type, bool is_gguf_quant,
                                    CuDevicePtr d_x, uint32_t batch, uint32_t out_dim,
-                                   uint32_t in_dim) {
+                                   uint32_t in_dim, TwoBitBuffers buffers) {
   if (batch == 0 || batch > 8) {
     return Status::err(ErrorCode::InvalidArgument, "GEMM b8 batch must be in 1..8");
   }
-  if (!is_gguf_quant && qfmt == QuantFormat::AQ2_0) {
-    if (!d_x || in_dim % 32 || in_dim > INT32_MAX || out_dim > INT32_MAX)
-      return Status::err(ErrorCode::InvalidArgument, "Invalid AQ2 projection");
-    const size_t stride = size_t(in_dim / 32) * 12;
-    for (uint32_t i = 0; i < batch; ++i) {
-      auto st = launch_two_bit(TwoBit::AQ2_0, out_dim, in_dim, d_w, out_dim * stride,
-                               d_out, size_t(out_dim) * 4, d_x, size_t(in_dim) * 4);
-      if (!st) return st;
-      d_out += size_t(out_dim) * 4;
-      d_x += size_t(in_dim) * 4;
-    }
-    return Status::ok();
-  }
-  if (is_gguf_quant && (ggml_type == 13 || ggml_type == 39 ||
-                         ggml_type == ExpertTypes::aq2 || ggml_type == kFwht256)) {
+  if ((!is_gguf_quant && qfmt == QuantFormat::AQ2_0) ||
+      (is_gguf_quant && (ggml_type == kFwht256 || ggml_type == ExpertTypes::aq2)))
+    return launch_two_bit_batch(is_gguf_quant && ggml_type == kFwht256
+                                    ? TwoBit::FWHT256 : TwoBit::AQ2_0,
+                                batch, out_dim, in_dim, d_w, d_out, d_x, buffers);
+  if (is_gguf_quant && (ggml_type == 13 || ggml_type == 39)) {
     // Reuse the packed decode kernel for each prefill token.
     for (uint32_t i = 0; i < batch; ++i) {
       auto st = launch_matvec_gguf(d_out, d_w, ggml_type, d_x, out_dim, in_dim);
@@ -937,9 +966,21 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_tensor(
       // convolution and other specialized operators on their previous path.
       if (spec.format == QuantFormat::AQ2_0 &&
           (name.ends_with("_proj.weight") || name == "lm_head.weight")) {
-        if (spec.cols <= 0 || spec.cols > INT32_MAX || spec.cols % 32 ||
-            spec.rows <= 0 || spec.rows > INT32_MAX ||
-            size_t(spec.rows) * (spec.cols / 32) * 12 != tv.byte_size)
+        const int64_t hidden = cfg_.hidden_size;
+        const int64_t q = int64_t(cfg_.num_attention_heads) * cfg_.head_dim;
+        const int64_t kv = int64_t(cfg_.num_key_value_heads) * cfg_.head_dim;
+        int64_t rows = hidden, cols = hidden;
+        if (name == "lm_head.weight") rows = cfg_.vocab_size;
+        else if (name.ends_with(".q_proj.weight")) rows = q;
+        else if (name.ends_with(".k_proj.weight") || name.ends_with(".v_proj.weight")) rows = kv;
+        else if (name.ends_with(".o_proj.weight")) cols = q;
+        else if (name.ends_with(".down_proj.weight")) cols = cfg_.intermediate_size;
+        else if (name.ends_with(".gate_proj.weight") || name.ends_with(".up_proj.weight"))
+          rows = cfg_.intermediate_size;
+        else return Status::err(ErrorCode::InvalidArgument, "Unknown AQ2 projection: " + name);
+        if (tv.dtype != DType::U8 || spec.cols % 32 ||
+            !CudaBackend::validate_two_bit_weights(CudaBackend::TwoBit::AQ2_0, rows, cols,
+                                                   {spec.rows, spec.cols, tv.byte_size}))
           return Status::err(ErrorCode::BoundsError, "Invalid AQ2 matrix: " + name);
         auto ptr = backend_->upload_bytes(tv.data, tv.byte_size);
         if (!ptr) return ptr.status();
@@ -1178,6 +1219,15 @@ Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_gguf_tensor_f32(
   return GpuTensor{ptr_res.value(), DType::F32, QuantFormat::None, rows, cols, bytes, 0, false};
 }
 
+TwoBitBuffers CudaModelRunner::projection_buffers(const GpuTensor& w, CuDevicePtr out,
+                                                   CuDevicePtr x) const {
+  auto capacity = [&](CuDevicePtr ptr) {
+    auto it = runtime_bytes_.find(ptr);
+    return it == runtime_bytes_.end() ? size_t{0} : it->second;
+  };
+  return {w.rows, w.cols, w.bytes, capacity(out), capacity(x)};
+}
+
 Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const ModelConfig& cfg,
                                                  int32_t max_seq_len, uint64_t vram_budget_bytes) {
   vram_budget_ = vram_budget_bytes;
@@ -1190,6 +1240,7 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
     auto res = drv.mem_alloc(bytes);
     if (!res) return res.status();
     dst = res.value();
+    runtime_bytes_.emplace(dst, bytes);
     owned_allocs_.push_back(dst);
     total_vram_bytes_ += bytes;
     return Status::ok();
@@ -1290,6 +1341,9 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
   if (max_seq_len <= 0) return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be > 0");
+  if (int64_t(cfg.num_attention_heads) * cfg.head_dim > INT32_MAX ||
+      int64_t(cfg.num_key_value_heads) * cfg.head_dim > INT32_MAX)
+    return Status::err(ErrorCode::BoundsError, "CUDA projection width overflow");
   const size_t kv_stride =
       static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim);
   if (storage != CudaKV::F32 &&
@@ -1868,12 +1922,13 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
 
   auto launch_linear = [&](CuDevicePtr dst, const GpuTensor& w, CuDevicePtr x_ptr,
                            uint32_t out_d, uint32_t in_d) -> Status {
+    if (w.qfmt == QuantFormat::AQ2_0 || w.ggml_type == CudaBackend::kFwht256)
+      return backend_->launch_projection(dst, w.ptr, w.dtype, w.qfmt, w.ggml_type,
+                                         w.is_gguf_quant, x_ptr, 1, out_d, in_d,
+                                         projection_buffers(w, dst, x_ptr));
     if (w.is_gguf_quant) {
       return backend_->launch_matvec_gguf(dst, w.ptr, w.ggml_type, x_ptr, out_d, in_d);
     }
-    if (w.qfmt == QuantFormat::AQ2_0)
-      return backend_->launch_two_bit(CudaBackend::TwoBit::AQ2_0, out_d, in_d, w.ptr,
-                                      w.bytes, dst, size_t(out_d)*4, x_ptr, size_t(in_d)*4);
     if (w.qfmt == QuantFormat::AQ8_0 || w.qfmt == QuantFormat::AQ4_0) {
       return backend_->launch_matvec_quant(dst, w.ptr, w.qfmt == QuantFormat::AQ4_0,
                                            x_ptr, out_d, in_d);
@@ -2061,7 +2116,7 @@ Status CudaModelRunner::forward_embedding(std::span<const float> embedding, int3
   if (static_cast<int32_t>(embedding.size()) != cfg_.hidden_size) {
     return Status::err(ErrorCode::BoundsError, "CUDA embedding size mismatch");
   }
-  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
+  if (compute_logits && logits_out.size() != size_t(cfg_.vocab_size)) {
     return Status::err(ErrorCode::BoundsError, "logits_out size mismatch");
   }
   if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -2106,7 +2161,7 @@ Status CudaModelRunner::forward_token_pos_impl(int32_t token_id, int32_t kv_pos,
   if (token_id < 0 || token_id >= cfg_.vocab_size) {
     return Status::err(ErrorCode::BoundsError, "Token ID out of range");
   }
-  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
+  if (compute_logits && logits_out.size() != size_t(cfg_.vocab_size)) {
     return Status::err(ErrorCode::BoundsError, "logits_out size mismatch");
   }
   if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -2353,14 +2408,14 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
                                               const std::atomic<bool>* cancel_flag,
                                               std::vector<std::vector<float>>* rows,
                                               VerificationStats* verification, uint32_t cap, MoePrefillWindow window) {
-  const uint32_t batch = static_cast<uint32_t>(tokens.size());
-  if (batch == 0 || batch > static_cast<uint32_t>(prefill_batch_)) {
+  if (tokens.empty() || tokens.size() > prefill_batch_) {
     return Status::err(ErrorCode::InvalidArgument, "Invalid CUDA prefill batch size");
   }
-  if (base_pos < 0 || base_pos + static_cast<int32_t>(batch) > max_seq_len_) {
+  const auto batch = static_cast<uint32_t>(tokens.size());
+  if (base_pos < 0 || int64_t(base_pos) + batch > max_seq_len_) {
     return Status::err(ErrorCode::BoundsError, "CUDA prefill batch exceeds context limit");
   }
-  if (compute_logits && static_cast<int32_t>(logits_out.size()) != cfg_.vocab_size) {
+  if (compute_logits && logits_out.size() != size_t(cfg_.vocab_size)) {
     return Status::err(ErrorCode::BoundsError, "logits_out size mismatch");
   }
   if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -2427,6 +2482,12 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
 
   auto launch_gemm = [&](CuDevicePtr dst, const GpuTensor& w, CuDevicePtr x_ptr,
                          uint32_t out_d, uint32_t in_d) -> Status {
+    // Validate the whole allocation before slicing into tiles. Two-bit
+    // dispatch already uses one GEMV per token, including verification.
+    if (w.qfmt == QuantFormat::AQ2_0 || w.ggml_type == CudaBackend::kFwht256)
+      return backend_->launch_projection(dst, w.ptr, w.dtype, w.qfmt, w.ggml_type,
+                                         w.is_gguf_quant, x_ptr, batch, out_d, in_d,
+                                         projection_buffers(w, dst, x_ptr));
     // Match decode reductions even for packed weights.
     if (verification) {
       for (uint32_t i = 0; i < batch; ++i) {
@@ -2575,7 +2636,8 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
     if (st) {
       st = backend_->launch_gemm_b8(
           d_logits_, lm_head_.ptr, lm_head_.dtype, lm_head_.qfmt, lm_head_.ggml_type,
-          lm_head_.is_gguf_quant, d_xb_, 1, VOCAB, H);
+          lm_head_.is_gguf_quant, d_xb_, 1, VOCAB, H,
+          projection_buffers(lm_head_, d_logits_, d_xb_));
     }
     if (st && lora_) st = apply_lora(-1, Projection::Output, d_xb_, d_logits_, H, VOCAB, 1);
     if (st) st = drv.stream_synchronize(backend_->stream());
@@ -2592,6 +2654,9 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
                                          std::span<float> final_logits_out,
                                          const std::atomic<bool>* cancel_flag) {
   if (tokens.empty()) return Status::err(ErrorCode::InvalidArgument, "Empty token span");
+  if (seq_len_ < 0 || seq_len_ > max_seq_len_ ||
+      tokens.size() > size_t(max_seq_len_ - seq_len_))
+    return Status::err(ErrorCode::BoundsError, "CUDA sequence exceeds context limit");
   if (tokens.size() == 1) {
     return forward_token(tokens[0], seq_len_, final_logits_out, cancel_flag);
   }

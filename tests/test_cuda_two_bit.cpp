@@ -49,6 +49,27 @@ TEST(TwoBitLayout, PackedBlocks) {
   for (int i = 0; i < 4; ++i) EXPECT_EQ(decoded[i], i-1);
 }
 
+TEST(TwoBitLayout, RejectsIncorrectModelShapesAndSizes) {
+  for (auto fmt : {Format::AQ2_0, Format::FWHT256}) {
+    const size_t bytes = fmt == Format::AQ2_0 ? 768 : 2304;
+    auto check = [&](TwoBitBuffers view) {
+      return CudaBackend::validate_two_bit_weights(fmt, 32, 64, view);
+    };
+    EXPECT_TRUE(check({32, 64, bytes}));
+    EXPECT_FALSE(check({16, 64, bytes / 2}));
+    EXPECT_FALSE(check({32, 64, bytes / 2}));
+    EXPECT_FALSE(check({32, 64, bytes + 1}));
+    EXPECT_FALSE(check({32, 64, 0}));
+    EXPECT_FALSE(check({INT64_MAX, 64, bytes}));
+    EXPECT_FALSE(check({32, INT64_MAX, bytes}));
+    EXPECT_FALSE(check({0, 64, bytes}));
+    EXPECT_FALSE(check(fmt == Format::AQ2_0 ? TwoBitBuffers{64, 32, bytes}
+                                            : TwoBitBuffers{32, 32, bytes}));
+    EXPECT_FALSE(CudaBackend::validate_two_bit_weights(
+        fmt, INT64_MAX, 64, {INT64_MAX, 64, bytes}));
+  }
+}
+
 struct Resources {
   CudaDriver& drv = CudaDriver::instance();
   CuDevicePtr w{}, y{}, x{};
@@ -153,7 +174,8 @@ void run(CudaBackend& gpu, Format fmt, int rows, int cols, bool bench) {
       ASSERT_TRUE(d.stream_synchronize(nullptr));
       ASSERT_TRUE(gpu.launch_projection(y, res.w, DType::U8,
                   fw ? QuantFormat::None : QuantFormat::AQ2_0,
-                  fw ? CudaBackend::kFwht256 : 0, fw, extra.x, 2, rows, cols));
+                  fw ? CudaBackend::kFwht256 : 0, fw, extra.x, 2, rows, cols,
+                  {rows, cols, wb, yb, 2*xb}));
       ASSERT_TRUE(d.stream_synchronize(gpu.stream()));
       std::vector<float> both(rows*2);
       ASSERT_TRUE(d.memcpy_dtoh(both.data(), y, both.size()*4));
@@ -182,6 +204,69 @@ void run(CudaBackend& gpu, Format fmt, int rows, int cols, bool bench) {
                 << " GFLOP/s=" << 2.0*rows*cols/us/1000;
     }
     std::cout << std::endl;
+  }
+}
+
+TEST(CudaTwoBit, RejectsBeforeFirstEnqueue) {
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  auto device = CudaBackend::create();
+  ASSERT_TRUE(device);
+  auto& gpu = *device.value();
+  for (auto fmt : {Format::AQ2_0, Format::FWHT256}) {
+    const bool fw = fmt == Format::FWHT256;
+    const auto type = fw ? CudaBackend::kFwht256 : 0u;
+    const auto quant = fw ? QuantFormat::None : QuantFormat::AQ2_0;
+    const size_t bytes = fw ? 2304 : 768;
+    Resources res;
+    auto& d = res.drv;
+    constexpr size_t batch = 9, yb = batch*32*4, xb = batch*64*4;
+    for (auto [ptr, size] : {std::pair{&res.w,bytes}, {&res.y,yb}, {&res.x,xb}}) {
+      auto alloc = d.mem_alloc(size);
+      ASSERT_TRUE(alloc);
+      *ptr = alloc.value();
+    }
+    std::vector<float> sentinel(batch*32, 123.f), got(sentinel.size());
+    std::vector<std::byte> zero(bytes);
+    ASSERT_TRUE(d.memcpy_htod(res.w, zero.data(), bytes));
+    std::vector<float> input(batch*64, 1.f);
+    ASSERT_TRUE(d.memcpy_htod(res.x, input.data(), xb));
+    ASSERT_TRUE(d.memcpy_htod(res.y, sentinel.data(), yb));
+    ASSERT_TRUE(d.stream_synchronize(nullptr));
+    auto project = [&](TwoBitBuffers view, uint32_t n = 9) {
+      return gpu.launch_projection(res.y, res.w, DType::U8, quant, type, fw, res.x,
+                                   n, 32, 64, view);
+    };
+    auto small = [&](TwoBitBuffers view) {
+      return gpu.launch_gemm_b8(res.y, res.w, DType::U8, quant, type, fw, res.x,
+                                1, 32, 64, view);
+    };
+    const TwoBitBuffers good{32, 64, bytes, yb, xb};
+    const TwoBitBuffers wrong = fw ? TwoBitBuffers{32, 32, bytes, yb, xb}
+                                   : TwoBitBuffers{64, 32, bytes, yb, xb};
+    for (auto view : {TwoBitBuffers{}, TwoBitBuffers{16, 64, bytes/2, yb, xb},
+                      TwoBitBuffers{32, 64, bytes/2, yb, xb}, wrong}) {
+      EXPECT_FALSE(project(view));
+      EXPECT_FALSE(small(view));
+      if (fw) EXPECT_FALSE(gpu.launch_matvec_gguf(res.y, res.w, type, res.x, 32, 64, view));
+    }
+    EXPECT_FALSE(project({32, 64, bytes, yb-1, xb}));
+    EXPECT_FALSE(project({32, 64, bytes, yb, xb-1}));
+    EXPECT_FALSE(project(good, UINT32_MAX));
+    EXPECT_FALSE(small({32, 64, bytes, 127, xb}));
+    EXPECT_FALSE(small({32, 64, bytes, yb, 255}));
+    EXPECT_FALSE(gpu.launch_projection(UINT64_MAX-3, res.w, DType::U8, quant, type, fw,
+                                       res.x, batch, 32, 64, good));
+    EXPECT_FALSE(gpu.launch_projection(res.x+256, res.w, DType::U8, quant, type, fw,
+                                       res.x, batch, 32, 64, good));
+    ASSERT_TRUE(d.stream_synchronize(gpu.stream()));
+    ASSERT_TRUE(d.memcpy_dtoh(got.data(), res.y, yb));
+    EXPECT_EQ(got, sentinel);
+    if (fw) ASSERT_TRUE(gpu.launch_matvec_gguf(res.y, res.w, type, res.x, 32, 64, good));
+    ASSERT_TRUE(small(good));
+    ASSERT_TRUE(project(good));
+    ASSERT_TRUE(d.stream_synchronize(gpu.stream()));
+    ASSERT_TRUE(d.memcpy_dtoh(got.data(), res.y, yb));
+    EXPECT_EQ(got, std::vector<float>(got.size(), 0.f));
   }
 }
 
