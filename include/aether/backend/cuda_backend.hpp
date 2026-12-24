@@ -221,11 +221,11 @@ class CudaModelRunner {
       CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0,
       const QuantManifest* quant_manifest = nullptr, bool kv_quant_q8 = false,
-      uint64_t ram_budget_bytes = 0, bool aq4 = false);
+      uint64_t ram_budget_bytes = 0, CudaKV storage = CudaKV::F32);
   static Result<std::unique_ptr<CudaModelRunner>> create_from_gguf(
       CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false,
-      uint64_t ram_budget_bytes = 0, bool aq4 = false);
+      uint64_t ram_budget_bytes = 0, CudaKV storage = CudaKV::F32);
   ~CudaModelRunner();
 
   struct DecodeStats {

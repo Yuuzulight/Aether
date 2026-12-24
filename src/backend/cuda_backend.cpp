@@ -1191,7 +1191,7 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   if (st) st = alloc_tracked(inter_bytes, d_up_);
   if (st) st = alloc_tracked(inter_bytes, d_swi_);
   if (st) st = alloc_tracked(logits_bytes, d_logits_);
-  if (st && kv_mode_ != CudaKV::AQ4) st = alloc_tracked(scores_bytes, d_scores_);
+  if (st && kv_mode_ != CudaKV::AQ4 && kv_mode_ != CudaKV::F16) st = alloc_tracked(scores_bytes, d_scores_);
   if (st) st = alloc_tracked(static_cast<size_t>(rdim) * sizeof(float), d_mrope_cs_);
 
   if (st && kv_mode_ == CudaKV::F32 && !is_moe_ && !is_qwen35_hybrid_ &&
@@ -1222,14 +1222,16 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
 Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
     CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
     int32_t max_seq_len, uint64_t vram_budget_bytes, const QuantManifest* quant_manifest,
-    bool kv_quant_q8, uint64_t ram_budget_bytes, bool aq4) {
+    bool kv_quant_q8, uint64_t ram_budget_bytes, CudaKV storage) {
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
   if (max_seq_len <= 0) return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be > 0");
   const size_t kv_stride =
       static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim);
-  if (aq4 && (kv_quant_q8 || cfg.num_key_value_heads * ((cfg.head_dim + 31ull) / 32) > 65535))
-    return Status::err(ErrorCode::InvalidArgument, "Conflicting or oversized AQ4 KV configuration");
+  if (storage != CudaKV::F32 &&
+      (kv_quant_q8 || (storage != CudaKV::AQ4 && storage != CudaKV::F16) ||
+       cfg.num_key_value_heads * ((cfg.head_dim + 31ull) / 32) > 65535))
+    return Status::err(ErrorCode::InvalidArgument, "Invalid packed KV configuration");
   if (kv_quant_q8 && ((cfg.head_dim % 32) != 0 || (kv_stride % 32) != 0)) {
     return Status::err(ErrorCode::InvalidArgument, "CUDA Q8_0 KV cache requires head_dim % 32 == 0");
   }
@@ -1243,7 +1245,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
   runner->is_moe_ = cfg.is_moe();
   runner->max_seq_len_ = max_seq_len;
   runner->quant_manifest_ = quant_manifest;
-  runner->kv_mode_ = aq4 ? CudaKV::AQ4 : kv_quant_q8 ? CudaKV::AQ8 : CudaKV::F32;
+  runner->kv_mode_ = kv_quant_q8 ? CudaKV::AQ8 : storage;
 
   auto alloc_tracked = [&](size_t bytes, CuDevicePtr& dst) -> Status {
     if (vram_budget_bytes > 0 && runner->total_vram_bytes_ + bytes > vram_budget_bytes) {
@@ -1413,14 +1415,16 @@ Status CudaModelRunner::init_streamer(std::vector<LayerExpertSources> sources,
 Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
     CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
     int32_t max_seq_len, uint64_t vram_budget_bytes, bool kv_quant_q8,
-    uint64_t ram_budget_bytes, bool aq4) {
+    uint64_t ram_budget_bytes, CudaKV storage) {
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
   if (max_seq_len <= 0) return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be > 0");
   const size_t kv_stride =
       static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim);
-  if (aq4 && (kv_quant_q8 || cfg.num_key_value_heads * ((cfg.head_dim + 31ull) / 32) > 65535))
-    return Status::err(ErrorCode::InvalidArgument, "Conflicting or oversized AQ4 KV configuration");
+  if (storage != CudaKV::F32 &&
+      (kv_quant_q8 || (storage != CudaKV::AQ4 && storage != CudaKV::F16) ||
+       cfg.num_key_value_heads * ((cfg.head_dim + 31ull) / 32) > 65535))
+    return Status::err(ErrorCode::InvalidArgument, "Invalid packed KV configuration");
   if (kv_quant_q8 && ((cfg.head_dim % 32) != 0 || (kv_stride % 32) != 0)) {
     return Status::err(ErrorCode::InvalidArgument, "CUDA Q8_0 KV cache requires head_dim % 32 == 0");
   }
@@ -1432,7 +1436,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
   runner->backend_ = &backend;
   runner->cfg_ = cfg;
   runner->max_seq_len_ = max_seq_len;
-  runner->kv_mode_ = aq4 ? CudaKV::AQ4 : kv_quant_q8 ? CudaKV::AQ8 : CudaKV::F32;
+  runner->kv_mode_ = kv_quant_q8 ? CudaKV::AQ8 : storage;
 
   auto alloc_tracked = [&](size_t bytes, CuDevicePtr& dst) -> Status {
     if (vram_budget_bytes > 0 && runner->total_vram_bytes_ + bytes > vram_budget_bytes) {

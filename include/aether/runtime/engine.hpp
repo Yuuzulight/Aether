@@ -57,6 +57,8 @@ struct EngineOptions {
   std::filesystem::path engram_path;
   uint64_t engram_ram_budget_bytes = 0;
   uint64_t engram_vram_budget_bytes = 0;
+  // Explicit CUDA-only half storage for comparison. None still defaults to F32.
+  bool cuda_f16_kv = false;
 };
 
 struct MultimodalImageSpan {

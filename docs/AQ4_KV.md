@@ -4,7 +4,7 @@ Base d2cd84f7af7a5c736ccf84887df949c04562588b, verified clean against local orig
 Use `--kv-quant aq4_0` for CPU or CUDA. The existing CLI already parsed it.
 Previously the CUDA engine passed only an AQ8 boolean, so AQ4 requests took the
 uncompressed F32 route. That route remains the default. F16 below is a dedicated
-half-storage comparison in the low-level CUDA API. AQ8 retains its 34-byte
+half-storage comparison available through the CUDA API and EngineOptions.cuda_f16_kv. AQ8 retains its 34-byte
 groups, existing kernels and aligned-head requirement. No weight format changes.
 
 ## Contract
@@ -84,8 +84,7 @@ kv_store_q8_0_batch and gqa_attention_kv_q8_0. F16 uses the half branch of
 the new kernels. TransformerTest.RotatedCudaCache also forced CUDA through
 InferenceEngine on a two-layer synthetic Qwen3 safetensors model, verified
 2,304 cache bytes and compared five-token forward logits to CPU at 1e-4.
-No external model, GGUF runtime parity, long-context quality, or production
-workload was tested. Timing is sensitive to launch overhead and desktop load.
+This first run used only synthetic fixtures. See the separate GGUF results below. Timing is sensitive to launch overhead and desktop load.
 
 The external tool183 guard was copied outside the tree with immediate
 process-tree termination on stop and a shortened VRAM sampling interval
@@ -104,3 +103,60 @@ build. Driver 621.14. Peak sampled host usage across stages was 55.37%
 rounded up. Final GPU check showed 2,694 MiB used, 13,286 MiB free and
 no remaining worker test process. Local guard logs and raw outputs are in
 `%TEMP%/aq4tautog` (finalgpu.out, engine.out, webcpu.out and matching .ram files).
+
+## Full engine on local Qwen3-1.7B Q4_K_M
+
+Follow-up to 7fea186 on the same RTX 5080. The base engine had no F16 KV mode.
+This revision exposes actual half storage with EngineOptions.cuda_f16_kv,
+requiring explicit CUDA and kv_quant None. This is a C++ option only. The
+CLI default remains F32. F16 and AQ4 use the online attention kernel with
+different storage branches. AQ8 uses its existing separate attention path.
+Timing thus includes implementation differences beyond cache width.
+
+Local D:/models/qwen3/Qwen3-1.7B-Q4_K_M.gguf, 1,282,439,136 bytes,
+SHA256 7AA8E994CDA456B0ABE4A1104A90DA34538A006C8F41AE33513735A483BE1AE5.
+No downloads. Release build using the same cached dependencies with WebP on
+and FETCHCONTENT_FULLY_DISCONNECTED=ON. To reproduce with the guards above,
+set AETHER_SKIP_GPU_TESTS=0 and AETHER_KV_BENCH_GGUF to the local GGUF path,
+then run test_rotated_kv.exe --gtest_filter=RotatedKV.EngineBenchmark.
+
+The test forces CUDA, checks the actual allocated K+V bytes against the
+expected per-mode size for 28 layers, 8 KV heads, dimension 128, 64 slots,
+and records RTX 5080 sm_120 from generation. It compares corresponding
+raw final-position logits across the entire vocabulary of 151,936 for
+three fixed prompts using consecutive IDs starting at 1000 with lengths
+8, 16 and 32. Metrics pool 455,808 values, with no sampling or filtering.
+
+| Same-position logits | MAE | Cosine |
+|---|---:|---:|
+| AQ4 vs F16 | 0.354042120630233 | 0.997811019861095 |
+| AQ4 vs AQ8 | 0.3073850838631 | 0.998237636097403 |
+| AQ8 vs F16 | 0.111168776924957 | 0.999724987652386 |
+
+Full InferenceEngine.generate phase rates use the same 32 input IDs,
+two CPU threads, no prefix reuse or speculation, greedy sampling and nine
+outputs. Every run emitted 198 16 17 18 19 20 21 22 23. Each mode ran one
+warmup then three timed generations, in table order. Rates divide summed
+counts by summed phase time. Decode includes sampling and token emission.
+The first output uses prefill logits, so there are eight incremental model
+forwards per run. The engine's emitted-token convention counts all nine.
+Loading, prompt tokenization and final detokenization are excluded.
+
+| KV | K+V bytes including scales | Prefill tokens/s | Decode forward steps/s | Engine emitted tokens/s |
+|---|---:|---:|---:|---:|
+| F16 | 7,340,032 | 918.517016006116 | 141.364318821304 | 159.034858673967 |
+| AQ8 | 3,899,392 | 935.584062715318 | 159.253842662512 | 179.160572995326 |
+| AQ4 | 2,064,384 | 910.543812807368 | 140.998563577134 | 158.623384024275 |
+
+AQ4 saved cache space but showed no speed advantage here. One short
+sequence, fixed order and three repetitions cannot establish a general
+ranking, quality equivalence or long-context behavior. These timings
+are distinct from the synthetic attention-only rows/s above.
+
+Focused CPU CTest passed 12/12. The CUDA suite passed all three RotatedKV
+tests and the synthetic engine test separately. The guard observed no game
+or competing compute workload at preflight. Peak sampled RAM was 54.292%
+rounded up, minimum sampled free VRAM 12,315 MiB. After teardown the GPU
+reported 1,964 MiB used and 14,016 MiB free with no worker process or
+guard lock left. Raw data under %TEMP%/aq4tautog in real1.out, realengine.out,
+realcpu.out and associated .ram logs.

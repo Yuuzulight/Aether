@@ -1,5 +1,7 @@
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/model/sequence_state.hpp"
+#include "aether/runtime/engine.hpp"
+#include <cstdlib>
 #include "aether/quant/rotated_kv.hpp"
 #include "test_utils.hpp"
 #include <gtest/gtest.h>
@@ -184,6 +186,77 @@ TEST(RotatedKV, Device) {
   for (int d : {1, 31, 33, 64, 97, 129}) {
     exercise(*gpu.value(), d);
     ASSERT_FALSE(HasFatalFailure());
+  }
+}
+}  // namespace
+
+namespace {
+TEST(RotatedKV, EngineBenchmark) {
+  const char* model = std::getenv("AETHER_KV_BENCH_GGUF");
+  if (!model || !*model || aether::testing::aether_skip_gpu_tests()) GTEST_SKIP();
+  ASSERT_TRUE(CudaDriver::instance().available());
+  constexpr int context = 64, reps = 3, outputs = 9;
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 32; ++i) prompt.push_back(1000 + i);
+  Vec f16, q8;
+  for (const auto mode : {CudaKV::F16, CudaKV::AQ8, CudaKV::AQ4}) {
+    EngineOptions opts;
+    opts.device = DeviceSelection::Cuda;
+    opts.num_threads = 2;
+    opts.context_limit = context;
+    opts.enable_prefix_cache = false;
+    opts.cuda_f16_kv = mode == CudaKV::F16;
+    if (mode == CudaKV::AQ8) opts.kv_quant = QuantFormat::AQ8_0;
+    if (mode == CudaKV::AQ4) opts.kv_quant = QuantFormat::AQ4_0;
+    auto loaded = InferenceEngine::load(model, opts);
+    ASSERT_TRUE(loaded) << loaded.status().message;
+    auto& engine = *loaded.value();
+    const auto& cfg = engine.config();
+    ASSERT_EQ(cfg.model_type, "qwen3");
+    ASSERT_EQ(cfg.head_dim % 32, 0);
+    const uint64_t block = mode == CudaKV::F16 ? 64 : mode == CudaKV::AQ8 ? 34 : 18;
+    ASSERT_EQ(engine.cuda_kv_bytes(), 2 * block * context * cfg.num_hidden_layers *
+              cfg.num_key_value_heads * (cfg.head_dim / 32));
+    std::cout << std::setprecision(15) << "mode=" << int(mode) << " bytes=" << engine.cuda_kv_bytes()
+              << " layers=" << cfg.num_hidden_layers << " kv_heads=" << cfg.num_key_value_heads
+              << " hd=" << cfg.head_dim << " vocab=" << cfg.vocab_size << std::endl;
+    Vec logits;
+    for (int n : {8, 16, 32}) {
+      auto result = engine.forward(std::span(prompt).first(n));
+      ASSERT_TRUE(result) << result.status().message;
+      ASSERT_EQ(result.value().size(), cfg.vocab_size);
+      logits.insert(logits.end(), result.value().begin(), result.value().end());
+    }
+    if (mode == CudaKV::F16) f16 = logits;
+    if (mode == CudaKV::AQ8) {
+      q8 = logits;
+      compare("AQ8-F16 logits", q8, f16);
+    }
+    if (mode == CudaKV::AQ4) {
+      compare("AQ4-F16 logits", logits, f16);
+      compare("AQ4-AQ8 logits", logits, q8);
+    }
+    double pf = 0, dec = 0;
+    for (int i = 0; i <= reps; ++i) {
+      auto gen = engine.generate(prompt, outputs);
+      ASSERT_TRUE(gen) << gen.status().message;
+      const auto& r = gen.value();
+      ASSERT_EQ(r.prefix_cache_hit_tokens, 0);
+      ASSERT_EQ(r.generated_tokens.size(), outputs);
+      ASSERT_GT(r.prefill_ms, 0);
+      ASSERT_GT(r.decode_ms, 0);
+      std::cout << r.device_name << " rep=" << i << " prefill_ms=" << r.prefill_ms
+                << " decode_ms=" << r.decode_ms << " tokens=";
+      for (auto id : r.generated_tokens) std::cout << " " << id;
+      std::cout << std::endl;
+      if (i) {
+        pf += r.prefill_ms;
+        dec += r.decode_ms;
+      }
+    }
+    std::cout << "prefill_tps=" << reps * prompt.size() * 1000 / pf
+              << " decode_steps_per_s=" << reps * (outputs - 1) * 1000 / dec
+              << " emitted_per_s=" << reps * outputs * 1000 / dec << std::endl;
   }
 }
 }  // namespace
