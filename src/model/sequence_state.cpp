@@ -1,5 +1,6 @@
 #include "aether/model/sequence_state.hpp"
 
+#include "aether/quant/rotated_kv.hpp"
 #include <algorithm>
 #include <limits>
 
@@ -41,9 +42,10 @@ std::span<const float> KvCacheLayerState::v_span(int32_t length) const {
 
 QuantizedKvCacheLayerState::QuantizedKvCacheLayerState(int32_t max_seq_len, int32_t num_kv_heads,
                                                        int32_t head_dim, QuantFormat kv_fmt)
-    : max_seq_len_(max_seq_len), kv_stride_(num_kv_heads * head_dim), fmt_(kv_fmt) {
+    : max_seq_len_(max_seq_len), kv_stride_(num_kv_heads * head_dim), head_dim_(head_dim), fmt_(kv_fmt) {
   auto rb = quant_row_bytes(fmt_, kv_stride_);
-  row_bytes_ = rb ? rb.value() : 0;
+  row_bytes_ = fmt_ == QuantFormat::AQ4_0 ? num_kv_heads * aq4_kv_bytes(head_dim)
+                                         : (rb ? rb.value() : 0);
   const size_t total = static_cast<size_t>(max_seq_len_) * row_bytes_;
   k_buf_.assign(total, std::byte{0});
   v_buf_.assign(total, std::byte{0});
@@ -64,6 +66,13 @@ Status QuantizedKvCacheLayerState::write_kv(int32_t pos, std::span<const float> 
     return Status::err(ErrorCode::BoundsError, "QuantizedKvCacheLayerState pos out of bounds");
   }
   const size_t off = static_cast<size_t>(pos) * row_bytes_;
+  if (fmt_ == QuantFormat::AQ4_0) {
+    if (k.size() != size_t(kv_stride_) || v.size() != k.size())
+      return Status::err(ErrorCode::InvalidArgument, "Bad KV width");
+    auto st = pack_kv4(k, head_dim_, {k_buf_.data() + off, row_bytes_});
+    if (!st) return st;
+    return pack_kv4(v, head_dim_, {v_buf_.data() + off, row_bytes_});
+  }
   Status st = quantize_row(fmt_, k, std::span<std::byte>(k_buf_.data() + off, row_bytes_));
   if (st) st = quantize_row(fmt_, v, std::span<std::byte>(v_buf_.data() + off, row_bytes_));
   return st;
@@ -80,6 +89,15 @@ Status QuantizedKvCacheLayerState::read_kv_range(int32_t seq_len, std::vector<fl
   for (int32_t p = 0; p < seq_len; ++p) {
     const size_t q_off = static_cast<size_t>(p) * row_bytes_;
     const size_t f_off = static_cast<size_t>(p) * stride;
+    if (fmt_ == QuantFormat::AQ4_0) {
+      auto st = unpack_kv4({k_buf_.data() + q_off, row_bytes_}, head_dim_,
+                           {k_out.data() + f_off, stride});
+      if (!st) return st;
+      st = unpack_kv4({v_buf_.data() + q_off, row_bytes_}, head_dim_,
+                      {v_out.data() + f_off, stride});
+      if (!st) return st;
+      continue;
+    }
     Status st = dequantize_row(fmt_, std::span<const std::byte>(k_buf_.data() + q_off, row_bytes_),
                                std::span<float>(k_out.data() + f_off, stride));
     if (!st) return st;

@@ -157,11 +157,11 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
                               *cb.value(), engine->config_, *engine->archive_,
                               std::max(1, options.context_limit), options.vram_budget_bytes,
                               engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr, kv_q8,
-                              options.ram_budget_bytes)
+                              options.ram_budget_bytes, options.kv_quant == QuantFormat::AQ4_0)
                         : CudaModelRunner::create_from_gguf(
                               *cb.value(), engine->config_, *engine->gguf_,
                               std::max(1, options.context_limit), options.vram_budget_bytes, kv_q8,
-                              options.ram_budget_bytes);
+                              options.ram_budget_bytes, options.kv_quant == QuantFormat::AQ4_0);
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());

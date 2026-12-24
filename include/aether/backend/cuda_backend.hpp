@@ -23,6 +23,12 @@
 
 namespace aether {
 
+enum class CudaKV { F32, AQ8, AQ4, F16 };
+constexpr uint64_t kv_head_bytes(CudaKV mode, uint32_t dim) {
+  if (mode == CudaKV::F32) return 4ull * dim;
+  return ((dim + 31ull) / 32) * (mode == CudaKV::AQ4 ? 18 : mode == CudaKV::AQ8 ? 34 : 64);
+}
+
 class StandaloneEngramRuntime;
 
 struct CudaProjectionStats {
@@ -98,11 +104,11 @@ class CudaBackend final : public Backend {
   Status launch_add_bias_batch(CuDevicePtr d_dst, CuDevicePtr d_bias, DType b_dtype,
                                uint32_t batch, uint32_t dim);
   Status launch_kv_store_batch(CuDevicePtr d_cache, CuDevicePtr d_src, uint32_t base_pos,
-                               uint32_t batch, uint32_t kv_dim, bool q8_kv, CuDevicePtr pos = 0);
+                               uint32_t batch, uint32_t kv_dim, CudaKV mode, CuDevicePtr pos = 0, uint32_t hd = 0);
   Status launch_gqa_prefill(CuDevicePtr d_out, CuDevicePtr d_q, CuDevicePtr d_k, CuDevicePtr d_v,
                             CuDevicePtr d_scores, uint32_t scores_stride, uint32_t base_pos,
                             uint32_t batch, uint32_t num_q_heads, uint32_t num_kv_heads,
-                            uint32_t head_dim, float scale, bool q8_kv);
+                            uint32_t head_dim, float scale, CudaKV mode);
   Status launch_add_inplace(CuDevicePtr d_dst, CuDevicePtr d_src, uint32_t n);
   Status launch_add_bias_inplace(CuDevicePtr d_dst, CuDevicePtr d_bias, DType b_dtype, uint32_t n);
   Status launch_swiglu(CuDevicePtr d_out, CuDevicePtr d_gate, CuDevicePtr d_up, uint32_t n);
@@ -174,6 +180,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_gqa_f32_ = nullptr;
   CuFunction fn_rope_batch_ = nullptr;
   CuFunction fn_bias_batch_f32_ = nullptr, fn_bias_batch_bf16_ = nullptr, fn_bias_batch_f16_ = nullptr;
+  CuFunction fn_store_rotated_ = nullptr, fn_gqa_rotated_ = nullptr;
   CuFunction fn_kv_store_batch_f32_ = nullptr, fn_kv_store_q8_batch_ = nullptr;
   CuFunction fn_gqa_q8_ = nullptr, fn_gqa_prefill_f32_ = nullptr;
   CuFunction fn_gemm_f32_ = nullptr, fn_gemm_bf16_ = nullptr, fn_gemm_f16_ = nullptr;
@@ -214,11 +221,11 @@ class CudaModelRunner {
       CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0,
       const QuantManifest* quant_manifest = nullptr, bool kv_quant_q8 = false,
-      uint64_t ram_budget_bytes = 0);
+      uint64_t ram_budget_bytes = 0, bool aq4 = false);
   static Result<std::unique_ptr<CudaModelRunner>> create_from_gguf(
       CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
       int32_t max_seq_len, uint64_t vram_budget_bytes = 0, bool kv_quant_q8 = false,
-      uint64_t ram_budget_bytes = 0);
+      uint64_t ram_budget_bytes = 0, bool aq4 = false);
   ~CudaModelRunner();
 
   struct DecodeStats {
@@ -253,7 +260,8 @@ class CudaModelRunner {
   uint64_t allocated_vram_bytes() const {
     return total_vram_bytes_ + (lora_ ? lora_->bytes : 0) + (moe_streamer_ ? moe_streamer_->vram_used_bytes() : 0);
   }
-  bool kv_quant_q8() const { return kv_quant_q8_; }
+  uint64_t kv_bytes() const { return kv_bytes_; }
+  bool kv_quant_q8() const { return kv_mode_ == CudaKV::AQ8; }
 
   void set_engram_runtime(StandaloneEngramRuntime* engram) { engram_ = engram; }
   void set_expert_scheduler(ExpertScheduler* scheduler) { expert_scheduler_ = scheduler; }
@@ -363,7 +371,7 @@ class CudaModelRunner {
   bool host_embed_is_gguf_quant_ = false;
   int32_t max_seq_len_ = 0;
   int32_t seq_len_ = 0;
-  bool kv_quant_q8_ = false;
+  CudaKV kv_mode_ = CudaKV::F32;
   uint64_t total_vram_bytes_ = 0;
   uint64_t kv_bytes_ = 0;
 

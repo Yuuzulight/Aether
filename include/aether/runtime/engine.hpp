@@ -102,6 +102,7 @@ class InferenceEngine {
   const std::string& chat_template_raw() const { return chat_template_raw_; }
   bool has_tokenizer() const { return tokenizer_.has_value(); }
   const BpeTokenizer& tokenizer() const { return *tokenizer_; }
+  uint64_t cuda_kv_bytes() const { return cuda_runner_ ? cuda_runner_->kv_bytes() : 0; }
   const MemoryManager& memory_manager() const { return memory_manager_; }
   void set_tier_budget(TierBudget budget);
   Status attach_engram(const std::filesystem::path& path, uint64_t ram_budget_bytes = 0,

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "test_utils.hpp"
 #include "aether/backend/cpu_backend.hpp"
 #include "aether/model/rope.hpp"
 #include "aether/runtime/engine.hpp"
@@ -274,6 +275,34 @@ TEST(TransformerTest, SpeculativeGenerationMatchesStandardGreedy) {
     EXPECT_EQ(r_spec.value().generated_tokens, r_std.value().generated_tokens);
     EXPECT_GT(r_spec.value().speculative_drafted, 0u);
   }
+  std::filesystem::remove_all(dir);
+}
+
+TEST(TransformerTest, RotatedCudaCache) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  const auto dir = write_synthetic_kv32_dir(false);
+  const std::vector<int32_t> prompt = {1, 4, 7, 3, 9};
+  EngineOptions options;
+  options.context_limit = 32;
+  options.num_threads = 1;
+  options.kv_quant = QuantFormat::AQ4_0;
+  options.device = DeviceSelection::Cpu;
+  auto cpu = InferenceEngine::load(dir, options);
+  ASSERT_TRUE(cpu) << cpu.status().message;
+  auto ref = cpu.value()->forward(prompt);
+  ASSERT_TRUE(ref);
+  options.device = DeviceSelection::Cuda;
+  auto gpu = InferenceEngine::load(dir, options);
+  ASSERT_TRUE(gpu) << gpu.status().message;
+  ASSERT_EQ(gpu.value()->cuda_kv_bytes(), 2 * 2 * 32 * 18);
+  auto got = gpu.value()->forward(prompt);
+  ASSERT_TRUE(got) << got.status().message;
+  ASSERT_EQ(got.value().size(), ref.value().size());
+  for (size_t i = 0; i < ref.value().size(); ++i)
+    EXPECT_NEAR(ref.value()[i], got.value()[i], 1e-4f);
+  gpu.value().reset();
+  cpu.value().reset();
   std::filesystem::remove_all(dir);
 }
 
