@@ -1,6 +1,7 @@
 #include "aether/quant/trellis.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -86,6 +87,7 @@ Result<TrellisResult> trellis_quantize_2bit(std::span<const float> vec, bool use
   }
 
   TrellisResult res;
+  res.initial_state = static_cast<uint8_t>(states.front());
   res.scale = scale;
   res.path_bits = std::move(syms);
   res.reconstructed.resize(n);
@@ -104,6 +106,23 @@ Result<TrellisResult> trellis_quantize_2bit(std::span<const float> vec, bool use
   }
   res.mse = err_sq / static_cast<double>(n);
   return res;
+}
+
+Status pack_fwht256(std::span<const float> input, std::span<std::byte> block) {
+  if (input.empty() || input.size() > 256 || block.size() != kTrellisBlockBytes)
+    return Status::err(ErrorCode::InvalidArgument, "Invalid FWHT-256 block");
+  float padded[256]{};
+  std::copy(input.begin(), input.end(), padded);
+  auto result = trellis_quantize_2bit(padded);
+  if (!result) return result.status();
+  const auto& q = result.value();
+  std::fill(block.begin(), block.end(), std::byte{});
+  const auto bits = std::bit_cast<uint32_t>(q.scale);
+  for (int i = 0; i < 4; ++i) block[i] = std::byte(bits >> (8 * i));
+  block[4] = std::byte(q.initial_state);
+  for (size_t i = 0; i < 256; ++i)
+    block[8 + i / 4] |= std::byte(q.path_bits[i] << (2 * (i % 4)));
+  return Status::ok();
 }
 
 }  // namespace aether

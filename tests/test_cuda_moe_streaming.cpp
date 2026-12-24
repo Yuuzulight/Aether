@@ -29,7 +29,8 @@ namespace {
 
 std::filesystem::path write_synthetic_moe_checkpoint(const std::filesystem::path& tag, aether::ModelConfig& cfg_out,
     aether::QuantFormat format = aether::QuantFormat::None, aether::QuantManifest* manifest = nullptr,
-    bool dense = false, bool embedding_only = false, bool mixed = false, bool hybrid = false) {
+    bool dense = false, bool embedding_only = false, bool mixed = false, bool hybrid = false,
+    bool pack_attention = false) {
   auto dir = std::filesystem::temp_directory_path() / tag;
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -132,8 +133,10 @@ std::filesystem::path write_synthetic_moe_checkpoint(const std::filesystem::path
 
   if (format != aether::QuantFormat::None) {
     for (auto& [name, tensor] : tensors) {
+      const bool linear = pack_attention &&
+          (name == "lm_head.weight" || name.find(".self_attn.") != std::string::npos);
       if (embedding_only ? name != "model.embed_tokens.weight"
-                         : name.find(".experts.") == std::string::npos) continue;
+                         : !linear && name.find(".experts.") == std::string::npos) continue;
       const auto rows = tensor.shape()[0], cols = tensor.shape()[1];
       const auto fmt = mixed && name.find("up_proj") != std::string::npos
                            ? aether::QuantFormat::AQ4_0 : format;
@@ -793,17 +796,18 @@ TEST(CudaMoeStreamingTest, FloatTransferBaselinesAndInvalidPackedViews) {
   }
 }
 
-void check_packed_aq(aether::QuantFormat format, size_t slot, bool mixed = false) {
+void check_packed_aq(aether::QuantFormat format, size_t slot, bool mixed = false,
+                     bool pack_attention = false) {
   if (aether::testing::aether_skip_gpu_tests() || !aether::CudaDriver::instance().available())
     GTEST_SKIP();
   aether::ModelConfig cfg;
   aether::QuantManifest manifest;
   const std::string tag = std::string("aether_test_") + aether::quant_format_name(format) +
-                          (mixed ? "_mixed" : "");
+                          (mixed ? "_mixed" : "") + (pack_attention ? "_attention" : "");
   auto packed = aether::SafetensorsArchive::open(
-      write_synthetic_moe_checkpoint(tag.c_str(), cfg, format, &manifest, false, false, mixed));
+      write_synthetic_moe_checkpoint(tag.c_str(), cfg, format, &manifest, false, false, mixed, false, pack_attention));
   auto ref = aether::SafetensorsArchive::open(
-      write_synthetic_moe_checkpoint((tag + "_ref").c_str(), cfg, format, nullptr, false, false, mixed));
+      write_synthetic_moe_checkpoint((tag + "_ref").c_str(), cfg, format, nullptr, false, false, mixed, false, pack_attention));
   ASSERT_TRUE(packed && ref);
   auto model = aether::HybridTransformerModel::load_moe(cfg, *ref.value());
   ASSERT_TRUE(model.is_ok());
@@ -845,6 +849,9 @@ void check_packed_aq(aether::QuantFormat format, size_t slot, bool mixed = false
 }
 
 TEST(CudaMoeStreamingTest, PackedAQ2) { check_packed_aq(aether::QuantFormat::AQ2_0, 9216); }
+TEST(CudaMoeStreamingTest, PackedAQ2AttentionAndHead) {
+  check_packed_aq(aether::QuantFormat::AQ2_0, 9216, false, true);
+}
 TEST(CudaMoeStreamingTest, PackedMixedAQ2AQ4) {
   check_packed_aq(aether::QuantFormat::AQ2_0, 10752, true);
 }

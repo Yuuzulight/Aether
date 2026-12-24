@@ -86,6 +86,17 @@ class CudaBackend final : public Backend {
                        CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
   Status launch_matvec_quant(CuDevicePtr d_out, CuDevicePtr d_w, bool is_aq4,
                              CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
+  // Private projection dispatch tag, never a GGUF file type.
+  static constexpr uint32_t kFwht256 = 0x80000100u;
+  enum class TwoBit { AQ2_0, FWHT256 };
+  // Row-major, each row padded to whole blocks. Capacities are bytes.
+  // Pass x=0 and x_bytes=0 for FP32 dequantization, otherwise FP32 GEMV.
+  // Device buffers must be disjoint and live through stream completion.
+  Status launch_two_bit(TwoBit format, uint32_t rows, uint32_t cols,
+                        CuDevicePtr weights, size_t weight_bytes,
+                        CuDevicePtr out, size_t out_bytes,
+                        CuDevicePtr x = 0, size_t x_bytes = 0);
+
   Status launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint32_t ggml_type,
                             CuDevicePtr d_x, uint32_t out_dim, uint32_t in_dim);
   // DP4A quantizes activations. Enable only when approximate decode is acceptable.
@@ -171,6 +182,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_rms_f32_ = nullptr, fn_rms_bf16_ = nullptr, fn_rms_f16_ = nullptr;
   CuFunction fn_rope_f32_ = nullptr;
   CuFunction fn_mv_f32_ = nullptr, fn_mv_bf16_ = nullptr, fn_mv_f16_ = nullptr;
+  CuFunction two_bit_ = nullptr;
   CuFunction fn_mv_aq8_ = nullptr, fn_mv_aq4_ = nullptr, fn_mv_aq2_ = nullptr;
   CuFunction fn_mv_q4k_unrolled_ = nullptr;
   CuFunction fn_mv_q4k_ = nullptr, fn_mv_q5k_ = nullptr, fn_mv_mxfp4_ = nullptr, fn_mv_q6k_ = nullptr;

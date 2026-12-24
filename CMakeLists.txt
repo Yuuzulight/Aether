@@ -189,6 +189,7 @@ if(AETHER_BUILD_TESTS)
     test_formats
     test_gguf_execution
     test_cpu_ops
+    test_cuda_two_bit
     test_cuda_backend
     test_rotated_kv
     test_cuda_moe_streaming
