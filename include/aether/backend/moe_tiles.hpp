@@ -8,6 +8,31 @@
 
 namespace aether {
 
+// Best effort: reserve only when at least one byte remains for experts.
+// Otherwise keep the full remainder. Slot granularity and later LoRA staging
+// can still prevent a checkpoint. The allocation checks actual headroom.
+// Zero denotes unlimited. Never let subtracting a checkpoint create that sentinel.
+constexpr uint64_t expert_budget(uint64_t limit, uint64_t fixed, uint64_t reserve) {
+  if (!limit) return 0;
+  if (fixed >= limit) return 1;
+  const auto remaining = limit - fixed;
+  return reserve < remaining ? remaining - reserve : remaining;
+}
+
+constexpr uint64_t resized_expert_budget(uint64_t limit, uint64_t model, uint64_t lora,
+                                         bool checkpoint_live, uint64_t reserve) {
+  // A live checkpoint is already included in model bytes.
+  if (limit && (model >= limit || lora >= limit - model)) return 1;
+  return expert_budget(limit, model + lora, checkpoint_live ? 0 : reserve);
+}
+
+// Adapter replacement keeps the old selection live. Unallocated checkpoint
+// space is available to adapters, which take priority over the optional cache.
+constexpr uint64_t lora_headroom(uint64_t limit, uint64_t allocated) {
+  if (!limit) limit = UINT64_MAX;
+  return allocated < limit ? limit - allocated : 0;
+}
+
 inline constexpr uint32_t moe_tile_rows = 8;
 
 inline unsigned moe_prefill_rows(const char* value) {

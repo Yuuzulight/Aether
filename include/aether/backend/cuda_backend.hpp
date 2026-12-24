@@ -279,6 +279,7 @@ class CudaModelRunner {
   friend class InferenceEngine;
   Status copy_delta_checkpoint(bool restore);
   CuDevicePtr delta_checkpoint_ = 0;
+  uint64_t checkpoint_reserve_ = 0;
   bool checkpoint_valid_ = false;
   uint64_t vram_budget_ = 0;
   uint32_t prefill_batch_ = 8;

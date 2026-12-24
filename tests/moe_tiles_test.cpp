@@ -8,6 +8,23 @@
 using namespace aether;
 struct Route { unsigned row; size_t index; };
 int main() {
+  static_assert(expert_budget(10, 6, 5) == 4);
+  static_assert(expert_budget(10, 6, 3) == 1);
+  static_assert(resized_expert_budget(0, 5, 2, false, 2) == 0);
+  static_assert(resized_expert_budget(12, 5, 2, false, 2) == 3);
+  static_assert(resized_expert_budget(12, 7, 2, true, 2) == 3);
+  static_assert(resized_expert_budget(9, 5, 2, false, 2) == 2);
+  static_assert(resized_expert_budget(7, 5, 2, false, 2) == 1);
+  static_assert(resized_expert_budget(UINT64_MAX, UINT64_MAX - 1, 3, false, 2) == 1);
+  static_assert(lora_headroom(12, 10) == 2);
+  static_assert(lora_headroom(12, 12) == 0);
+  static_assert(lora_headroom(12, 13) == 0);
+  static_assert(lora_headroom(0, 10) == UINT64_MAX - 10);
+  static_assert(expert_budget(0, 5, 2) == 0);
+  static_assert(expert_budget(10, 10, 2) == 1);
+  static_assert(expert_budget(10, 6, 4) == 4);
+  static_assert(expert_budget(10, 6, 2) == 2);
+  static_assert(expert_budget(10, 8, 0) == 2);
   static_assert(moe_reuse_rank(3, 0, 100) == 3);
   static_assert(moe_reuse_rank(3, 1, 100) == 3);
   static_assert(moe_reuse_rank(3, 2, 100) > moe_reuse_rank(102, 1, 100));

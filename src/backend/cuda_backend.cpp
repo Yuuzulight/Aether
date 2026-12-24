@@ -838,11 +838,8 @@ void CudaModelRunner::release_all() {
 Status CudaModelRunner::resize_moe_budget(uint64_t vram_budget_bytes, uint64_t ram_budget_bytes) {
   vram_budget_ = vram_budget_bytes;
   if (!moe_streamer_) return Status::ok();
-  uint64_t avail_vram = 0;
-  if (vram_budget_bytes > 0) {
-    const auto fixed = total_vram_bytes_ + (lora_ ? lora_->bytes : 0);
-    avail_vram = vram_budget_bytes > fixed ? vram_budget_bytes - fixed : 1;
-  }
+  const auto avail_vram = resized_expert_budget(vram_budget_bytes, total_vram_bytes_,
+      lora_ ? lora_->bytes : 0, delta_checkpoint_ != 0, checkpoint_reserve_);
   return moe_streamer_->resize_budget(avail_vram, ram_budget_bytes);
 }
 
@@ -1372,7 +1369,13 @@ Status CudaModelRunner::init_streamer(std::vector<LayerExpertSources> sources,
   mc.moe_intermediate_size = cfg_.moe_intermediate_size > 0 ? cfg_.moe_intermediate_size
                                                           : cfg_.intermediate_size;
   mc.norm_topk_prob = true;
-  if (vram) vram = vram > total_vram_bytes_ ? vram - total_vram_bytes_ : 1;
+  // Leave room for the first prompt checkpoint before filling the expert cache.
+  const char* reserve = std::getenv("AETHER_MOE_RESERVE_CHECKPOINT");
+  if (is_qwen35_hybrid_ && reserve && std::strcmp(reserve, "1") == 0) {
+    for (const auto& gl : layers_)
+      checkpoint_reserve_ += gl.delta_s_bytes + gl.conv_state_bytes;
+  }
+  vram = expert_budget(vram, total_vram_bytes_, checkpoint_reserve_);
   auto ms = gguf ? CudaMoeStreamer::create_from_gguf(
                        *backend_, mc, cfg_.hidden_size, cfg_.num_hidden_layers, *gguf, vram, ram)
                  : CudaMoeStreamer::create(*backend_, mc, cfg_.hidden_size, std::move(sources), vram, ram);
@@ -2080,9 +2083,7 @@ Status CudaModelRunner::select_loras(std::span<const OutputLora> adapters,
   auto st = backend_->synchronize();
   if (!st) return st;
   // Both selections must fit concurrently, including both scratch vectors.
-  const uint64_t limit = vram_budget_ ? vram_budget_ : std::numeric_limits<uint64_t>::max();
-  const uint64_t used = allocated_vram_bytes();
-  const uint64_t available = used < limit ? limit - used : 0;
+  const auto available = lora_headroom(vram_budget_, allocated_vram_bytes());
   uint64_t bytes = 0;
   auto reserve_floats = [&](size_t count) {
     if (count > (available - bytes) / sizeof(float)) return false;
