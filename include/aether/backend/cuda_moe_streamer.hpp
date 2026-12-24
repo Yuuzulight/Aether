@@ -18,6 +18,7 @@
 #include "aether/backend/device.hpp"
 #include "aether/backend/moe_tiles.hpp"
 #include "aether/core/dtype.hpp"
+#include "aether/core/thread_pool.hpp"
 #include "aether/format/mmap_file.hpp"
 #include "aether/core/status.hpp"
 #include "aether/core/tensor.hpp"
@@ -174,6 +175,7 @@ class CudaMoeStreamer {
   float* logits_ = nullptr;
   CuEvent router_done_ = nullptr;
   Status resize_slots_locked(size_t devices, size_t hosts);
+  std::unique_ptr<ThreadPool> projection_reads_;
   MmapFile::Reader mapped_source_;  // Same lifetime as the borrowed expert views.
   bool reuse_cache_ = false;
   Status ensure_locked(uint64_t eid, bool speculative = false, size_t uses = 1,

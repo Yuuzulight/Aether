@@ -1,3 +1,4 @@
+#include "aether/backend/projection_reads.hpp"
 #include "aether/backend/cuda_moe_streamer.hpp"
 
 #include <algorithm>
@@ -69,6 +70,10 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create_from_gguf(
   const char* stage = std::getenv("AETHER_MOE_PREAD");
   if (result && stage && std::strcmp(stage, "1") == 0)
     result.value()->mapped_source_ = gguf.positional_reader();
+  const char* parallel = std::getenv("AETHER_MOE_PARALLEL_PREAD");
+  if (result && result.value()->mapped_source_.available() && parallel &&
+      std::strcmp(parallel, "1") == 0)
+    result.value()->projection_reads_ = std::make_unique<ThreadPool>(3);
   return result;
 }
 
@@ -357,8 +362,12 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     const auto read = [&](const TensorView& view, size_t off) {
       return mapped_source_.read(view.data, {dst + off, view.byte_size});
     };
-    const bool staged = mapped_source_.available() && read(e.source.gate_proj, e.off_gate) &&
-                        read(e.source.up_proj, e.off_up) && read(e.source.down_proj, e.off_down);
+    const TensorView* views[] = {&e.source.gate_proj, &e.source.up_proj, &e.source.down_proj};
+    const size_t offsets[] = {e.off_gate, e.off_up, e.off_down};
+    const bool staged = mapped_source_.available() &&
+        read_projections(projection_reads_.get(), [&](size_t i) {
+          return read(*views[i], offsets[i]);
+        });
     if (!staged) {
       pack_expert_bytes(e.source.gate_proj, e.source.up_proj, e.source.down_proj,
                         e.off_gate, e.off_up, e.off_down, dst);
