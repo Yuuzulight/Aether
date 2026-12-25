@@ -132,6 +132,7 @@ class CudaMoeStreamer {
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;
+  size_t slot_bytes() const { return max_expert_bytes_; }
 
  private:
   struct ExpertEntry {

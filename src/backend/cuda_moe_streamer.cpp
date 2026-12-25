@@ -320,7 +320,12 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
   if (!speculative) {
     e.last_use = ++clock_;
     if (window.active) {
-      e.reuse_rank = moe_reuse_rank(clock_, uses, device_.size());
+      if (window.decode)
+        e.reuse_rank = clock_;
+      else if (window.full)
+        e.reuse_rank = window.start_tick + uses;
+      else
+        e.reuse_rank = moe_reuse_rank(clock_, uses, device_.size());
     }
   }
   if (e.tier == MemoryTier::GpuVram) return Status::ok();
@@ -387,7 +392,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     Status st = speculative ? Status::ok() : drv.stream_wait_event(transfer_stream_, slot.consumed);
     if (!st) return st;
     auto& old = entries_[slot.owner];
-    if (!speculative && !window.full && host_.size() > 1 && ram_budget_bytes_ >= old.packed_bytes) {
+    if (!speculative && !window.full && !window.decode && host_.size() > 1 && ram_budget_bytes_ >= old.packed_bytes) {
       if (next_host_ == source) next_host_ = (source + 1) % host_.size();
       const size_t target = take_host_locked();
       auto& dst = host_[target];
@@ -779,8 +784,22 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     const uint64_t eid = flat_id(layer_idx, expert);
     auto& pe = entries_[eid];
     if ((verification || batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
+    // The first decode expert was already submitted before shared compute.
+    if (window.decode && expert == order.front() && pe.tier == MemoryTier::GpuVram)
+      return true;
     const auto before = h2d_transfers_;
-    st = ensure_locked(eid, false, verification ? 1 : groups[expert].size(), window,
+    // Rank full-prompt residents by recent demand. Counting every row
+    // saturates the reuse bonus for nearly every expert on long prompts.
+    size_t uses = verification ? 1 : groups[expert].size();
+    if (window.full && window.active) {
+      const auto& group = groups[expert];
+      const auto start = std::lower_bound(group.begin(), group.end(), batch > 64 ? batch - 64 : 0,
+          [](const auto& item, uint32_t row) { return item.row < row; });
+      const auto tail = std::lower_bound(start, group.end(), batch > 8 ? batch - 8 : 0,
+          [](const auto& item, uint32_t row) { return item.row < row; });
+      uses = moe_tail_score(group.end() - start, group.end() - tail);
+    }
+    st = ensure_locked(eid, false, uses, window,
                        protect < 0 ? empty : flat_id(layer_idx, protect));
     if (!st) return false;
     if (verification && before != h2d_transfers_) {

@@ -49,13 +49,19 @@ constexpr uint64_t moe_reuse_rank(uint64_t tick, size_t uses, size_t slots) {
   return tick + (uses > 1 ? std::min<size_t>(uses - 1, 3) * slots : 0);
 }
 
-// Created only for a multi-token prompt. A one-row prompt tail shares the
-// window, while decode, draft verification and background prefetch use LRU.
-// A new sequence starts at the current clock even if the KV cache was reset.
+// All layers share the same origin. Load order would otherwise give the
+// last layers thousands of extra ticks even when their experts are cold.
+// Cap the score so live decode requests quickly replace prompt history.
+constexpr uint64_t moe_tail_score(size_t recent, size_t tail) {
+  return std::min<size_t>(recent, 64) + 4 * std::min<size_t>(tail, 8);
+}
+
+// A new prompt starts at the current clock even if the KV cache was reset.
 struct MoePrefillWindow {
   bool active = false;
   uint64_t start_tick = 0;
   bool full = false;
+  bool decode = false;
 
   constexpr uint64_t victim_key(uint64_t last_use, uint64_t reuse_rank) const {
     return active && last_use > start_tick ? reuse_rank : last_use;
@@ -78,6 +84,15 @@ struct MoeVictimScan {
 };
 
 using MoeTiles = std::vector<std::vector<int32_t>>;
+
+// Align each temporary tensor independently for vectorized device loads.
+constexpr bool append_moe_scratch(size_t bytes, size_t& total) {
+  if (!bytes || bytes > SIZE_MAX - 255) return false;
+  const size_t aligned = (bytes + 255) & ~size_t{255};
+  if (aligned > SIZE_MAX - total) return false;
+  total += aligned;
+  return true;
+}
 
 inline bool full_prefill_requested(const char* rows) {
   return rows && std::strcmp(rows, "full") == 0;

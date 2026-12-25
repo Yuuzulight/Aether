@@ -318,6 +318,10 @@ class CudaModelRunner {
   uint64_t vram_budget_ = 0;
   uint32_t prefill_batch_ = 8;
   bool full_prefill_ = false;
+  MoePrefillWindow decode_window_{};
+  uint64_t expert_ram_budget_ = 0;
+  Status forward_wide_moe(std::span<const int32_t>, std::span<float>,
+                          const std::atomic<bool>*, MoePrefillWindow);
   CudaModelRunner() = default;
   struct GpuTensor {
     CuDevicePtr ptr = 0;

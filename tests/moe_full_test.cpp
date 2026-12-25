@@ -8,6 +8,14 @@
 using namespace aether;
 
 int main() {
+  static_assert(moe_tail_score(0, 0) == 0);
+  static_assert(moe_tail_score(8, 2) == 16);
+  static_assert(moe_tail_score(64, 100) == 96);
+  size_t total = 0;
+  assert(append_moe_scratch(1, total) && total == 256);
+  assert(append_moe_scratch(256, total) && total == 512);
+  assert(!append_moe_scratch(SIZE_MAX, total) && total == 512);
+  assert(!append_moe_scratch(SIZE_MAX - 255, total) && total == 512);
   assert(full_prefill_requested("full"));
   assert(!full_prefill_requested(nullptr) && !full_prefill_requested("64"));
   static_assert(!moe_batch_fits(0, 1) && !moe_batch_fits(1, 0));
