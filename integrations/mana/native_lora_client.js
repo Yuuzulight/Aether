@@ -42,8 +42,7 @@ async function main() {
     assert.equal(first.tail.choices[0].finish_reason, 'length');
     const repeat = await stream();
     assert.ok(repeat.tail.timings.cache_n > 0);
-    const expected = repeat.tail.usage.prompt_tokens - (process.argv[3] === 'blk.0.ssm_out' ? 0 : 1);
-    assert.equal(repeat.tail.timings.cache_n, expected);
+    assert.equal(repeat.tail.timings.cache_n, repeat.tail.usage.prompt_tokens);
     assert.equal(first.content, repeat.content);
     const plain = await rt._requestJson('POST', path, request);
     assert.equal(first.content, plain.choices[0].message.content);
