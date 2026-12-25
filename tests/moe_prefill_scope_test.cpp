@@ -46,7 +46,7 @@ int main() {
       }
     }
   }
-  for (unsigned width : {8u, 16u, 32u}) {
+  for (unsigned width : {8u, 16u, 32u, 64u}) {
     for (unsigned tail = 1; tail <= width; ++tail) {
       const auto sequence = width * 2 + tail;
       auto state = resident;

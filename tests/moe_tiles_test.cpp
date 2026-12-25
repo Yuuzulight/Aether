@@ -30,10 +30,10 @@ int main() {
   static_assert(moe_reuse_rank(3, 2, 100) > moe_reuse_rank(102, 1, 100));
   static_assert(moe_reuse_rank(3, 64, 100) < moe_reuse_rank(304, 1, 100));
   static_assert(moe_reuse_rank(3, 4, 100) == moe_reuse_rank(3, 32, 100));
-  assert(moe_prefill_rows(nullptr)==8 && moe_prefill_rows("64")==8);
+  assert(moe_prefill_rows(nullptr)==8 && moe_prefill_rows("65")==8 && moe_prefill_rows("64")==64);
   assert(moe_prefill_rows("16")==16 && moe_prefill_rows("32")==32);
   std::mt19937 rng(76);
-  for(unsigned n=1;n<=32;++n) {
+  for(unsigned n=1;n<=64;++n) {
     std::vector<std::vector<Route>> groups(64);
     MoeTiles tiles((n+7)/8);
     std::vector<std::vector<int>> choices(n);
