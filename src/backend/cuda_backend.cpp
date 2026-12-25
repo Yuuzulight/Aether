@@ -161,6 +161,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_batch_fn(backend->fn_kv_store_batch_f32_, "kv_store_batch_f32");
   if (st) st = load_batch_fn(backend->fn_store_rotated_, "kv_store_rotated");
   if (st) st = load_batch_fn(backend->fn_gqa_rotated_, "gqa_rotated");
+  if (st) st = load_batch_fn(backend->fn_gqa_rotated_aq4_256_, "gqa_rotated_aq4_256");
   if (st) st = load_batch_fn(backend->fn_kv_store_q8_batch_, "kv_store_q8_0_batch");
   if (st) st = load_batch_fn(backend->fn_gqa_q8_, "gqa_attention_kv_q8_0");
   if (st) st = load_batch_fn(backend->fn_gqa_prefill_f32_, "gqa_attention_prefill_f32");
@@ -571,7 +572,8 @@ Status CudaBackend::launch_gqa_prefill(CuDevicePtr d_out, CuDevicePtr d_q, CuDev
     uint32_t half = mode == CudaKV::F16;
     void* params[] = {&d_out, &d_q, &d_k, &d_v, &base_pos, &num_q_heads,
                       &num_kv_heads, &head_dim, &scale, &half};
-    return CudaDriver::instance().launch_kernel(fn_gqa_rotated_, batch * num_q_heads,
+    const auto fn = !half && head_dim == 256 ? fn_gqa_rotated_aq4_256_ : fn_gqa_rotated_;
+    return CudaDriver::instance().launch_kernel(fn, batch * num_q_heads,
         ceil_div(head_dim, 32), 1, 32, 1, 1, 0, stream_, params);
   }
   CuFunction fn = mode == CudaKV::AQ8 ? fn_gqa_q8_ : fn_gqa_prefill_f32_;
