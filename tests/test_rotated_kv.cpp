@@ -137,6 +137,10 @@ void exercise(CudaBackend& gpu, int d) {
   for (Vec* x : {&q, &k, &v})
     for (float& f : *x) f = float(int(rng() % 8193) - 4096) / 4096;
   std::fill_n(k.begin(), d, 0.f);
+  if (d == 256) {
+    // A 255-wide query will supply this same zero via tail padding.
+    for (int i = 0; i < total * qh; ++i) q[(i + 1) * d - 1] = 0.f;
+  }
   if (d == 32) {
     // Device K and V are checked byte for byte against pack_kv4 below.
     for (int i = 0; i < 4; ++i) {
@@ -194,6 +198,21 @@ void exercise(CudaBackend& gpu, int d) {
     ASSERT_TRUE(drv.memcpy_dtoh(output.data(), out, output.size()*4));
     Vec a = k, b = v;
     if (mode == CudaKV::AQ4) {
+      if (d == 256) {
+        // Force generic attention on identical packed blocks and scale.
+        // The padded lane participates in the transform but is not stored.
+        Vec narrow(total * qh * (d - 1));
+        for (int i = 0; i < total * qh; ++i)
+          std::copy_n(q.data() + i*d, d - 1, narrow.data() + i*(d - 1));
+        ASSERT_TRUE(drv.memcpy_htod(dq, narrow.data(), narrow.size()*sizeof(float)));
+        ASSERT_TRUE(gpu.launch_gqa_prefill(out, dq, kc, vc, ds, total, 0, total,
+                                           qh, kh, d - 1, 1/std::sqrt(float(d)), mode));
+        ASSERT_TRUE(gpu.synchronize());
+        ASSERT_TRUE(drv.memcpy_dtoh(narrow.data(), out, narrow.size()*sizeof(float)));
+        for (int i = 0; i < total * qh; ++i)
+          ASSERT_EQ(0, std::memcmp(output.data() + i*d, narrow.data() + i*(d - 1),
+                                   (d - 1)*sizeof(float))) << "query head " << i;
+      }
       EXPECT_FALSE(gpu.launch_kv_store_batch(kc, dk, 0, 1, kh*d, mode, 0, 0));
       EXPECT_FALSE(gpu.launch_gqa_prefill(out, dq, kc, vc, ds, total, total, 1, qh, kh, d, 1, mode));
       for (auto ptr : {kc, vc}) {
@@ -239,7 +258,7 @@ TEST(RotatedKV, Device) {
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
   auto gpu = CudaBackend::create();
   ASSERT_TRUE(gpu) << gpu.status().message;
-  for (int d : {1, 31, 32, 33, 50, 64, 97, 129}) {
+  for (int d : {1, 31, 32, 33, 50, 64, 97, 129, 256}) {
     exercise(*gpu.value(), d);
     ASSERT_FALSE(HasFatalFailure());
   }

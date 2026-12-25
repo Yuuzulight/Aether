@@ -40,7 +40,75 @@ inline std::string rotated_kv_ptx() {
     cvt.rn.f32.s32 tmp, code;
     @!halfmode mul.f32 y, y, tmp;
 )";
-  return R"(
+  const std::string generic = R"(
+    mov.u32 t, 0;
+time_loop:
+    mov.u32 g, 0;
+    mov.f32 dot, 0f00000000;
+group_loop:
+    mad.lo.u32 d, g, 32, lane;
+    setp.lt.u32 valid, d, hd;
+    mul.wide.u32 off, d, 4;
+    add.u64 addr, q, off;
+    mov.f32 x, 0f00000000;
+    @valid ld.global.f32 x, [addr];
+    @halfmode bra dot_load;
+)" + rotate + R"(
+dot_load:
+    mul.wide.u32 off, g, stride;
+    add.u64 ptr, k, row;
+    add.u64 ptr, ptr, off;
+)" + load + R"(
+    fma.rn.f32 dot, x, y, dot;
+    add.u32 g, g, 1;
+    setp.lt.u32 p, g, ng;
+    @p bra group_loop;
+)";
+  // Each lane keeps eight transformed query coefficients for the whole
+  // sequence. Keep the original FMA chain and butterfly order bit-exact.
+  std::string fast = R"(
+    .reg .f32 qr<8>;
+    .reg .u64 delta_lane;
+    mov.u32 g, 0;
+cache_query:
+    mad.lo.u32 d, g, 32, lane;
+    mul.wide.u32 off, d, 4;
+    add.u64 addr, q, off;
+    ld.global.f32 x, [addr];
+)" + rotate;
+  for (int i = 0; i < 8; ++i) {
+    fast += "    setp.eq.u32 p, g, " + std::to_string(i) + ";\n";
+    fast += "    @p mov.f32 qr" + std::to_string(i) + ", x;\n";
+  }
+  fast += R"(
+    add.u32 g, g, 1;
+    setp.lt.u32 p, g, 8;
+    @p bra cache_query;
+    and.b32 idx, lane, 15;
+    cvt.u64.u32 delta_lane, idx;
+    setp.ge.u32 high, lane, 16;
+    mov.u32 t, 0;
+time_loop:
+    mov.f32 dot, 0f00000000;
+    add.u64 ptr, k, row;
+    add.u64 addr, ptr, delta_lane;
+)";
+  // Blocks are 18 bytes apart, so wider aligned vector loads are unsafe.
+  // Each half warp reads the same contiguous 16 bytes and shares the scale.
+  for (int i = 0; i < 8; ++i) {
+    fast += "    ld.global.b16 h, [ptr+" + std::to_string(i * 18) + "];\n";
+    fast += "    ld.global.u8 code, [addr+" + std::to_string(i * 18 + 2) + "];\n";
+    fast += R"(
+    cvt.f32.f16 y, h;
+    @high shr.u32 code, code, 4;
+    and.b32 code, code, 15;
+    sub.s32 code, code, 8;
+    cvt.rn.f32.s32 tmp, code;
+    mul.f32 y, y, tmp;
+)";
+    fast += "    fma.rn.f32 dot, qr" + std::to_string(i) + ", y, dot;\n";
+  }
+  const std::string store = R"(
 .visible .entry kv_store_rotated(.param .u64 cache, .param .u64 src,
     .param .u32 base, .param .u32 width, .param .u32 dim, .param .u32 fp16) {
     .reg .u32 lane, step, idx, b, g, hd, ng, d, n, stride, mode, code, other;
@@ -117,9 +185,13 @@ peakloop:
     @p st.global.u8 [ptr+2], code;
     ret;
 }
+)";
+  auto attention = [&](bool aq4_256) {
+    const std::string name = aq4_256 ? "gqa_rotated_aq4_256" : "gqa_rotated";
+    return R"(
 // One warp per output group. Online softmax avoids a decoded KV scratch
 // buffer. Recompute the dot for each group to keep register use bounded.
-.visible .entry gqa_rotated(.param .u64 output, .param .u64 query,
+.visible .entry )" + name + R"((.param .u64 output, .param .u64 query,
     .param .u64 keys, .param .u64 vals, .param .u32 base,
     .param .u32 nq, .param .u32 nk, .param .u32 dim,
     .param .f32 scale, .param .u32 fp16) {
@@ -161,28 +233,8 @@ peakloop:
     mov.f32 m, 0fff800000;
     mov.f32 acc, 0f00000000;
     mov.f32 denom, 0f00000000;
-    mov.u32 t, 0;
-time_loop:
-    mov.u32 g, 0;
-    mov.f32 dot, 0f00000000;
-group_loop:
-    mad.lo.u32 d, g, 32, lane;
-    setp.lt.u32 valid, d, hd;
-    mul.wide.u32 off, d, 4;
-    add.u64 addr, q, off;
-    mov.f32 x, 0f00000000;
-    @valid ld.global.f32 x, [addr];
-    @halfmode bra dot_load;
-)" + rotate + R"(
-dot_load:
-    mul.wide.u32 off, g, stride;
-    add.u64 ptr, k, row;
-    add.u64 ptr, ptr, off;
-)" + load + R"(
-    fma.rn.f32 dot, x, y, dot;
-    add.u32 g, g, 1;
-    setp.lt.u32 p, g, ng;
-    @p bra group_loop;
+)" + (aq4_256 ? fast : generic) + R"(
+    // Keep this loop intact. Unrolling changed low bits on sm_120.
     mov.u32 step, 16;
 sum_loop:
     shfl.sync.bfly.b32 tmp, dot, step, 31, 0xffffffff;
@@ -220,5 +272,7 @@ write_out:
     ret;
 }
 )";
+  };
+  return store + attention(false) + attention(true);
 }
 }  // namespace aether

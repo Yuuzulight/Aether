@@ -207,6 +207,7 @@ class CudaBackend final : public Backend {
   CuFunction fn_rope_batch_ = nullptr;
   CuFunction fn_bias_batch_f32_ = nullptr, fn_bias_batch_bf16_ = nullptr, fn_bias_batch_f16_ = nullptr;
   CuFunction fn_store_rotated_ = nullptr, fn_gqa_rotated_ = nullptr;
+  CuFunction fn_gqa_rotated_aq4_256_ = nullptr;
   CuFunction fn_kv_store_batch_f32_ = nullptr, fn_kv_store_q8_batch_ = nullptr;
   CuFunction fn_gqa_q8_ = nullptr, fn_gqa_prefill_f32_ = nullptr;
   CuFunction fn_gemm_f32_ = nullptr, fn_gemm_bf16_ = nullptr, fn_gemm_f16_ = nullptr;
