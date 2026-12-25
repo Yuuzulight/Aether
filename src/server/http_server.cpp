@@ -1,4 +1,5 @@
 #include "aether/server/http_server.hpp"
+#include "aether/server/non_streaming_output.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1632,18 +1633,12 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     // Non-streaming chat completion.
     bool stop_hit = false;
     size_t observed_tokens = 0;
-    std::string raw_accum;
+    NonStreamingOutput output;
     auto on_tok = [&](int32_t tok, std::string_view piece) {
       if (stop_hit || engine_->config().is_eos(tok)) return;
       ++observed_tokens;
-      raw_accum.append(piece);
-      for (const auto& s : stop_seqs) {
-        if (raw_accum.find(s) != std::string::npos) {
-          stop_hit = true;
-          if (mm_input) cancel_flag.store(true, std::memory_order_release);
-          return;
-        }
-      }
+      stop_hit = output.append(piece, engine_->tokenizer().is_special_token(tok), stop_seqs);
+      if (stop_hit && mm_input) cancel_flag.store(true, std::memory_order_release);
     };
 
     auto gen_res =
@@ -1661,12 +1656,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       return;
     }
 
-    std::string raw_output = gen_res ? gen_res.value().generated_text : raw_accum;
-    for (const auto& s : stop_seqs) {
-      const size_t cut = raw_output.find(s);
-      if (cut != std::string::npos) raw_output.resize(cut);
-    }
-
+    const auto raw_output = output.finish(gen_res ? std::string_view(gen_res.value().generated_text)
+                                                 : std::string_view{});
     auto parsed = collect_output(raw_output, &policy);
     const bool has_tools = !parsed.tool_calls.empty();
     const char* finish_reason = has_tools ? "tool_calls" : "stop";

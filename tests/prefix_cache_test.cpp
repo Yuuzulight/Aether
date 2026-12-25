@@ -1,12 +1,45 @@
 #include "aether/runtime/prefix_cache.hpp"
 #include "aether/model/sequence_state.hpp"
 
+#include "aether/server/non_streaming_output.hpp"
+#include "aether/tokenizer/bpe_tokenizer.hpp"
+
 #include <stdexcept>
 
 namespace {
 using namespace aether;
 void check(bool ok) {
   if (!ok) throw std::runtime_error("prefix regression");
+}
+
+void special_stop_replay() {
+  auto tokenizer = BpeTokenizer::load_from_json_str(R"({
+    "model":{"vocab":{"abcE":1,"ND":2,"abc":3}},
+    "added_tokens":[{"content":"<S>","id":4,"special":true}]
+  })");
+  check(tokenizer.is_ok());
+  auto& tok = tokenizer.value();
+  const std::vector<int32_t> prompt{3, 3};
+  const std::vector<int32_t> generated{4, 1, 2, 4};
+  const std::vector<std::string> stops{"<S>unused", "END<S>"};
+  auto decoded = tok.decode(generated, true);
+  check(decoded.is_ok() && decoded.value() == "abcEND");
+  std::vector<int32_t> checkpoint;
+  PrefixScope scope;
+  for (int expected : {0, 2}) {
+    const int hits = reusable_prefix(checkpoint, prompt, static_cast<int>(checkpoint.size()),
+                                     checkpoint.size(), true, true, scope, scope);
+    check(hits == expected);
+    checkpoint.insert(checkpoint.end(), prompt.begin() + hits, prompt.end());
+    NonStreamingOutput output;
+    for (size_t i = 0; i < generated.size(); ++i) {
+      auto piece = tok.decode(std::span(generated).subspan(i, 1), false);
+      check(piece.is_ok());
+      const bool hit = output.append(piece.value(), tok.is_special_token(generated[i]), stops);
+      check(hit == (i + 1 == generated.size()));
+    }
+    check(output.finish(decoded.value()) == "abc");
+  }
 }
 
 void exercise(QuantFormat format) {
@@ -67,6 +100,7 @@ void exercise(QuantFormat format) {
 }  // namespace
 
 int main() {
+  special_stop_replay();
   exercise(QuantFormat::None);
   exercise(QuantFormat::AQ4_0);
   const std::vector<int32_t> ids{1,2,3,4}, branch{1,2,5}, shorter{1,2};

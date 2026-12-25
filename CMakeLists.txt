@@ -26,7 +26,8 @@ if(AETHER_PREFIX_CPU_TESTS_ONLY)
   enable_testing()
   add_executable(prefix_cache_test tests/prefix_cache_test.cpp src/model/sequence_state.cpp
                  src/quant/formats.cpp src/quant/trellis.cpp src/core/dtype.cpp
-                 src/core/tensor.cpp src/core/thread_pool.cpp)
+                 src/core/tensor.cpp src/core/thread_pool.cpp src/tokenizer/bpe_tokenizer.cpp
+                 src/format/json.cpp src/format/gguf.cpp src/format/mmap_file.cpp src/core/sha256.cpp)
   target_include_directories(prefix_cache_test PRIVATE include)
   add_test(NAME prefix_cache_test COMMAND prefix_cache_test)
   return()
