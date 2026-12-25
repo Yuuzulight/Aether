@@ -24,9 +24,21 @@ int main() {
     if (!cli::print_info(flag, 2, out) || out.str().find("--port 8080") == std::string::npos ||
         out.str().find("--version") == std::string::npos) return 1;
   }
+  char prompt[] = "--prompt";
+  char* args[] = {prompt};
+  int index = 0;
+  try {
+    cli::value(prompt, index, 1, args);
+    return 1;
+  } catch (const std::invalid_argument& error) {
+    if (std::string_view(error.what()) != "Missing value for --prompt" || index != 0) return 1;
+  }
   struct Case { const char* flag; const char* input; bool valid; };
   for (auto test : {
-      Case{"--port", "0", true}, {"--port", "65535", true}, {"--port", "65536", false},
+      Case{"--prompt", "--- summarize this", true}, {"--prompt", "--json", true},
+      {"--model-id", "--example", true}, {"--tensor", "--name", true},
+      {"--api-key", "--example", true}, {"--port", "--host", false},
+      {"--port", "0", true}, {"--port", "65535", true}, {"--port", "65536", false},
       {"--port", "-1", false}, {"--port", "80x", false}, {"--host", "--port", false},
       {"--model", ".", true}, {"--model", "missing-directory/model.gguf", false},
       {"--device", "cpu", true}, {"--device", "bogus", false}, {"--scheduler", "oops", false},

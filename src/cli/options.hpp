@@ -20,7 +20,8 @@ inline void unknown(const std::string& arg) {
 }
 
 inline std::string value(std::string flag, int& i, int argc, char** argv) {
-  if (i + 1 >= argc || std::string_view(argv[i + 1]).starts_with("--"))
+  const bool literal = among(flag, {"--prompt", "--model-id", "--api-key", "--tensor"});
+  if (i + 1 >= argc || (!literal && std::string_view(argv[i + 1]).starts_with("--")))
     throw std::invalid_argument("Missing value for " + flag);
   std::string v = argv[++i];
   if (v.empty() && flag != "--prompt") throw std::invalid_argument("Empty value for " + flag);

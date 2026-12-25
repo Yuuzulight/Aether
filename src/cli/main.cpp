@@ -214,9 +214,12 @@ int main(int argc, char** argv) try {
   if (positional && (argc < 3 || std::string_view(argv[2]).starts_with("--")))
     throw std::invalid_argument(cmd + " requires a path before any flags");
   bool as_json = false;
-  for (int i = 2; i < argc; ++i) {
-    if (std::string(argv[i]) == "--json") as_json = true;
-    else if (simple || (positional && i > 2)) cli::unknown(argv[i]);
+  // Commands with option values consume --json in their own parser. It may be literal text.
+  if (simple || positional) {
+    for (int i = positional ? 3 : 2; i < argc; ++i) {
+      if (std::string_view(argv[i]) == "--json") as_json = true;
+      else cli::unknown(argv[i]);
+    }
   }
 
   if (cmd == "inspect") {
