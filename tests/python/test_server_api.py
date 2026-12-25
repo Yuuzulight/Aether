@@ -404,6 +404,14 @@ def test_http_server_endpoints_streaming_auth_and_lifecycle(tmp_path: Path):
         )
         assert chat_res2["timings"]["cache_n"] > 0
 
+        url = base + "/v1/chat/completions"
+        replay = {"model": "mini-qwen", "messages": [{"role": "user", "content": "hello"}],
+                  "max_tokens": 2, "temperature": 0, "seed": 123}
+        for overrides, hit in [({}, False), ({}, True), ({"cache_prompt": False}, False),
+                               ({}, False), ({}, True), ({"seed": 124}, False)]:
+            _, answer = _http_json(url, "POST", {**replay, **overrides}, auth)
+            assert answer["timings"]["cache_n"] == (answer["usage"]["prompt_tokens"] if hit else 0)
+
         # response_format json_object handling
         _, rf_res = _http_json(
             f"{base}/v1/chat/completions",

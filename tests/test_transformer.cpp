@@ -409,6 +409,16 @@ TEST(TransformerTest, PrefixCacheReusesMultiTurnKvWithoutChangingGreedyOutput) {
     EXPECT_EQ(c3.value().prefix_cache_hit_tokens, 3);
     EXPECT_EQ(u3.value().prefix_cache_hit_tokens, 0);
     EXPECT_EQ(c3.value().generated_tokens, u3.value().generated_tokens);
+
+    bool stopped = false;
+    auto stop = [&](int32_t, std::string_view) { stopped = true; };
+    auto early = e_cached.value()->generate(turn3_prompt, 4, greedy, stop, nullptr, nullptr, {}, &stopped);
+    ASSERT_TRUE(early);
+    EXPECT_EQ(early.value().generated_tokens.size(), 1u);
+    auto replay = e_cached.value()->generate(turn3_prompt, 4, greedy);
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(replay.value().prefix_cache_hit_tokens, static_cast<int>(turn3_prompt.size()));
+    EXPECT_EQ(replay.value().generated_tokens, u3.value().generated_tokens);
   }
   std::filesystem::remove_all(dir);
 }

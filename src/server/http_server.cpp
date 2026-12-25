@@ -1411,6 +1411,16 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         return reject(error);
     }
     if (!history.pending.empty()) return reject("Missing tool results");
+    PromptCacheOptions cache;
+    if (const auto* flag = j.get("cache_prompt")) {
+      if (!flag->is_bool()) return reject("cache_prompt must be boolean");
+      cache.enabled = flag->as_bool();
+    }
+    cache.advance_checkpoint = true;
+    cache.scope.model = j.get("model") ? field(j, "model") : loaded_model_id_;
+    for (const auto& msg : chat_msgs) {
+      if (msg.role == "system") cache.scope.systems.push_back(msg.content);
+    }
     const std::string prompt_str = format_chat_prompt(chat_template_family_, chat_msgs, true);
 
     auto enc_res = engine_->tokenizer().encode(prompt_str);
@@ -1546,7 +1556,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         }
         if (cut != std::string::npos) {
           stop_hit = true;
-          cancel_flag.store(true, std::memory_order_release);
+          if (mm_input) cancel_flag.store(true, std::memory_order_release);
           parser.feed(std::string_view(pending).substr(0, cut), true, emit, emit_call);
           pending.clear();
           return;
@@ -1561,7 +1571,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
               ? engine_->generate_multimodal(*mm_input, max_tokens, sp, on_tok, &cancel_flag,
                                              active_constraint.get())
               : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
-                                  active_constraint.get());
+                                  active_constraint.get(), std::move(cache), &stop_hit);
       if (gen_res && !disconnected && !stop_hit) parser.feed(pending, true, emit, emit_call);
       clear_cancel();
 
@@ -1630,7 +1640,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       for (const auto& s : stop_seqs) {
         if (raw_accum.find(s) != std::string::npos) {
           stop_hit = true;
-          cancel_flag.store(true, std::memory_order_release);
+          if (mm_input) cancel_flag.store(true, std::memory_order_release);
           return;
         }
       }
@@ -1641,7 +1651,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
             ? engine_->generate_multimodal(*mm_input, max_tokens, sp, on_tok, &cancel_flag,
                                            active_constraint.get())
             : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
-                                active_constraint.get());
+                                active_constraint.get(), std::move(cache), &stop_hit);
     clear_cancel();
 
     if (!gen_res && !(stop_hit && gen_res.status().code == ErrorCode::Cancelled)) {

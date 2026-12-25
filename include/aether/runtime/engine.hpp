@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "aether/runtime/prefix_cache.hpp"
 #include "aether/backend/cpu_backend.hpp"
 #include "aether/backend/cuda_backend.hpp"
 #include "aether/core/status.hpp"
@@ -146,7 +147,8 @@ class InferenceEngine {
       SamplingParams sampling = {},
       const std::function<void(int32_t, std::string_view)>& on_token = nullptr,
       const std::atomic<bool>* cancel_flag = nullptr,
-      TokenConstraint* constraint = nullptr);
+      TokenConstraint* constraint = nullptr, PromptCacheOptions cache = {},
+      const bool* stop_requested = nullptr);
 
   Result<GenerationResult> generate_multimodal(
       const MultimodalInput& input, int32_t max_new_tokens,
@@ -162,7 +164,8 @@ class InferenceEngine {
       int32_t max_new_tokens, int32_t mrope_delta, int32_t ctx_cap, bool use_cuda,
       SequenceState* active_cpu_state, SamplingParams sampling,
       const std::function<void(int32_t, std::string_view)>& on_token,
-      const std::atomic<bool>* cancel_flag, TokenConstraint* constraint);
+      const std::atomic<bool>* cancel_flag, TokenConstraint* constraint,
+      const bool* stop_requested = nullptr);
   EngineOptions options_;
   std::vector<OutputLora> adapters_;
   ModelConfig config_;
@@ -178,7 +181,9 @@ class InferenceEngine {
   std::optional<BpeTokenizer> tokenizer_;
   std::string chat_template_raw_;
   std::vector<int32_t> kv_tokens_;
-  std::vector<float> hybrid_logits_;
+  PrefixScope prefix_scope_;
+  size_t logits_position_ = 0;
+  std::vector<float> prefix_logits_;
   std::vector<RecurrentDeltaLayerState> hybrid_delta_;
   bool hybrid_cuda_ = false;
   std::unique_ptr<SequenceState> cpu_kv_state_;
