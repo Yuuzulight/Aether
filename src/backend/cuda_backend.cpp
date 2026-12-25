@@ -1269,6 +1269,18 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   if (is_moe_ && is_qwen35_hybrid_) {
     prefill_batch_ = moe_prefill_rows(std::getenv("AETHER_MOE_PREFILL_ROWS"));
   }
+  full_prefill_ = is_moe_ && full_prefill_requested(std::getenv("AETHER_MOE_PREFILL_ROWS"));
+  if (full_prefill_) {
+    const size_t width = std::max<size_t>({
+        size_t(cfg.hidden_size) * std::max(1, cfg.num_experts_per_tok),
+        size_t(cfg.num_attention_heads) * cfg.head_dim * 2,
+        size_t(cfg.num_key_value_heads) * cfg.head_dim,
+        size_t(cfg.intermediate_size), size_t(delta_conv_dim_),
+        size_t(delta_vh_) * delta_hd_});
+    if (!moe_batch_fits(max_seq_len, width))
+      return Status::err(ErrorCode::BoundsError, "Full MoE context exceeds kernel index range");
+    prefill_batch_ = static_cast<uint32_t>(max_seq_len);
+  }
   const size_t B = prefill_batch_;
   // Dense layers process the entire chunk. Routed and shared experts reuse one row.
   size_t inter_elements = 1;
@@ -1290,7 +1302,7 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   const size_t inter_bytes = inter_elements * sizeof(float);
   const size_t logits_bytes = static_cast<size_t>(cfg.vocab_size) * sizeof(float);
   const size_t scores_bytes =
-      B * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(max_seq_len) * sizeof(float);
+      (full_prefill_ ? moe_tile_rows : B) * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(max_seq_len) * sizeof(float);
 
   const size_t inner_bytes = B * static_cast<size_t>(delta_vh_) * static_cast<size_t>(delta_hd_) * sizeof(float);
   const size_t attn_out_bytes = std::max(q_bytes, inner_bytes);
@@ -2359,7 +2371,7 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
     shared_ptr = &shared;
   }
   int next = l;
-  if (expert_prefetch_ && !verification) {
+  if (expert_prefetch_ && !verification && !window.full) {
     for (size_t distance = 1; distance < layers_.size(); ++distance) {
       const int candidate = static_cast<int>((l + distance) % layers_.size());
       if (layers_[candidate].is_moe) {
@@ -2375,7 +2387,7 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
       l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
       d_swi_, d_exp_out_, d_router_logits_, shared_ptr, verification ? nullptr : expert_scheduler_,
       packed_type(gl.router_gate), batch, verification, cap, &predictions,
-      !verification && batch > moe_tile_rows && is_qwen35_hybrid_, window);
+      !verification && batch > moe_tile_rows && (is_qwen35_hybrid_ || window.full), window);
   if (!st || next == l) return st;
 
   // Queue after consumption fences are recorded. Before this layer runs,
@@ -2390,7 +2402,7 @@ Status CudaModelRunner::verify_draft(std::span<const int32_t> draft,
                                      std::vector<std::vector<float>>& logits,
                                      VerificationStats& stats, uint32_t cap,
                                      const std::atomic<bool>* cancel) {
-  if (draft.empty() || draft.size() > prefill_batch_ || is_qwen35_hybrid_ || engram_)
+  if (draft.empty() || draft.size() > verification_capacity() || is_qwen35_hybrid_ || engram_)
     return Status::err(ErrorCode::InvalidArgument, "Unsupported CUDA verification batch");
   if (moe_streamer_) {
     auto st = moe_streamer_->synchronize_prefetch();
@@ -2499,7 +2511,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       return Status::ok();
     }
     // Preserve the original projection reduction order across wider MoE windows.
-    const auto tile = is_moe_ && is_qwen35_hybrid_ ? moe_tile_rows : batch;
+    const auto tile = is_moe_ && (is_qwen35_hybrid_ || window.full) ? moe_tile_rows : batch;
     for (uint32_t row = 0; row < batch; row += tile) {
       auto status = backend_->launch_projection(
           dst + size_t(row) * sizeof(float) * out_d, w.ptr, w.dtype, w.qfmt, w.ggml_type,
@@ -2600,10 +2612,15 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
               gl.k_cache, gl.v_cache, d_scores_, max_seq_len_, QH, KVH, HD, base_pos + i + 1, scale);
         }
       } else if (st) {
-        st = backend_->launch_gqa_prefill(
-            d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
-            static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(base_pos), batch,
-            QH, KVH, HD, scale, kv_mode_);
+        // Reuse score scratch across causal tiles, even for a full context.
+        const auto step = window.full ? moe_tile_rows : batch;
+        for (uint32_t row = 0; st && row < batch; row += step) {
+          const auto offset = sizeof(float) * row * Q_DIM;
+          st = backend_->launch_gqa_prefill(
+              d_attn_out_ + offset, d_q_ + offset, gl.k_cache, gl.v_cache, d_scores_,
+              static_cast<uint32_t>(max_seq_len_), base_pos + row, std::min(step, batch - row),
+              QH, KVH, HD, scale, kv_mode_);
+        }
       }
       if (st && gl.is_gated_attn)
         st = backend_->launch_mul_sigmoid_inplace(d_attn_out_, d_attn_gate_, batch * Q_DIM);
@@ -2660,7 +2677,8 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
   if (tokens.size() == 1) {
     return forward_token(tokens[0], seq_len_, final_logits_out, cancel_flag);
   }
-  const auto window = moe_streamer_ ? moe_streamer_->begin_prefill() : MoePrefillWindow{};
+  auto window = moe_streamer_ ? moe_streamer_->begin_prefill() : MoePrefillWindow{};
+  window.full = full_prefill_;
   size_t offset = 0;
   while (offset < tokens.size()) {
     const size_t chunk = std::min(static_cast<size_t>(prefill_batch_), tokens.size() - offset);

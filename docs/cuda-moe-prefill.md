@@ -5,7 +5,7 @@ Set these environment variables before loading the model. All three are independ
 | Variable | Default | Opt-in behavior |
 | --- | --- | --- |
 | `AETHER_MOE_PREAD` | Disabled | `1` reads GGUF expert projections directly into an existing host staging slot on Linux. |
-| `AETHER_MOE_PREFILL_ROWS` | 8 | `16`, `32` or `64` groups more prompt rows on the Qwen 3.5 hybrid MoE path, including compatible Qwen 3.6 models. Other values select 8. |
+| `AETHER_MOE_PREFILL_ROWS` | 8 | `16`, `32` or `64` groups more prompt rows on the Qwen 3.5 hybrid MoE path, including compatible Qwen 3.6 models. Use `full` for an entire multi-token CUDA MoE prompt. Other values select 8. |
 | `AETHER_MOE_REUSE_RANK` | Disabled | `1` credits repeated expert use during multi-token prompt processing. |
 
 The reader borrows the mapped file descriptor for the lifetime of the expert views. Keep the model file intact and its mapping alive. Short reads are completed in a loop. On a read failure or unsupported platform, the original copy path rewrites all three projections. No additional staging slot is allocated.
@@ -13,6 +13,14 @@ The reader borrows the mapped file descriptor for the lifetime of the expert vie
 Each expert is staged at most once per layer per window on demand. A 64-row window can share one load across eight tiles when their routes overlap. Wider windows increase scratch memory before the remaining expert budget is calculated. Projection launches retain eight-row tiles and routed results accumulate in the original per-tile expert order, including a partial final tile. The priority bonus is capped at three cache capacities in demand ticks. A fresh prompt ignores old bonuses. Single-token decode, speculative prefetch and verification use ordinary eviction. Resident weights and recency persist across prompts.
 
 These options do not set resource limits. Keep the existing launcher guards, workload exclusion, memory limits, gameplay protection and cancellation policy in place.
+
+## Experimental full prompt mode
+
+`AETHER_MOE_PREFILL_ROWS=full` sizes activations and routed output scratch for the configured context at load time. Routed outputs alone require four bytes times context length times top-k times hidden width. A large context may exhaust the budget or exceed kernel indexing limits. Reduce context or revert to a fixed window if loading fails. Each forward sequence call covers only its supplied prompt or uncached suffix.
+
+The router reuses 64 pinned rows. Each layer groups all assignments before submitting demand loads and suppresses next-layer speculation. With at least two pinned and two device slots the copy stream can stage the next expert while the compute stream reads the current one. Full mode drops device victims to backing storage to avoid extra return traffic. A single slot uses serial submission. The driver API issues `cuMemcpyHtoDAsync_v2`. Host reuse waits for DMA completion, readers wait for readiness and device overwrites wait for consumption.
+
+The standalone CPU suite (`-DAETHER_MOE_CPU_TESTS_ONLY=ON`) checks scheduling and synthetic replay. Hardware validation remains pending for full mode. Compare default and full logits, greedy IDs, per-layer demand transfers, memory peaks and copy/compute timelines with one and two slots, including partial tails and prefix reuse.
 
 ## Evidence and limits
 

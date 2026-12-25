@@ -179,7 +179,7 @@ class CudaMoeStreamer {
   MmapFile::Reader mapped_source_;  // Same lifetime as the borrowed expert views.
   bool reuse_cache_ = false;
   Status ensure_locked(uint64_t eid, bool speculative = false, size_t uses = 1,
-                       MoePrefillWindow window = {});
+                       MoePrefillWindow window = {}, uint64_t protect = UINT64_MAX);
   size_t take_host_locked();
   CudaBackend* backend_ = nullptr;
   MoeConfig moe_cfg_{};
