@@ -38,6 +38,8 @@ inline constexpr uint32_t moe_tile_rows = 8;
 inline unsigned moe_prefill_rows(const char* value) {
   if (value && std::strcmp(value, "16") == 0) return 16;
   if (value && std::strcmp(value, "32") == 0) return 32;
+  // Larger windows share expert loads across eight independently replayed tiles.
+  if (value && std::strcmp(value, "64") == 0) return 64;
   return moe_tile_rows;
 }
 
