@@ -44,6 +44,13 @@ void check_hybrid_cache(aether::InferenceEngine& engine, int n = 9, int suffix =
   std::atomic<bool> cancelled{true};
   EXPECT_FALSE(engine.generate(prefix, 1, {}, nullptr, &cancelled));
   EXPECT_EQ(trace(prefix, 0), cold);
+  aether::PromptCacheOptions rolling;
+  rolling.advance_checkpoint = true;
+  auto advanced = engine.generate(left, 3, {}, nullptr, nullptr, nullptr, rolling);
+  ASSERT_TRUE(advanced);
+  EXPECT_EQ(advanced.value().prefix_cache_hit_tokens, n);
+  EXPECT_EQ(trace(left, n + suffix), cold_left);
+  EXPECT_EQ(trace(right, 0), cold_right);
 }
 
 }  // namespace

@@ -299,7 +299,7 @@ Status InferenceEngine::set_lora_scales(std::span<const float> scales) {
   model_.adapters_ = selected;
   if (hybrid_model_) hybrid_model_->adapters_ = selected;
   kv_tokens_.clear();
-  hybrid_logits_.clear();
+  prefix_logits_.clear();
   hybrid_delta_.clear();
   cpu_kv_state_.reset();
   return Status::ok();
@@ -371,7 +371,8 @@ Result<std::vector<float>> InferenceEngine::forward(std::span<const int32_t> pro
 Result<GenerationResult> InferenceEngine::generate(
     std::span<const int32_t> prompt_tokens, int32_t max_new_tokens, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
-    const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+    const std::atomic<bool>* cancel_flag, TokenConstraint* constraint,
+    PromptCacheOptions cache, const bool* stop_requested) {
   const auto t_start = std::chrono::steady_clock::now();
   if (prompt_tokens.empty()) {
     return Status::err(ErrorCode::InvalidArgument, "generate requires non-empty prompt_tokens");
@@ -404,27 +405,17 @@ Result<GenerationResult> InferenceEngine::generate(
       !use_cuda && cpu_kv_state_ && cpu_kv_state_->capacity() >= total_needed &&
       cpu_kv_state_->kv_quant() == options_.kv_quant;
 
-  // Keep the first prompt pinned across divergent turns. A shorter match is
-  // a miss: recurrent state cannot be rolled back to an arbitrary KV row.
-  const bool cache_hybrid = is_hybrid_q35 && !engram_ && options_.enable_prefix_cache &&
+  const bool enabled = cache.enabled && options_.enable_prefix_cache && !engram_;
+  const bool cache_hybrid = enabled && is_hybrid_q35 &&
                             (use_cuda || (hybrid_model_ && total_needed <= options_.context_limit));
-  int32_t lcp = 0;
-  if (cache_hybrid && !kv_tokens_.empty() && hybrid_cuda_ == use_cuda &&
-      prompt_tokens.size() >= kv_tokens_.size() &&
-      std::equal(kv_tokens_.begin(), kv_tokens_.end(), prompt_tokens.begin())) {
-    lcp = static_cast<int32_t>(kv_tokens_.size());
-  }
-  if (!is_hybrid_q35 && !engram_ && options_.enable_prefix_cache &&
-      hybrid_cuda_ == use_cuda && !kv_tokens_.empty() && prompt_tokens.size() > 1) {
-    const int32_t cached_len =
-        use_cuda ? cuda_runner_->seq_len() : (can_reuse_cpu_state ? cpu_kv_state_->seq_len() : 0);
-    const size_t max_match = std::min<size_t>(
-        {static_cast<size_t>(std::max<int32_t>(0, cached_len)),
-         kv_tokens_.size(), prompt_tokens.size() - 1});
-    size_t k = 0;
-    while (k < max_match && kv_tokens_[k] == prompt_tokens[k]) ++k;
-    lcp = static_cast<int32_t>(k);
-  }
+  const bool cache_dense = enabled && !is_hybrid_q35;
+  cache.scope.seed = sampling.seed;
+  const int32_t resident = use_cuda ? cuda_runner_->seq_len()
+      : (cpu_kv_state_ && (cache_hybrid || can_reuse_cpu_state) ? cpu_kv_state_->seq_len() : 0);
+  int32_t lcp = reusable_prefix(kv_tokens_, prompt_tokens, resident, logits_position_,
+                                is_hybrid_q35, (cache_dense || cache_hybrid) && hybrid_cuda_ == use_cuda,
+                                prefix_scope_, cache.scope);
+  prefix_scope_ = enabled ? std::move(cache.scope) : PrefixScope{};
 
   if (engram_) engram_->reset_state();
   SequenceState* active_cpu_state = nullptr;
@@ -472,9 +463,9 @@ Result<GenerationResult> InferenceEngine::generate(
 
   const auto prompt_tail = prompt_tokens.subspan(static_cast<size_t>(lcp));
   Status st;
-  if (cache_hybrid && prompt_tail.empty()) {
+  if (prompt_tail.empty()) {
     if (cancel_flag && cancel_flag->load()) return Status::err(ErrorCode::Cancelled, "Cancelled");
-    logits = hybrid_logits_;
+    logits = prefix_logits_;
   } else if (use_cuda) {
     st = cuda_runner_->forward_sequence(prompt_tail, logits, cancel_flag);
   } else if (hybrid_model_) {
@@ -485,7 +476,13 @@ Result<GenerationResult> InferenceEngine::generate(
                                  nullptr, engram_.get());
   }
   if (!st) return st;
-  if (cache_hybrid && !lcp) {
+  if (cache_dense && !prompt_tail.empty()) {
+    prefix_logits_ = logits;
+    logits_position_ = prompt_tokens.size();
+  }
+  // HTTP advances one checkpoint with the conversation. Direct callers can
+  // still pin the first prompt when repeatedly branching from it.
+  if (cache_hybrid && (!lcp || (cache.advance_checkpoint && !prompt_tail.empty()))) {
     kv_tokens_.clear();
     hybrid_delta_.clear();
     if (use_cuda) {
@@ -499,7 +496,8 @@ Result<GenerationResult> InferenceEngine::generate(
     if (st) {
       hybrid_cuda_ = use_cuda;
       if (use_cuda) memory_manager_.record_vram_allocation(cuda_runner_->allocated_vram_bytes());
-      hybrid_logits_ = logits;
+      prefix_logits_ = logits;
+      logits_position_ = prompt_tokens.size();
       kv_tokens_ = res.prompt_tokens;
     }
   }
@@ -518,10 +516,10 @@ Result<GenerationResult> InferenceEngine::generate(
   std::vector<int32_t> history(prompt_tokens.begin(), prompt_tokens.end());
   auto out_res = run_decode_loop(
       t_start, std::move(res), std::move(history), std::move(logits), max_new_tokens, /*mrope_delta=*/0,
-      ctx_cap, use_cuda, active_cpu_state, sampling, on_token, cancel_flag, constraint);
+      ctx_cap, use_cuda, active_cpu_state, sampling, on_token, cancel_flag, constraint, stop_requested);
   if (!out_res) return out_res.status();
 
-  if (!is_hybrid_q35 && !engram_ && options_.enable_prefix_cache) {
+  if (cache_dense) {
     const int32_t final_len = use_cuda ? cuda_runner_->seq_len() : active_cpu_state->seq_len();
     std::vector<int32_t> full_hist = out_res.value().prompt_tokens;
     full_hist.insert(full_hist.end(), out_res.value().generated_tokens.begin(),
@@ -680,7 +678,8 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
     int32_t max_new_tokens, int32_t mrope_delta, int32_t ctx_cap, bool use_cuda,
     SequenceState* active_cpu_state, SamplingParams sampling,
     const std::function<void(int32_t, std::string_view)>& on_token,
-    const std::atomic<bool>* cancel_flag, TokenConstraint* constraint) {
+    const std::atomic<bool>* cancel_flag, TokenConstraint* constraint,
+    const bool* stop_requested) {
   Sampler sampler(sampling);
   const auto t_decode_start = std::chrono::steady_clock::now();
 
@@ -712,7 +711,7 @@ Result<GenerationResult> InferenceEngine::run_decode_loop(
       if (dec) piece = std::move(dec.value());
     }
     if (on_token) on_token(tok, piece);
-    return config_.is_eos(tok);
+    return config_.is_eos(tok) || (stop_requested && *stop_requested);
   };
 
   int32_t generated_count = 0;

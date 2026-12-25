@@ -1,4 +1,5 @@
 #include "aether/server/http_server.hpp"
+#include "aether/server/non_streaming_output.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1411,6 +1412,16 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         return reject(error);
     }
     if (!history.pending.empty()) return reject("Missing tool results");
+    PromptCacheOptions cache;
+    if (const auto* flag = j.get("cache_prompt")) {
+      if (!flag->is_bool()) return reject("cache_prompt must be boolean");
+      cache.enabled = flag->as_bool();
+    }
+    cache.advance_checkpoint = true;
+    cache.scope.model = j.get("model") ? field(j, "model") : loaded_model_id_;
+    for (const auto& msg : chat_msgs) {
+      if (msg.role == "system") cache.scope.systems.push_back(msg.content);
+    }
     const std::string prompt_str = format_chat_prompt(chat_template_family_, chat_msgs, true);
 
     auto enc_res = engine_->tokenizer().encode(prompt_str);
@@ -1546,7 +1557,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
         }
         if (cut != std::string::npos) {
           stop_hit = true;
-          cancel_flag.store(true, std::memory_order_release);
+          if (mm_input) cancel_flag.store(true, std::memory_order_release);
           parser.feed(std::string_view(pending).substr(0, cut), true, emit, emit_call);
           pending.clear();
           return;
@@ -1561,7 +1572,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
               ? engine_->generate_multimodal(*mm_input, max_tokens, sp, on_tok, &cancel_flag,
                                              active_constraint.get())
               : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
-                                  active_constraint.get());
+                                  active_constraint.get(), std::move(cache), &stop_hit);
       if (gen_res && !disconnected && !stop_hit) parser.feed(pending, true, emit, emit_call);
       clear_cancel();
 
@@ -1622,18 +1633,12 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
     // Non-streaming chat completion.
     bool stop_hit = false;
     size_t observed_tokens = 0;
-    std::string raw_accum;
+    NonStreamingOutput output;
     auto on_tok = [&](int32_t tok, std::string_view piece) {
       if (stop_hit || engine_->config().is_eos(tok)) return;
       ++observed_tokens;
-      raw_accum.append(piece);
-      for (const auto& s : stop_seqs) {
-        if (raw_accum.find(s) != std::string::npos) {
-          stop_hit = true;
-          cancel_flag.store(true, std::memory_order_release);
-          return;
-        }
-      }
+      stop_hit = output.append(piece, engine_->tokenizer().is_special_token(tok), stop_seqs);
+      if (stop_hit && mm_input) cancel_flag.store(true, std::memory_order_release);
     };
 
     auto gen_res =
@@ -1641,7 +1646,7 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
             ? engine_->generate_multimodal(*mm_input, max_tokens, sp, on_tok, &cancel_flag,
                                            active_constraint.get())
             : engine_->generate(prompt_tokens, max_tokens, sp, on_tok, &cancel_flag,
-                                active_constraint.get());
+                                active_constraint.get(), std::move(cache), &stop_hit);
     clear_cancel();
 
     if (!gen_res && !(stop_hit && gen_res.status().code == ErrorCode::Cancelled)) {
@@ -1651,12 +1656,8 @@ void HttpServer::handle_client(intptr_t client_sock_val) {
       return;
     }
 
-    std::string raw_output = gen_res ? gen_res.value().generated_text : raw_accum;
-    for (const auto& s : stop_seqs) {
-      const size_t cut = raw_output.find(s);
-      if (cut != std::string::npos) raw_output.resize(cut);
-    }
-
+    const auto raw_output = output.finish(gen_res ? std::string_view(gen_res.value().generated_text)
+                                                 : std::string_view{});
     auto parsed = collect_output(raw_output, &policy);
     const bool has_tools = !parsed.tool_calls.empty();
     const char* finish_reason = has_tools ? "tool_calls" : "stop";

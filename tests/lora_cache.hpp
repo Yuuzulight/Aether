@@ -65,7 +65,7 @@ void verify_adapters(const std::filesystem::path& model, const std::filesystem::
     ASSERT_TRUE(reference.value()->register_loras(paths));
     auto bytes = [&] { return e.memory_manager().stats().vram_allocated_bytes; };
     const std::vector<int32_t> prompt{1,2,3,4,1,2,4,3,1};
-    const int hit = recurrent ? 9 : 8;
+    const int hit = static_cast<int>(prompt.size());
     auto trace = [&](InferenceEngine& engine, int expected) {
       SamplingParams sp;
       sp.temperature = 0;
