@@ -65,6 +65,7 @@ class QuantizedKvCacheLayerState final : public LayerState {
  private:
   int32_t max_seq_len_ = 0;
   int32_t kv_stride_ = 0;
+  int32_t head_dim_ = 0;
   QuantFormat fmt_ = QuantFormat::AQ8_0;
   size_t row_bytes_ = 0;
   std::vector<std::byte> k_buf_;

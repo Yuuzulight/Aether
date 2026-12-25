@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "cuda/projection_ptx.hpp"
+#include "cuda/rotated_kv.hpp"
 #include "cuda/mxfp4_ptx.hpp"
 #include "aether/model/hybrid_attention.hpp"
 #include <limits>
@@ -81,7 +82,7 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (!mod_res) return mod_res.status();
   backend->mod_ = mod_res.value();
 
-  const auto batch_ptx = std::string(kAetherCudaBatchPtx) + kMxFp4Ptx + q4k_decode_ptx() + q4k_decode_ptx(true)
+  const auto batch_ptx = std::string(kAetherCudaBatchPtx) + rotated_kv_ptx() + kMxFp4Ptx + q4k_decode_ptx() + q4k_decode_ptx(true)
                        + q4k_decode_ptx(false, false) + q4k_decode_ptx(true, false)
                        + q4k_decode_ptx(false, false, true);
   auto batch_res = drv.load_ptx(batch_ptx.c_str());
@@ -155,6 +156,8 @@ Result<std::unique_ptr<CudaBackend>> CudaBackend::create(int device_ordinal) {
   if (st) st = load_batch_fn(backend->fn_bias_batch_bf16_, "add_bias_batch_bf16");
   if (st) st = load_batch_fn(backend->fn_bias_batch_f16_, "add_bias_batch_f16");
   if (st) st = load_batch_fn(backend->fn_kv_store_batch_f32_, "kv_store_batch_f32");
+  if (st) st = load_batch_fn(backend->fn_store_rotated_, "kv_store_rotated");
+  if (st) st = load_batch_fn(backend->fn_gqa_rotated_, "gqa_rotated");
   if (st) st = load_batch_fn(backend->fn_kv_store_q8_batch_, "kv_store_q8_0_batch");
   if (st) st = load_batch_fn(backend->fn_gqa_q8_, "gqa_attention_kv_q8_0");
   if (st) st = load_batch_fn(backend->fn_gqa_prefill_f32_, "gqa_attention_prefill_f32");
@@ -453,8 +456,18 @@ Status CudaBackend::launch_add_bias_batch(CuDevicePtr d_dst, CuDevicePtr d_bias,
 
 Status CudaBackend::launch_kv_store_batch(CuDevicePtr d_cache, CuDevicePtr d_src,
                                           uint32_t base_pos, uint32_t batch, uint32_t kv_dim,
-                                          bool q8_kv, CuDevicePtr pos) {
-  if (q8_kv) {
+                                          CudaKV mode, CuDevicePtr pos, uint32_t hd) {
+  if (mode == CudaKV::AQ4 || mode == CudaKV::F16) {
+    if (!batch || !hd || !kv_dim || kv_dim % hd || pos ||
+        batch > UINT32_MAX / kv_dim || base_pos > UINT32_MAX - batch ||
+        (kv_dim / hd) * ((hd + 31ull) / 32) > 65535)
+      return Status::err(ErrorCode::InvalidArgument, "Invalid packed KV store shape");
+    uint32_t half = mode == CudaKV::F16;
+    void* params[] = {&d_cache, &d_src, &base_pos, &kv_dim, &hd, &half};
+    return CudaDriver::instance().launch_kernel(fn_store_rotated_, batch,
+        (kv_dim / hd) * ceil_div(hd, 32), 1, 32, 1, 1, 0, stream_, params);
+  }
+  if (mode == CudaKV::AQ8) {
     if ((kv_dim % 32) != 0) {
       return Status::err(ErrorCode::InvalidArgument, "Q8_0 KV cache requires kv_dim % 32 == 0");
     }
@@ -471,8 +484,19 @@ Status CudaBackend::launch_gqa_prefill(CuDevicePtr d_out, CuDevicePtr d_q, CuDev
                                        CuDevicePtr d_v, CuDevicePtr d_scores,
                                        uint32_t scores_stride, uint32_t base_pos, uint32_t batch,
                                        uint32_t num_q_heads, uint32_t num_kv_heads,
-                                       uint32_t head_dim, float scale, bool q8_kv) {
-  CuFunction fn = q8_kv ? fn_gqa_q8_ : fn_gqa_prefill_f32_;
+                                       uint32_t head_dim, float scale, CudaKV mode) {
+  if (mode == CudaKV::AQ4 || mode == CudaKV::F16) {
+    if (!batch || !head_dim || !num_kv_heads || !num_q_heads || num_q_heads % num_kv_heads ||
+        batch > scores_stride || base_pos > scores_stride - batch ||
+        batch > INT32_MAX / num_q_heads || num_kv_heads * ((head_dim + 31ull) / 32) > 65535)
+      return Status::err(ErrorCode::InvalidArgument, "Invalid packed GQA shape");
+    uint32_t half = mode == CudaKV::F16;
+    void* params[] = {&d_out, &d_q, &d_k, &d_v, &base_pos, &num_q_heads,
+                      &num_kv_heads, &head_dim, &scale, &half};
+    return CudaDriver::instance().launch_kernel(fn_gqa_rotated_, batch * num_q_heads,
+        ceil_div(head_dim, 32), 1, 32, 1, 1, 0, stream_, params);
+  }
+  CuFunction fn = mode == CudaKV::AQ8 ? fn_gqa_q8_ : fn_gqa_prefill_f32_;
   void* params[] = {&d_out, &d_q, &d_k, &d_v, &d_scores, &scores_stride,
                     &base_pos, &num_q_heads, &num_kv_heads, &head_dim, &scale};
   return CudaDriver::instance().launch_kernel(
@@ -1167,10 +1191,10 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   if (st) st = alloc_tracked(inter_bytes, d_up_);
   if (st) st = alloc_tracked(inter_bytes, d_swi_);
   if (st) st = alloc_tracked(logits_bytes, d_logits_);
-  if (st) st = alloc_tracked(scores_bytes, d_scores_);
+  if (st && kv_mode_ != CudaKV::AQ4 && kv_mode_ != CudaKV::F16) st = alloc_tracked(scores_bytes, d_scores_);
   if (st) st = alloc_tracked(static_cast<size_t>(rdim) * sizeof(float), d_mrope_cs_);
 
-  if (st && !kv_quant_q8_ && !is_moe_ && !is_qwen35_hybrid_ &&
+  if (st && kv_mode_ == CudaKV::F32 && !is_moe_ && !is_qwen35_hybrid_ &&
       CudaDriver::instance().graphs_available()) {
     // Optional scratch. A tight model budget must still allow eager execution.
     if (!alloc_tracked(sizeof(int32_t), d_decode_pos_)) d_decode_pos_ = 0;
@@ -1198,12 +1222,16 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
 Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
     CudaBackend& backend, const ModelConfig& cfg, SafetensorsArchive& archive,
     int32_t max_seq_len, uint64_t vram_budget_bytes, const QuantManifest* quant_manifest,
-    bool kv_quant_q8, uint64_t ram_budget_bytes) {
+    bool kv_quant_q8, uint64_t ram_budget_bytes, CudaKV storage) {
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
   if (max_seq_len <= 0) return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be > 0");
   const size_t kv_stride =
       static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim);
+  if (storage != CudaKV::F32 &&
+      (kv_quant_q8 || (storage != CudaKV::AQ4 && storage != CudaKV::F16) ||
+       cfg.num_key_value_heads * ((cfg.head_dim + 31ull) / 32) > 65535))
+    return Status::err(ErrorCode::InvalidArgument, "Invalid packed KV configuration");
   if (kv_quant_q8 && ((cfg.head_dim % 32) != 0 || (kv_stride % 32) != 0)) {
     return Status::err(ErrorCode::InvalidArgument, "CUDA Q8_0 KV cache requires head_dim % 32 == 0");
   }
@@ -1217,7 +1245,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
   runner->is_moe_ = cfg.is_moe();
   runner->max_seq_len_ = max_seq_len;
   runner->quant_manifest_ = quant_manifest;
-  runner->kv_quant_q8_ = kv_quant_q8;
+  runner->kv_mode_ = kv_quant_q8 ? CudaKV::AQ8 : storage;
 
   auto alloc_tracked = [&](size_t bytes, CuDevicePtr& dst) -> Status {
     if (vram_budget_bytes > 0 && runner->total_vram_bytes_ + bytes > vram_budget_bytes) {
@@ -1264,8 +1292,8 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create(
   }
 
   const size_t kv_layer_bytes =
-      kv_quant_q8 ? (static_cast<size_t>(max_seq_len) * (kv_stride / 32) * 34)
-                  : (static_cast<size_t>(max_seq_len) * kv_stride * sizeof(float));
+      static_cast<size_t>(max_seq_len) * cfg.num_key_value_heads *
+      kv_head_bytes(runner->kv_mode_, cfg.head_dim);
 
   runner->layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
   std::vector<LayerExpertSources> moe_sources;
@@ -1387,12 +1415,16 @@ Status CudaModelRunner::init_streamer(std::vector<LayerExpertSources> sources,
 Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
     CudaBackend& backend, const ModelConfig& cfg, const GgufFile& gguf,
     int32_t max_seq_len, uint64_t vram_budget_bytes, bool kv_quant_q8,
-    uint64_t ram_budget_bytes) {
+    uint64_t ram_budget_bytes, CudaKV storage) {
   Status cfg_ok = cfg.validate();
   if (!cfg_ok) return cfg_ok;
   if (max_seq_len <= 0) return Status::err(ErrorCode::InvalidArgument, "max_seq_len must be > 0");
   const size_t kv_stride =
       static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim);
+  if (storage != CudaKV::F32 &&
+      (kv_quant_q8 || (storage != CudaKV::AQ4 && storage != CudaKV::F16) ||
+       cfg.num_key_value_heads * ((cfg.head_dim + 31ull) / 32) > 65535))
+    return Status::err(ErrorCode::InvalidArgument, "Invalid packed KV configuration");
   if (kv_quant_q8 && ((cfg.head_dim % 32) != 0 || (kv_stride % 32) != 0)) {
     return Status::err(ErrorCode::InvalidArgument, "CUDA Q8_0 KV cache requires head_dim % 32 == 0");
   }
@@ -1404,7 +1436,7 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
   runner->backend_ = &backend;
   runner->cfg_ = cfg;
   runner->max_seq_len_ = max_seq_len;
-  runner->kv_quant_q8_ = kv_quant_q8;
+  runner->kv_mode_ = kv_quant_q8 ? CudaKV::AQ8 : storage;
 
   auto alloc_tracked = [&](size_t bytes, CuDevicePtr& dst) -> Status {
     if (vram_budget_bytes > 0 && runner->total_vram_bytes_ + bytes > vram_budget_bytes) {
@@ -1453,8 +1485,8 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
   }
 
   const size_t kv_layer_bytes =
-      kv_quant_q8 ? (static_cast<size_t>(max_seq_len) * (kv_stride / 32) * 34)
-                  : (static_cast<size_t>(max_seq_len) * kv_stride * sizeof(float));
+      static_cast<size_t>(max_seq_len) * cfg.num_key_value_heads *
+      kv_head_bytes(runner->kv_mode_, cfg.head_dim);
 
   runner->is_moe_ = cfg.is_moe();
 
@@ -1873,19 +1905,19 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
       if (st) st = backend_->launch_rope_partial(d_q_, cs_row, QH, HD, RDIM, pos);
       if (st) st = backend_->launch_rope_partial(d_k_, cs_row, KVH, HD, RDIM, pos);
 
-      if (kv_quant_q8_) {
-        if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(kv_pos), 1, KV_DIM, true);
-        if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, static_cast<uint32_t>(kv_pos), 1, KV_DIM, true);
+      if (kv_mode_ != CudaKV::F32) {
+        if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(kv_pos), 1, KV_DIM, kv_mode_, 0, HD);
+        if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, static_cast<uint32_t>(kv_pos), 1, KV_DIM, kv_mode_, 0, HD);
         if (st) {
           st = backend_->launch_gqa_prefill(
               d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
               static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(kv_pos), 1,
-              QH, KVH, HD, scale, true);
+              QH, KVH, HD, scale, kv_mode_);
         }
       } else {
         if (pos) {
-          if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, 0, 1, KV_DIM, false, pos);
-          if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, 0, 1, KV_DIM, false, pos);
+          if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, 0, 1, KV_DIM, CudaKV::F32, pos);
+          if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, 0, 1, KV_DIM, CudaKV::F32, pos);
         } else {
           if (st) st = drv.memcpy_dtod_async(gl.k_cache + kv_pos_off, d_k_, KV_DIM * sizeof(float), backend_->stream());
           if (st) st = drv.memcpy_dtod_async(gl.v_cache + kv_pos_off, d_v_, KV_DIM * sizeof(float), backend_->stream());
@@ -2429,10 +2461,10 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
         if (st) st = backend_->launch_rope_batch(d_q_, d_rope_cs_, static_cast<uint32_t>(base_pos), batch, QH, HD);
         if (st) st = backend_->launch_rope_batch(d_k_, d_rope_cs_, static_cast<uint32_t>(base_pos), batch, KVH, HD);
       }
-      if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(base_pos), batch, KV_DIM, kv_quant_q8_);
-      if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, static_cast<uint32_t>(base_pos), batch, KV_DIM, kv_quant_q8_);
+      if (st) st = backend_->launch_kv_store_batch(gl.k_cache, d_k_, static_cast<uint32_t>(base_pos), batch, KV_DIM, kv_mode_, 0, HD);
+      if (st) st = backend_->launch_kv_store_batch(gl.v_cache, d_v_, static_cast<uint32_t>(base_pos), batch, KV_DIM, kv_mode_, 0, HD);
 
-      if (verification && !kv_quant_q8_) {
+      if (verification && kv_mode_ == CudaKV::F32) {
         for (uint32_t i = 0; st && i < batch; ++i) {
           const auto offset = sizeof(float) * i * Q_DIM;
           st = backend_->launch_gqa_attention(d_attn_out_ + offset, d_q_ + offset,
@@ -2442,7 +2474,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
         st = backend_->launch_gqa_prefill(
             d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
             static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(base_pos), batch,
-            QH, KVH, HD, scale, kv_quant_q8_);
+            QH, KVH, HD, scale, kv_mode_);
       }
       if (st && gl.is_gated_attn)
         st = backend_->launch_mul_sigmoid_inplace(d_attn_out_, d_attn_gate_, batch * Q_DIM);

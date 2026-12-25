@@ -144,6 +144,11 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
   if (!sched_res) return sched_res.status();
   engine->scheduler_ = std::move(sched_res.value());
 
+  if (options.cuda_f16_kv &&
+      (options.device != DeviceSelection::Cuda || options.kv_quant != QuantFormat::None))
+    return Status::err(ErrorCode::InvalidArgument, "F16 KV requires explicit CUDA and no KV quantization");
+  const CudaKV storage = options.cuda_f16_kv ? CudaKV::F16 :
+      options.kv_quant == QuantFormat::AQ4_0 ? CudaKV::AQ4 : CudaKV::F32;
   const bool kv_q8 = (options.kv_quant == QuantFormat::AQ8_0);
   const bool want_cuda =
       (options.device == DeviceSelection::Cuda) || (options.device == DeviceSelection::Auto);
@@ -157,11 +162,11 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
                               *cb.value(), engine->config_, *engine->archive_,
                               std::max(1, options.context_limit), options.vram_budget_bytes,
                               engine->quant_manifest_ ? &(*engine->quant_manifest_) : nullptr, kv_q8,
-                              options.ram_budget_bytes)
+                              options.ram_budget_bytes, storage)
                         : CudaModelRunner::create_from_gguf(
                               *cb.value(), engine->config_, *engine->gguf_,
                               std::max(1, options.context_limit), options.vram_budget_bytes, kv_q8,
-                              options.ram_budget_bytes);
+                              options.ram_budget_bytes, storage);
       if (runner) {
         engine->cuda_backend_ = std::move(cb.value());
         engine->cuda_runner_ = std::move(runner.value());
