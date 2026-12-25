@@ -1,3 +1,5 @@
+#include "usage.hpp"
+#include "options.hpp"
 #include <algorithm>
 #include <chrono>
 #include <csignal>
@@ -64,24 +66,6 @@ aether::QuantFormat parse_kv_quant_flag(const std::string& val) {
   if (val == "none" || val.empty()) return aether::QuantFormat::None;
   std::cerr << "Unknown --kv-quant value (use none|aq8_0|aq4_0): " << val << "\n";
   std::exit(1);
-}
-
-void print_usage() {
-  std::cout << "Aether CLI (Mashiron Labs) — v1.1 Inference Engine\n"
-            << "Usage:\n"
-            << "  aether-cli inspect <model_dir_or_file> [--json]\n"
-            << "  aether-cli engram-inspect <engram_dir> [--json]\n"
-            << "  aether-cli verify <model_dir_or_file> [--json]\n"
-            << "  aether-cli devices [--json]\n"
-            << "  aether-cli eval-schedulers [--json]\n"
-            << "  aether-cli quantize --model <dir> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|mixed] [--budget-mb 0] [--outliers 0.0] [--json]\n"
-            << "  aether-cli serve [--prefetch-experts] [--lora <adapter.gguf>] [--model <dir>] [--vision-model <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--device auto|cpu|cuda|metal|hip|vulkan] [--ctx 2048] [--threads 0] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--no-prefix-cache]\n"
-            << "  aether-cli forward --model <dir> --tokens <csv> [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--logits-out <file.f32>] "
-               "[--dump-layer-stats] [--top-k 5] [--ctx 512] [--threads 0] [--device auto|cpu|cuda|metal|hip|vulkan] [--kv-quant none|aq8_0|aq4_0] [--json]\n"
-            << "  aether-cli generate --model <dir> [--prompt <text> | --tokens <csv>] "
-               "[--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] "
-               "[--repeat-penalty 1.0] [--seed 42] [--ctx 512] [--threads 0] "
-               "[--device auto|cpu|cuda|metal|hip|vulkan] [--vram-budget-mb 0] [--ram-budget-mb 0] [--nvme-budget-mb 0] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0|aq4_0] [--vision-model <path>] [--image <path>] [--engram <dir>] [--engram-ram-mb 0] [--engram-vram-mb 0] [--speculative] [--speculative-draft 4] [--speculative-expert-cap B (approximate)] [--speculative-exact] [--prefetch-experts] [--no-prefix-cache] [--json]\n";
 }
 
 int cmd_inspect(const std::filesystem::path& path, bool as_json) {
@@ -210,28 +194,44 @@ int cmd_verify(const std::filesystem::path& path, bool as_json) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   if (argc < 2) {
-    print_usage();
+    cli::print_usage();
     return 1;
   }
 
   const std::string cmd = argv[1];
+  if (cli::print_info(cmd, argc, std::cout)) return 0;
+  const bool positional = cli::among(cmd, {"inspect", "verify", "engram-inspect"});
+  const bool simple = cli::among(cmd, {"devices", "eval-schedulers"});
+  if (!simple && !positional && !cli::among(cmd, {"serve", "generate", "forward", "quantize",
+                                                 "rope-inv-freq", "dequant-tensor"}))
+    cli::unknown(cmd);
+  if (argc == 3 && cli::among(argv[2], {"-h", "--help"})) {
+    cli::print_usage();
+    return 0;
+  }
+  if (positional && (argc < 3 || std::string_view(argv[2]).starts_with("--")))
+    throw std::invalid_argument(cmd + " requires a path before any flags");
   bool as_json = false;
-  for (int i = 2; i < argc; ++i) {
-    if (std::string(argv[i]) == "--json") as_json = true;
+  // Commands with option values consume --json in their own parser. It may be literal text.
+  if (simple || positional) {
+    for (int i = positional ? 3 : 2; i < argc; ++i) {
+      if (std::string_view(argv[i]) == "--json") as_json = true;
+      else cli::unknown(argv[i]);
+    }
   }
 
   if (cmd == "inspect") {
     if (argc < 3) {
-      print_usage();
+      cli::print_usage();
       return 1;
     }
     return cmd_inspect(std::filesystem::path(argv[2]), as_json);
   }
   if (cmd == "engram-inspect") {
     if (argc < 3) {
-      print_usage();
+      cli::print_usage();
       return 1;
     }
     const std::filesystem::path dir(argv[2]);
@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
   }
   if (cmd == "verify") {
     if (argc < 3) {
-      print_usage();
+      cli::print_usage();
       return 1;
     }
     return cmd_verify(std::filesystem::path(argv[2]), as_json);
@@ -284,11 +284,11 @@ int main(int argc, char** argv) {
     std::string cfg_path;
     for (int i = 2; i < argc; ++i) {
       const std::string a = argv[i];
-      if (a == "--config" && i + 1 < argc) {
-        cfg_path = argv[++i];
+      if (a == "--config") {
+        cfg_path = cli::value(a, i, argc, argv);
       } else if (a != "--json" && a.rfind("--", 0) != 0 && cfg_path.empty()) {
         cfg_path = a;
-      }
+      } else if (a != "--json") cli::unknown(a);
     }
     if (cfg_path.empty()) {
       std::cerr << "Error: --config <config.json> is required\n";
@@ -325,9 +325,10 @@ int main(int argc, char** argv) {
     int64_t row_idx = 0;
     for (int i = 2; i < argc; ++i) {
       const std::string a = argv[i];
-      if (a == "--gguf" && i + 1 < argc) gguf_path = argv[++i];
-      else if (a == "--tensor" && i + 1 < argc) tensor_name = argv[++i];
-      else if (a == "--row" && i + 1 < argc) row_idx = std::stoll(argv[++i]);
+      if (a == "--gguf") gguf_path = cli::value(a, i, argc, argv);
+      else if (a == "--tensor") tensor_name = cli::value(a, i, argc, argv);
+      else if (a == "--row") row_idx = std::stoll(cli::value(a, i, argc, argv));
+      else if (a != "--json") cli::unknown(a);
     }
     if (gguf_path.empty() || tensor_name.empty()) {
       std::cerr << "Error: --gguf and --tensor are required\n";
@@ -462,8 +463,7 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
       const std::string arg = argv[i];
       auto nv = [&](const char* f) -> std::string {
-        if (i + 1 >= argc) { std::cerr << "Missing value for " << f << "\n"; std::exit(1); }
-        return argv[++i];
+        return cli::value(f, i, argc, argv);
       };
       if (arg == "--model") src_dir = nv("--model");
       else if (arg == "--out") dst_dir = nv("--out");
@@ -471,6 +471,7 @@ int main(int argc, char** argv) {
       else if (arg == "--budget-mb") budget_mb = std::stoull(nv("--budget-mb"));
       else if (arg == "--outliers") outlier_sigma = std::stof(nv("--outliers"));
       else if (arg == "--json") as_json = true;
+      else cli::unknown(arg);
     }
     if (src_dir.empty() || dst_dir.empty()) {
       std::cerr << "--model and --out are required for quantize\n";
@@ -519,8 +520,7 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
       const std::string arg = argv[i];
       auto nv = [&](const char* f) -> std::string {
-        if (i + 1 >= argc) { std::cerr << "Missing value for " << f << "\n"; std::exit(1); }
-        return argv[++i];
+        return cli::value(f, i, argc, argv);
       };
       if (arg == "--model") scfg.model_path = nv("--model");
       else if (arg == "--vision-model") scfg.vision_model_path = nv("--vision-model");
@@ -572,7 +572,7 @@ int main(int argc, char** argv) {
         else if (d == "hip") scfg.engine_options.device = aether::DeviceSelection::Hip;
         else if (d == "vulkan") scfg.engine_options.device = aether::DeviceSelection::Vulkan;
         else scfg.engine_options.device = aether::DeviceSelection::Auto;
-      }
+      } else if (arg != "--json") cli::unknown(arg);
     }
     aether::HttpServer srv(std::move(scfg));
     auto st = srv.start();
@@ -627,11 +627,7 @@ int main(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     auto next_val = [&](const char* flag) -> std::string {
-      if (i + 1 >= argc) {
-        std::cerr << "Missing value for " << flag << "\n";
-        std::exit(1);
-      }
-      return argv[++i];
+      return cli::value(flag, i, argc, argv);
     };
     if (arg == "--model") model_dir = next_val("--model");
     else if (arg == "--prompt") prompt = next_val("--prompt");
@@ -939,6 +935,9 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  print_usage();
+  cli::print_usage();
+  return 1;
+} catch (const std::exception& error) {
+  std::cerr << "aether-cli: " << error.what() << "\n";
   return 1;
 }
