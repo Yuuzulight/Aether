@@ -1,6 +1,6 @@
 # Aether
 
-**Aether** is an independent, open-source, hardware-adaptive LLM inference and quantization engine created under **Mashiron Labs** (by Yuuzulight), licensed under Apache 2.0.
+**Aether** is an independent, source-available, hardware-adaptive LLM inference and quantization engine created under **Mashiron Labs** (by Yuuzulight), licensed under [Mashiron-1.0](LICENSE).
 
 Its primary goal is high-quality local inference of large models—including sparse Mixture-of-Experts (MoE) and hybrid attention architectures—on consumer hardware by intelligently coordinating model weights across **GPU VRAM**, **system RAM**, and **NVMe storage** while preserving numerical correctness and model intelligence.
 
@@ -139,4 +139,6 @@ Host scripts:
 
 ## License
 
-Copyright 2026 Mashiron Labs. Licensed under the [Apache License, Version 2.0](LICENSE).
+Copyright 2026 Mashiron Labs. Licensed under the [Mashiron License, Version 1.0](LICENSE) (`Mashiron-1.0`).
+
+Commercial use is permitted subject to the license terms. Retain the license and attribution notices, including [NOTICE](NOTICE), and prominently mark modified files. Third-party AI training requires prior express written permission from Mashiron Labs. See [third-party notices](THIRD_PARTY_NOTICES.md) for dependency terms.

@@ -6,7 +6,7 @@ authors:
   - name: Mashiron Labs
 version: "1.1.0"
 abstract: >-
-  Aether is an independent, open-source, hardware-adaptive LLM inference and
+  Aether is an independent, source-available, hardware-adaptive LLM inference and
   quantization engine for local inference on consumer hardware.
 repository-code: https://github.com/Yuuzulight/Aether
-license: Apache-2.0
+license-url: https://github.com/Yuuzulight/Aether/blob/main/LICENSE
