@@ -6,6 +6,23 @@ Its primary goal is high-quality local inference of large models—including spa
 
 > **Clean-Room Independence:** Aether is written from scratch in C++20 (zero external runtime frameworks, zero Electron). It does not fork, wrap, vendor, or copy implementation code from `llama.cpp`, `LookAtMyQuant`, `Ollama`, or other inference engines. External engines and publications are used strictly as research references and benchmark baselines.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/aether-architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/aether-architecture-light.svg">
+  <img width="100%" src="docs/assets/aether-architecture-light.svg" alt="Aether groups prompt routes by expert, overlaps host-to-device copies with CUDA compute, and restores expert cache capacity after prefill. AQ4_0 stores 4-bit Hadamard-rotated keys and values.">
+</picture>
+
+### Verified measurements
+
+| Test | Reference | Result | Scope |
+| --- | ---: | ---: | --- |
+| [Full-prompt prefill](https://github.com/Yuuzulight/Aether/pull/19) | 64 rows | 3.48× / 3.40× faster | Full first / 64 first |
+| [Prompt H2D transfers](docs/cuda-moe-prefill.md) | 55,145 | 9,382 | Both run orders |
+| [CUDA kernels](docs/cuda-two-bit.md) | 4096×4096 input | 956.96 / 325.92 effective GFLOP/s | AQ2_0 / FWHT256, resident buffers |
+| [AQ4_0 KV storage](docs/AQ4_KV.md) | F16, 16 MiB | 4.5 MiB (−71.9%) | Logical K+V bytes including scales |
+
+[PR #19](https://github.com/Yuuzulight/Aether/pull/19) measured opt-in full prefill before rebase on an RTX 5080 with Qwen3.6-35B-A3B-UD-Q4_K_M. Neither short comparison showed decode loss (1,223 prompt tokens, 26 generated). A separate 65-token probe matched all 248,320 final logits byte for byte. Kernel and KV measurements come from separate tests.
+
 ---
 
 ## v1.1 Release Status (Phases 0–9 + Native Standalone Engram & CUDA MoE Streaming)
