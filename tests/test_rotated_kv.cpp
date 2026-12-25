@@ -205,6 +205,9 @@ void exercise(CudaBackend& gpu, int d) {
         for (int i = 0; i < total * qh; ++i)
           std::copy_n(q.data() + i*d, d - 1, narrow.data() + i*(d - 1));
         ASSERT_TRUE(drv.memcpy_htod(dq, narrow.data(), narrow.size()*sizeof(float)));
+        // A pageable host copy can return after staging. The backend's
+        // nonblocking stream does not wait for the default stream copy.
+        ASSERT_TRUE(drv.ctx_synchronize());
         ASSERT_TRUE(gpu.launch_gqa_prefill(out, dq, kc, vc, ds, total, 0, total,
                                            qh, kh, d - 1, 1/std::sqrt(float(d)), mode));
         ASSERT_TRUE(gpu.synchronize());
