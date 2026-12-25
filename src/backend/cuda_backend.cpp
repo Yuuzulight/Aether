@@ -942,7 +942,9 @@ Status CudaModelRunner::resize_moe_budget(uint64_t vram_budget_bytes, uint64_t r
   if (!moe_streamer_) return Status::ok();
   const auto avail_vram = resized_expert_budget(vram_budget_bytes, total_vram_bytes_,
       lora_ ? lora_->bytes : 0, delta_checkpoint_ != 0, checkpoint_reserve_);
-  return moe_streamer_->resize_budget(avail_vram, ram_budget_bytes);
+  auto st = moe_streamer_->resize_budget(avail_vram, ram_budget_bytes);
+  if (st) expert_ram_budget_ = ram_budget_bytes;
+  return st;
 }
 
 Result<CudaModelRunner::GpuTensor> CudaModelRunner::upload_tensor(
@@ -1269,7 +1271,19 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   if (is_moe_ && is_qwen35_hybrid_) {
     prefill_batch_ = moe_prefill_rows(std::getenv("AETHER_MOE_PREFILL_ROWS"));
   }
-  const size_t B = prefill_batch_;
+  full_prefill_ = is_moe_ && full_prefill_requested(std::getenv("AETHER_MOE_PREFILL_ROWS"));
+  if (full_prefill_) {
+    const size_t width = std::max<size_t>({
+        size_t(cfg.hidden_size) * std::max(1, cfg.num_experts_per_tok),
+        size_t(cfg.num_attention_heads) * cfg.head_dim * 2,
+        size_t(cfg.num_key_value_heads) * cfg.head_dim,
+        size_t(cfg.intermediate_size), size_t(delta_conv_dim_),
+        size_t(delta_vh_) * delta_hd_});
+    if (!moe_batch_fits(max_seq_len, width))
+      return Status::err(ErrorCode::BoundsError, "Full MoE context exceeds kernel index range");
+    prefill_batch_ = static_cast<uint32_t>(max_seq_len);
+  }
+  const size_t B = full_prefill_ ? moe_tile_rows : prefill_batch_;
   // Dense layers process the entire chunk. Routed and shared experts reuse one row.
   size_t inter_elements = 1;
   for (const auto& gl : layers_) {
@@ -1290,7 +1304,7 @@ Status CudaModelRunner::allocate_runtime_buffers(CudaBackend& backend, const Mod
   const size_t inter_bytes = inter_elements * sizeof(float);
   const size_t logits_bytes = static_cast<size_t>(cfg.vocab_size) * sizeof(float);
   const size_t scores_bytes =
-      B * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(max_seq_len) * sizeof(float);
+      (full_prefill_ ? moe_tile_rows : B) * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(max_seq_len) * sizeof(float);
 
   const size_t inner_bytes = B * static_cast<size_t>(delta_vh_) * static_cast<size_t>(delta_hd_) * sizeof(float);
   const size_t attn_out_bytes = std::max(q_bytes, inner_bytes);
@@ -1526,6 +1540,7 @@ Status CudaModelRunner::init_streamer(std::vector<LayerExpertSources> sources,
                        *backend_, mc, cfg_.hidden_size, cfg_.num_hidden_layers, *gguf, vram, ram)
                  : CudaMoeStreamer::create(*backend_, mc, cfg_.hidden_size, std::move(sources), vram, ram);
   if (!ms) return ms.status();
+  expert_ram_budget_ = ram;
   moe_streamer_ = std::move(ms.value());
   return Status::ok();
 }
@@ -1809,6 +1824,7 @@ Status CudaModelRunner::copy_delta_checkpoint(bool restore) {
 }
 
 void CudaModelRunner::reset_kv() {
+  decode_window_ = {};
   checkpoint_valid_ = false;
   seq_len_ = 0;
   engram_token_history_.clear();
@@ -2062,7 +2078,7 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
     if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
     if (st) {
       if (gl.is_moe && moe_streamer_) {
-        st = run_moe(l, gl, 1);
+        st = run_moe(l, gl, 1, nullptr, 0, decode_window_);
       } else {
         if (pos && H % 256 == 0 && INTER % 8 == 0 &&
             compatible(gl.gate_proj) && compatible(gl.up_proj)) {
@@ -2359,7 +2375,7 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
     shared_ptr = &shared;
   }
   int next = l;
-  if (expert_prefetch_ && !verification) {
+  if (expert_prefetch_ && !verification && !window.full) {
     for (size_t distance = 1; distance < layers_.size(); ++distance) {
       const int candidate = static_cast<int>((l + distance) % layers_.size());
       if (layers_[candidate].is_moe) {
@@ -2375,7 +2391,7 @@ Status CudaModelRunner::run_moe(int32_t l, const GpuLayer& gl, uint32_t batch,
       l, gl.router_gate.ptr, gl.router_gate.dtype, d_xb_, d_proj_out_, d_gate_, d_up_,
       d_swi_, d_exp_out_, d_router_logits_, shared_ptr, verification ? nullptr : expert_scheduler_,
       packed_type(gl.router_gate), batch, verification, cap, &predictions,
-      !verification && batch > moe_tile_rows && is_qwen35_hybrid_, window);
+      !verification && batch > moe_tile_rows && (is_qwen35_hybrid_ || window.full), window);
   if (!st || next == l) return st;
 
   // Queue after consumption fences are recorded. Before this layer runs,
@@ -2390,7 +2406,7 @@ Status CudaModelRunner::verify_draft(std::span<const int32_t> draft,
                                      std::vector<std::vector<float>>& logits,
                                      VerificationStats& stats, uint32_t cap,
                                      const std::atomic<bool>* cancel) {
-  if (draft.empty() || draft.size() > prefill_batch_ || is_qwen35_hybrid_ || engram_)
+  if (draft.empty() || draft.size() > verification_capacity() || is_qwen35_hybrid_ || engram_)
     return Status::err(ErrorCode::InvalidArgument, "Unsupported CUDA verification batch");
   if (moe_streamer_) {
     auto st = moe_streamer_->synchronize_prefetch();
@@ -2499,7 +2515,7 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
       return Status::ok();
     }
     // Preserve the original projection reduction order across wider MoE windows.
-    const auto tile = is_moe_ && is_qwen35_hybrid_ ? moe_tile_rows : batch;
+    const auto tile = is_moe_ && (is_qwen35_hybrid_ || window.full) ? moe_tile_rows : batch;
     for (uint32_t row = 0; row < batch; row += tile) {
       auto status = backend_->launch_projection(
           dst + size_t(row) * sizeof(float) * out_d, w.ptr, w.dtype, w.qfmt, w.ggml_type,
@@ -2600,10 +2616,15 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
               gl.k_cache, gl.v_cache, d_scores_, max_seq_len_, QH, KVH, HD, base_pos + i + 1, scale);
         }
       } else if (st) {
-        st = backend_->launch_gqa_prefill(
-            d_attn_out_, d_q_, gl.k_cache, gl.v_cache, d_scores_,
-            static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(base_pos), batch,
-            QH, KVH, HD, scale, kv_mode_);
+        // Reuse score scratch across causal tiles, even for a full context.
+        const auto step = window.full ? moe_tile_rows : batch;
+        for (uint32_t row = 0; st && row < batch; row += step) {
+          const auto offset = sizeof(float) * row * Q_DIM;
+          st = backend_->launch_gqa_prefill(
+              d_attn_out_ + offset, d_q_ + offset, gl.k_cache, gl.v_cache, d_scores_,
+              static_cast<uint32_t>(max_seq_len_), base_pos + row, std::min(step, batch - row),
+              QH, KVH, HD, scale, kv_mode_);
+        }
       }
       if (st && gl.is_gated_attn)
         st = backend_->launch_mul_sigmoid_inplace(d_attn_out_, d_attn_gate_, batch * Q_DIM);
@@ -2650,6 +2671,86 @@ Status CudaModelRunner::forward_prefill_batch(std::span<const int32_t> tokens, i
   return Status::ok();
 }
 
+Status CudaModelRunner::forward_wide_moe(std::span<const int32_t> tokens,
+                                          std::span<float> logits,
+                                          const std::atomic<bool>* cancel,
+                                          MoePrefillWindow window) {
+  auto& drv = CudaDriver::instance();
+  auto st = drv.set_current_context(backend_->context());
+  if (!st) return st;
+  if (cancel && cancel->load(std::memory_order_acquire))
+    return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
+
+  // Keep decode pointers stable outside this call. Only tensors whose first
+  // dimension is the row count need slices of the temporary allocation.
+  struct Slice { CuDevicePtr* field; CuDevicePtr saved; size_t offset, bytes; };
+  std::vector<Slice> slices;
+  size_t total = 0;
+  const bool dense = std::any_of(layers_.begin(), layers_.end(),
+                                 [](const auto& layer) { return !layer.is_moe; });
+  for (auto field : {&d_x_, &d_xb_, &d_q_, &d_k_, &d_v_, &d_attn_out_, &d_proj_out_,
+                     &d_qkv_, &d_z_, &d_alpha_, &d_beta_, &d_q_gate_, &d_attn_gate_,
+                     &d_exp_out_, &d_gate_, &d_up_, &d_swi_}) {
+    if (!*field) continue;
+    const bool mlp = field == &d_gate_ || field == &d_up_ || field == &d_swi_;
+    if (mlp && !dense) continue;
+    const size_t base = runtime_bytes_.at(*field);
+    const size_t row = mlp ? size_t(cfg_.intermediate_size) * sizeof(float)
+                           : base / moe_tile_rows;
+    if (row > SIZE_MAX / tokens.size())
+      return Status::err(ErrorCode::BoundsError, "MoE row size overflow");
+    const size_t bytes = row * tokens.size();
+    if (bytes <= base) continue;
+    slices.push_back({field, *field, total, bytes});
+    if (!append_moe_scratch(bytes, total))
+      return Status::err(ErrorCode::BoundsError, "MoE scratch overflow");
+  }
+  const auto fixed = total_vram_bytes_ + (lora_ ? lora_->bytes : 0);
+  if (vram_budget_ && (fixed >= vram_budget_ || total > vram_budget_ - fixed ||
+      moe_streamer_->slot_bytes() > vram_budget_ - fixed - total))
+    return Status::err(ErrorCode::OutOfMemory, "Full prompt needs scratch and one expert");
+  owned_allocs_.reserve(owned_allocs_.size() + 1);
+  st = moe_streamer_->synchronize_prefetch();
+  if (!st) return st;
+  const auto reduced = resized_expert_budget(vram_budget_, total_vram_bytes_ + total,
+      lora_ ? lora_->bytes : 0, delta_checkpoint_ != 0, checkpoint_reserve_);
+  st = moe_streamer_->resize_budget(reduced, expert_ram_budget_);
+  if (!st) return st;
+  auto arena = drv.mem_alloc(total);
+  if (!arena) {
+    auto restored = resize_moe_budget(vram_budget_, expert_ram_budget_);
+    return restored ? arena.status() : restored;
+  }
+  total_vram_bytes_ += total;
+  owned_allocs_.push_back(arena.value());
+  auto release = [&]() -> Status {
+    // On a failed fence retain ownership until runner destruction.
+    auto done = drv.stream_synchronize(backend_->stream());
+    for (auto& slice : slices) {
+      runtime_bytes_.erase(arena.value() + slice.offset);
+      *slice.field = slice.saved;
+    }
+    if (!done) return done;
+    done = drv.mem_free(arena.value());
+    if (!done) return done;
+    owned_allocs_.pop_back();
+    total_vram_bytes_ -= total;
+    return resize_moe_budget(vram_budget_, expert_ram_budget_);
+  };
+  try {
+    for (auto& slice : slices) {
+      *slice.field = arena.value() + slice.offset;
+      runtime_bytes_.emplace(*slice.field, slice.bytes);
+    }
+    st = forward_prefill_batch(tokens, seq_len_, logits, true, cancel, nullptr, nullptr, 0, window);
+  } catch (...) {
+    (void)release();
+    throw;
+  }
+  auto restored = release();
+  return restored ? st : restored;
+}
+
 Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
                                          std::span<float> final_logits_out,
                                          const std::atomic<bool>* cancel_flag) {
@@ -2660,7 +2761,20 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
   if (tokens.size() == 1) {
     return forward_token(tokens[0], seq_len_, final_logits_out, cancel_flag);
   }
-  const auto window = moe_streamer_ ? moe_streamer_->begin_prefill() : MoePrefillWindow{};
+  auto window = moe_streamer_ ? moe_streamer_->begin_prefill() : MoePrefillWindow{};
+  window.full = full_prefill_;
+  if (window.full) {
+    auto st = tokens.size() > moe_tile_rows
+        ? forward_wide_moe(tokens, final_logits_out, cancel_flag, window)
+        : forward_prefill_batch(tokens, seq_len_, final_logits_out, true, cancel_flag,
+                                nullptr, nullptr, 0, window);
+    if (st) {
+      decode_window_ = window;
+      decode_window_.full = false;
+      decode_window_.decode = true;
+    }
+    return st;
+  }
   size_t offset = 0;
   while (offset < tokens.size()) {
     const size_t chunk = std::min(static_cast<size_t>(prefill_batch_), tokens.size() - offset);

@@ -266,7 +266,7 @@ class CudaModelRunner {
   CudaModelRunner& operator=(const CudaModelRunner&) = delete;
 
   void reset_kv();
-  uint32_t verification_capacity() const { return prefill_batch_; }
+  uint32_t verification_capacity() const { return full_prefill_ ? 8 : prefill_batch_; }
   // Append one next-token distribution per draft token. Caller owns rollback.
   Status verify_draft(std::span<const int32_t> draft, std::vector<std::vector<float>>& logits,
                       VerificationStats& stats, uint32_t cap = 0,
@@ -317,6 +317,11 @@ class CudaModelRunner {
   bool checkpoint_valid_ = false;
   uint64_t vram_budget_ = 0;
   uint32_t prefill_batch_ = 8;
+  bool full_prefill_ = false;
+  MoePrefillWindow decode_window_{};
+  uint64_t expert_ram_budget_ = 0;
+  Status forward_wide_moe(std::span<const int32_t>, std::span<float>,
+                          const std::atomic<bool>*, MoePrefillWindow);
   CudaModelRunner() = default;
   struct GpuTensor {
     CuDevicePtr ptr = 0;

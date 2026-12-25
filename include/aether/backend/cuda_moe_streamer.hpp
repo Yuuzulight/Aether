@@ -132,6 +132,7 @@ class CudaMoeStreamer {
 
   MoeStreamerStats stats() const;
   uint64_t vram_used_bytes() const;
+  size_t slot_bytes() const { return max_expert_bytes_; }
 
  private:
   struct ExpertEntry {
@@ -179,7 +180,7 @@ class CudaMoeStreamer {
   MmapFile::Reader mapped_source_;  // Same lifetime as the borrowed expert views.
   bool reuse_cache_ = false;
   Status ensure_locked(uint64_t eid, bool speculative = false, size_t uses = 1,
-                       MoePrefillWindow window = {});
+                       MoePrefillWindow window = {}, uint64_t protect = UINT64_MAX);
   size_t take_host_locked();
   CudaBackend* backend_ = nullptr;
   MoeConfig moe_cfg_{};

@@ -21,6 +21,19 @@ else()
   add_compile_options($<$<CONFIG:Release>:-O3>)
 endif()
 
+# Isolate portable staging tests from all accelerator sources and discovery.
+option(AETHER_MOE_CPU_TESTS_ONLY "Build only the standalone CPU MoE suite" OFF)
+if(AETHER_MOE_CPU_TESTS_ONLY)
+  enable_testing()
+  foreach(name IN ITEMS moe_tiles_test moe_prefill_scope_test moe_mapped_stage_test moe_full_test)
+    add_executable(${name} tests/${name}.cpp)
+    target_include_directories(${name} PRIVATE include)
+    add_test(NAME ${name} COMMAND ${name})
+  endforeach()
+  target_sources(moe_mapped_stage_test PRIVATE src/format/mmap_file.cpp)
+  return()
+endif()
+
 add_library(aether_core STATIC
   src/core/dtype.cpp
   src/core/tensor.cpp
@@ -159,7 +172,7 @@ include(CPack)
 
 if(AETHER_BUILD_TESTS)
   enable_testing()
-  foreach(test_name IN ITEMS moe_tiles_test moe_prefill_scope_test moe_mapped_stage_test)
+  foreach(test_name IN ITEMS moe_tiles_test moe_prefill_scope_test moe_mapped_stage_test moe_full_test)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE aether_core)
     add_test(NAME ${test_name} COMMAND ${test_name})

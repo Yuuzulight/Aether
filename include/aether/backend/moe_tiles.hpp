@@ -49,12 +49,19 @@ constexpr uint64_t moe_reuse_rank(uint64_t tick, size_t uses, size_t slots) {
   return tick + (uses > 1 ? std::min<size_t>(uses - 1, 3) * slots : 0);
 }
 
-// Created only for a multi-token prompt. A one-row prompt tail shares the
-// window, while decode, draft verification and background prefetch use LRU.
-// A new sequence starts at the current clock even if the KV cache was reset.
+// All layers share the same origin. Load order would otherwise give the
+// last layers thousands of extra ticks even when their experts are cold.
+// Cap the score so live decode requests quickly replace prompt history.
+constexpr uint64_t moe_tail_score(size_t recent, size_t tail) {
+  return std::min<size_t>(recent, 64) + 4 * std::min<size_t>(tail, 8);
+}
+
+// A new prompt starts at the current clock even if the KV cache was reset.
 struct MoePrefillWindow {
   bool active = false;
   uint64_t start_tick = 0;
+  bool full = false;
+  bool decode = false;
 
   constexpr uint64_t victim_key(uint64_t last_use, uint64_t reuse_rank) const {
     return active && last_use > start_tick ? reuse_rank : last_use;
@@ -78,6 +85,40 @@ struct MoeVictimScan {
 
 using MoeTiles = std::vector<std::vector<int32_t>>;
 
+// Align each temporary tensor independently for vectorized device loads.
+constexpr bool append_moe_scratch(size_t bytes, size_t& total) {
+  if (!bytes || bytes > SIZE_MAX - 255) return false;
+  const size_t aligned = (bytes + 255) & ~size_t{255};
+  if (aligned > SIZE_MAX - total) return false;
+  total += aligned;
+  return true;
+}
+
+inline bool full_prefill_requested(const char* rows) {
+  return rows && std::strcmp(rows, "full") == 0;
+}
+
+constexpr bool moe_batch_fits(size_t rows, size_t width) {
+  return rows && width && rows <= INT32_MAX / width;
+}
+
+// Stage at most one successor before issuing the current reader. Its victim
+// scan must exclude the current slot. A single slot falls back to serial use.
+template <class Stage, class Consume>
+bool pipeline_experts(const std::vector<int32_t>& order, size_t hosts, size_t devices,
+                      Stage stage, Consume consume) {
+  const bool overlap = hosts >= 2 && devices >= 2;
+  if (order.empty()) return true;
+  if (!hosts || !devices || !stage(order.front(), -1)) return false;
+  for (size_t i = 0; i < order.size(); ++i) {
+    const bool more = i + 1 < order.size();
+    if (overlap && more && !stage(order[i + 1], order[i])) return false;
+    if (!consume(order[i])) return false;
+    if (!overlap && more && !stage(order[i + 1], -1)) return false;
+  }
+  return true;
+}
+
 // Assignments arrive in row order. Record only the first visit per tile.
 template <class Group>
 void record_moe_tile(MoeTiles& tiles, const Group& group, uint32_t row, int32_t expert) {
@@ -86,14 +127,32 @@ void record_moe_tile(MoeTiles& tiles, const Group& group, uint32_t row, int32_t 
     tiles[tile].push_back(expert);
 }
 
+struct MoeAssignment {
+  uint32_t row;
+  float weight;
+  size_t index;
+};
+
+inline void bucket_moe(std::vector<std::vector<MoeAssignment>>& groups,
+                       std::vector<int32_t>& order, MoeTiles& tiles,
+                       int32_t expert, MoeAssignment item) {
+  auto& group = groups[expert];
+  if (group.empty()) order.push_back(expert);
+  if (!tiles.empty()) record_moe_tile(tiles, group, item.row, expert);
+  group.push_back(item);
+}
+
 // Independent eight-row tiles encounter experts in different orders. Keep that
 // exact order for each tile even when the weights are loaded only once.
 template <class Groups, class Add>
 bool replay_moe_tiles(const Groups& groups, const MoeTiles& tiles, Add add) {
+  std::vector<size_t> cursor(groups.size());
   for (size_t i = 0; i < tiles.size(); ++i) {
     for (auto expert : tiles[i]) {
-      for (const auto& entry : groups[expert]) {
-        if (entry.row / moe_tile_rows == i && !add(entry)) return false;
+      const auto& group = groups[expert];
+      auto& next = cursor[expert];
+      while (next < group.size() && group[next].row / moe_tile_rows == i) {
+        if (!add(group[next++])) return false;
       }
     }
   }

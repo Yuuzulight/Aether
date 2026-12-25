@@ -276,6 +276,52 @@ TEST(CudaMoeStreamingTest, DenseDecodeGraphReuseAndFallback) {
   EXPECT_EQ(runner.decode_stats().launches, stats.launches);
 }
 
+TEST(CudaMoeStreamingTest, FullPromptRestoresCacheAcrossDecodeAndRetry) {
+  using namespace aether;
+  if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
+  ModelConfig cfg;
+  auto archive = SafetensorsArchive::open(write_synthetic_moe_checkpoint("aether_full_restore", cfg));
+  ASSERT_TRUE(archive.is_ok());
+  auto gpu = CudaBackend::create(0);
+  ASSERT_TRUE(gpu.is_ok());
+  auto create = [&] { return CudaModelRunner::create(*gpu.value(), cfg, *archive.value(), 96); };
+  const char* env = std::getenv("AETHER_MOE_PREFILL_ROWS");
+  const std::string previous = env ? env : "";
+#ifdef _WIN32
+  _putenv_s("AETHER_MOE_PREFILL_ROWS", "full");
+#else
+  setenv("AETHER_MOE_PREFILL_ROWS", "full", 1);
+#endif
+  auto model = create();
+#ifdef _WIN32
+  _putenv_s("AETHER_MOE_PREFILL_ROWS", previous.c_str());
+#else
+  if (env) setenv("AETHER_MOE_PREFILL_ROWS", previous.c_str(), 1);
+  else unsetenv("AETHER_MOE_PREFILL_ROWS");
+#endif
+  ASSERT_TRUE(model.is_ok());
+  auto& runner = *model.value();
+  const auto total = runner.allocated_vram_bytes();
+  const auto cache = runner.moe_streamer_stats().vram_used_bytes;
+  std::vector<int32_t> prompt(65, 3);
+  std::vector<float> out(cfg.vocab_size), first;
+  ASSERT_TRUE(runner.resize_moe_budget(total - cache + 1, 1));
+  EXPECT_FALSE(runner.forward_sequence(prompt, out));
+  ASSERT_TRUE(runner.resize_moe_budget(total, 0));
+  EXPECT_FALSE(runner.forward_sequence(prompt, {}));
+  EXPECT_EQ(runner.allocated_vram_bytes(), total);
+  for (int pass = 0; pass < 2; ++pass) {
+    runner.reset_kv();
+    ASSERT_TRUE(runner.forward_sequence(prompt, out));
+    EXPECT_EQ(runner.allocated_vram_bytes(), total);
+    EXPECT_EQ(runner.moe_streamer_stats().vram_used_bytes, cache);
+    ASSERT_TRUE(runner.forward_token(2, 65, out));
+    if (pass) EXPECT_EQ(out, first);
+    else first = out;
+  }
+  EXPECT_EQ(runner.prefill_batches(), 2u);
+}
+
 TEST(CudaMoeStreamingTest, NextLayerPredictionPreservesChangingRoutes) {
   using namespace aether;
   if (aether::testing::aether_skip_gpu_tests() || !CudaDriver::instance().available()) GTEST_SKIP();
