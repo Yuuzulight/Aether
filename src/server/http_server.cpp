@@ -574,7 +574,8 @@ Status HttpServer::start() {
 #endif
       wsa_initialized_ = false;
     }
-    return Status::err(ErrorCode::IoError, "Failed to bind HTTP socket on " + config_.host + ":" + port_str);
+    return Status::err(ErrorCode::IoError, "Failed to bind HTTP socket on " + config_.host + ":" + port_str +
+                       ". Check --host and whether the port is in use, or try --port 0.");
   }
 
   if (::listen(sock, 32) == SOCKET_ERROR) {

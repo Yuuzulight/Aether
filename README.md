@@ -159,3 +159,24 @@ Host scripts:
 Copyright 2026 Mashiron Labs. Licensed under the [Mashiron License, Version 1.0](LICENSE) (`Mashiron-1.0`).
 
 Commercial use is permitted subject to the license terms. Retain the license and attribution notices, including [NOTICE](NOTICE), and prominently mark modified files. Third-party AI training requires prior express written permission from Mashiron Labs. See [third-party notices](THIRD_PARTY_NOTICES.md) for dependency terms.
+
+### CLI defaults and portable release staging
+
+Run `aether-cli --help` for commands or `aether-cli --version` for a single version line.
+`serve` defaults to 127.0.0.1 on port 8080 with a 2048-token context.
+Use `--port 0` to let the OS choose a port and read the bound port from startup JSON.
+Set `AETHER_API_KEY` for non-loopback access. The server can start without a model.
+`forward` and `generate` require an existing `--model` path and default to a 512-token context.
+
+Stage a prebuilt executable with Python 3.9+ from the repository root.
+
+```sh
+python scripts/package_release.py build/aether-cli dist/aether
+```
+
+On Windows pass the path to the .exe. The output directory must be new.
+It contains the CLI under bin/, license and notice files, this README and a sorted
+SHA256SUMS.txt covering all payload files. Run `sha256sum -c SHA256SUMS.txt`
+inside that directory to verify. Models and external runtime dependencies are separate.
+Configure with `-DAETHER_CLI_CPU_TESTS_ONLY=ON` to build and run the standalone
+parser and packaging tests with CMake and CTest.

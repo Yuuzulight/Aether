@@ -22,14 +22,26 @@ else()
 endif()
 
 option(AETHER_PREFIX_CPU_TESTS_ONLY "Build standalone CPU prefix tests without accelerator discovery" OFF)
-if(AETHER_PREFIX_CPU_TESTS_ONLY)
+option(AETHER_CLI_CPU_TESTS_ONLY "Only CLI parser and release staging tests" OFF)
+if(AETHER_PREFIX_CPU_TESTS_ONLY OR AETHER_CLI_CPU_TESTS_ONLY)
   enable_testing()
-  add_executable(prefix_cache_test tests/prefix_cache_test.cpp src/model/sequence_state.cpp
-                 src/quant/formats.cpp src/quant/trellis.cpp src/core/dtype.cpp
-                 src/core/tensor.cpp src/core/thread_pool.cpp src/tokenizer/bpe_tokenizer.cpp
-                 src/format/json.cpp src/format/gguf.cpp src/format/mmap_file.cpp src/core/sha256.cpp)
-  target_include_directories(prefix_cache_test PRIVATE include)
-  add_test(NAME prefix_cache_test COMMAND prefix_cache_test)
+  if(AETHER_PREFIX_CPU_TESTS_ONLY)
+    add_executable(prefix_cache_test tests/prefix_cache_test.cpp src/model/sequence_state.cpp
+                   src/quant/formats.cpp src/quant/trellis.cpp src/core/dtype.cpp
+                   src/core/tensor.cpp src/core/thread_pool.cpp src/tokenizer/bpe_tokenizer.cpp
+                   src/format/json.cpp src/format/gguf.cpp src/format/mmap_file.cpp src/core/sha256.cpp)
+    target_include_directories(prefix_cache_test PRIVATE include)
+    add_test(NAME prefix_cache_test COMMAND prefix_cache_test)
+  endif()
+  if(AETHER_CLI_CPU_TESTS_ONLY)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_executable(cli_options_test tests/cli_options_test.cpp)
+    target_compile_definitions(cli_options_test PRIVATE AETHER_VERSION="${PROJECT_VERSION}")
+    target_include_directories(cli_options_test PRIVATE src/cli)
+    add_test(NAME cli_options COMMAND cli_options_test)
+    add_test(NAME package_release COMMAND "${Python3_EXECUTABLE}" -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_release_test.py")
+  endif()
   return()
 endif()
 
@@ -159,6 +171,7 @@ endif()
 
 if(AETHER_BUILD_CLI)
   add_executable(aether-cli src/cli/main.cpp)
+  target_compile_definitions(aether-cli PRIVATE AETHER_VERSION="${PROJECT_VERSION}")
   target_link_libraries(aether-cli PRIVATE aether_core)
   install(TARGETS aether-cli RUNTIME DESTINATION bin)
 endif()
