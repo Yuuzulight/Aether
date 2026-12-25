@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use Aether in your research, please cite it using these metadata."
+type: software
+title: Aether
+authors:
+  - name: Mashiron Labs
+version: "1.1.0"
+abstract: >-
+  Aether is an independent, open-source, hardware-adaptive LLM inference and
+  quantization engine for local inference on consumer hardware.
+repository-code: https://github.com/Yuuzulight/Aether
+license: Apache-2.0
