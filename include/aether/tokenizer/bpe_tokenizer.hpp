@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -30,13 +31,13 @@ class BpeTokenizer {
   Result<std::string> decode(std::span<const int32_t> token_ids,
                              bool skip_special_tokens = false) const;
 
-  size_t vocab_size() const { return id_to_token_.size(); }
+  size_t vocab_size() const { return pieces_.ends.size() + id_to_token_.size(); }
   int32_t unk_token_id() const { return unk_id_; }
   int32_t find_token_id(std::string_view token) const {
-    const auto it = vocab_.find(std::string(token));
-    return it != vocab_.end() ? it->second : -1;
+    return lookup_token(token).value_or(-1);
   }
   std::string_view token_string(int32_t id) const {
+    if (!pieces_.ends.empty()) return pieces_.at(id);
     const auto it = id_to_token_.find(id);
     return it != id_to_token_.end() ? std::string_view(it->second) : std::string_view{};
   }
@@ -46,6 +47,20 @@ class BpeTokenizer {
   }
 
  private:
+  // GGUF IDs and valid merge ranks are dense. Offsets keep copies and
+  // moves independent of the original mapping and of string addresses.
+  struct DenseStrings {
+    std::string bytes;
+    std::vector<size_t> ends;
+    std::vector<int32_t> sorted;
+
+    void build(const std::vector<std::string>& values, bool merges);
+    std::string_view at(int32_t id) const;
+    std::optional<int32_t> find(std::string_view key) const;
+  };
+  DenseStrings pieces_, merges_;
+  std::optional<int32_t> lookup_token(std::string_view token) const;
+
   void init_byte_tables();
   std::vector<std::string> bpe_merge(std::string_view raw_bytes) const;
 

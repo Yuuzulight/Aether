@@ -4,6 +4,7 @@
 #include <cctype>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <sstream>
 
 #include "aether/format/json.hpp"
@@ -290,6 +291,54 @@ Result<BpeTokenizer> BpeTokenizer::load_from_file(const std::filesystem::path& p
   return load_from_json_str(ss.str());
 }
 
+void BpeTokenizer::DenseStrings::build(const std::vector<std::string>& values, bool merges) {
+  size_t total = 0;
+  for (const auto& value : values) {
+    if (!merges || value.find(' ') != std::string::npos) total += value.size();
+  }
+  bytes.reserve(total);
+  ends.reserve(values.size());
+  for (const auto& value : values) {
+    if (merges) {
+      const auto split = value.find(' ');
+      if (split == std::string::npos) continue;
+      const auto base = bytes.size();
+      bytes.append(value);
+      bytes[base + split] = '\x01';
+    } else {
+      bytes.append(value);
+    }
+    ends.push_back(bytes.size());
+  }
+  sorted.resize(ends.size());
+  std::iota(sorted.begin(), sorted.end(), 0);
+  // Preserve first-insertion wins for duplicate tokens and merge pairs.
+  std::sort(sorted.begin(), sorted.end(), [this](int32_t a, int32_t b) {
+    const int cmp = at(a).compare(at(b));
+    return cmp < 0 || (cmp == 0 && a < b);
+  });
+}
+
+std::string_view BpeTokenizer::DenseStrings::at(int32_t id) const {
+  if (id < 0 || static_cast<size_t>(id) >= ends.size()) return {};
+  const size_t start = id ? ends[id - 1] : 0;
+  return std::string_view(bytes).substr(start, ends[id] - start);
+}
+
+std::optional<int32_t> BpeTokenizer::DenseStrings::find(std::string_view key) const {
+  const auto it = std::lower_bound(sorted.begin(), sorted.end(), key,
+      [this](int32_t id, std::string_view value) { return at(id) < value; });
+  if (it == sorted.end() || at(*it) != key) return std::nullopt;
+  return *it;
+}
+
+std::optional<int32_t> BpeTokenizer::lookup_token(std::string_view token) const {
+  if (!pieces_.ends.empty()) return pieces_.find(token);
+  const auto it = vocab_.find(std::string(token));
+  if (it == vocab_.end()) return std::nullopt;
+  return it->second;
+}
+
 Result<BpeTokenizer> BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
   const auto* tokens_res = gguf.find_meta("tokenizer.ggml.tokens");
   if (!tokens_res || tokens_res->str_array.empty()) {
@@ -300,14 +349,13 @@ Result<BpeTokenizer> BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
 
   BpeTokenizer tok;
   tok.init_byte_tables();
-  tok.vocab_.reserve(tokens.size());
-  tok.id_to_token_.reserve(tokens.size());
+  if (tokens.size() > std::numeric_limits<int32_t>::max())
+    return Status::err(ErrorCode::BoundsError, "Too many GGUF tokenizer entries");
+  tok.pieces_.build(tokens, false);
 
   for (size_t i = 0; i < tokens.size(); ++i) {
     const int32_t id = static_cast<int32_t>(i);
     const std::string& piece = tokens[i];
-    tok.vocab_.emplace(piece, id);
-    tok.id_to_token_.emplace(id, piece);
     int64_t ttype = 1;
     if (types_res && i < types_res->int_array.size()) ttype = types_res->int_array[i];
     if (ttype == 3 || ttype == 4) {
@@ -328,13 +376,9 @@ Result<BpeTokenizer> BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
     tok.unk_id_ = static_cast<int32_t>(unk_r.value());
   }
   if (const auto* merges_res = gguf.find_meta("tokenizer.ggml.merges")) {
-    tok.merge_ranks_.reserve(merges_res->str_array.size());
-    int32_t rank = 0;
-    for (const auto& s : merges_res->str_array) {
-      const size_t sp = s.find(' ');
-      if (sp == std::string::npos) continue;
-      tok.merge_ranks_.emplace(s.substr(0, sp) + '\x01' + s.substr(sp + 1), rank++);
-    }
+    if (merges_res->str_array.size() > std::numeric_limits<int32_t>::max())
+      return Status::err(ErrorCode::BoundsError, "Too many GGUF merges");
+    tok.merges_.build(merges_res->str_array, true);
   }
   return tok;
 }
@@ -355,9 +399,14 @@ std::vector<std::string> BpeTokenizer::bpe_merge(std::string_view raw_bytes) con
 
     for (size_t i = 0; i + 1 < word.size(); ++i) {
       const std::string key = word[i] + '\x01' + word[i + 1];
-      const auto it = merge_ranks_.find(key);
-      if (it != merge_ranks_.end() && it->second < best_rank) {
-        best_rank = it->second;
+      std::optional<int32_t> rank;
+      if (!pieces_.ends.empty()) {
+        rank = merges_.find(key);
+      } else if (const auto it = merge_ranks_.find(key); it != merge_ranks_.end()) {
+        rank = it->second;
+      }
+      if (rank && *rank < best_rank) {
+        best_rank = *rank;
         best_first = word[i];
         best_second = word[i + 1];
         found = true;
@@ -393,18 +442,16 @@ Result<std::vector<int32_t>> BpeTokenizer::encode(std::string_view text) const {
     for (std::string_view seg : segments) {
       const auto pieces = bpe_merge(seg);
       for (const std::string& p : pieces) {
-        const auto it = vocab_.find(p);
-        if (it != vocab_.end()) {
-          ids.push_back(it->second);
+        if (auto id = lookup_token(p)) {
+          ids.push_back(*id);
         } else {
           // Byte-level fallback across encoded UTF-8 symbols
           size_t idx = 0;
           while (idx < p.size()) {
             const size_t start = idx;
             (void)next_utf8_cp(p, idx);
-            const auto b_it = vocab_.find(p.substr(start, idx - start));
-            if (b_it != vocab_.end()) {
-              ids.push_back(b_it->second);
+            if (auto byte_id = lookup_token(std::string_view(p).substr(start, idx - start))) {
+              ids.push_back(*byte_id);
             } else if (unk_id_ >= 0) {
               ids.push_back(unk_id_);
             } else {
@@ -442,16 +489,15 @@ Result<std::string> BpeTokenizer::decode(std::span<const int32_t> token_ids,
   std::string out;
   for (int32_t id : token_ids) {
     if (skip_special_tokens && special_ids_.contains(id)) continue;
-    const auto it = id_to_token_.find(id);
-    if (it == id_to_token_.end()) {
+    const auto piece = token_string(id);
+    if (piece.data() == nullptr) {
       return Status::err(ErrorCode::BoundsError,
                          "Token ID not found in vocabulary: " + std::to_string(id));
     }
     if (special_ids_.contains(id)) {
-      out += it->second;
+      out += piece;
       continue;
     }
-    const std::string& piece = it->second;
     size_t i = 0;
     while (i < piece.size()) {
       const size_t prev = i;

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <numeric>
 #include <span>
 
@@ -254,7 +255,7 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
     inside_slab = !slot.allocation_start;
     if (!inside_slab) drv.mem_free(slot.ptr);
     if (slot.predicted) ++counters_.prefetch_unused;
-    drv.destroy_event(slot.ready);
+    if (!staging_only_) drv.destroy_event(slot.ready);
     drv.destroy_event(slot.consumed);
     device_.pop_back();
     vram_used_ = device_.size() * max_expert_bytes_;
@@ -278,6 +279,13 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
     for (size_t i = 0; i < count; ++i) {
       auto consumed = drv.create_event();
       if (consumed) {
+        // A staging-only slot changes ownership in stream order. One
+        // event alternates between upload and consumption. ready is a
+        // non-owning alias until the first compute wait has been issued.
+        if (staging_only_) {
+          group[i] = {ptr.value() + i * max_expert_bytes_, consumed.value(), nullptr, i == 0};
+          continue;
+        }
         auto ready = drv.create_event();
         if (ready) {
           group[i] = {ptr.value() + i * max_expert_bytes_, consumed.value(), ready.value(), i == 0};
@@ -288,7 +296,7 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
       }
       for (size_t j = 0; j < i; ++j) {
         drv.destroy_event(group[j].consumed);
-        drv.destroy_event(group[j].ready);
+        if (!staging_only_) drv.destroy_event(group[j].ready);
       }
       drv.mem_free(ptr.value());
       return consumed.status();
@@ -341,8 +349,20 @@ MoePrefillWindow CudaMoeStreamer::begin_prefill() const {
   return {true, clock_};
 }
 
+bool CudaMoeStreamer::read_expert(const ExpertEntry& e, std::byte* dst) {
+  const auto read = [&](const TensorView& view, size_t off) {
+    return mapped_source_.read(view.data, {dst + off, view.byte_size});
+  };
+  const TensorView* views[] = {&e.source.gate_proj, &e.source.up_proj, &e.source.down_proj};
+  const size_t offsets[] = {e.off_gate, e.off_up, e.off_down};
+  return mapped_source_.available() &&
+      read_projections(projection_reads_.get(), [&](size_t i) {
+        return read(*views[i], offsets[i]);
+      });
+}
+
 Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t uses,
-                                      MoePrefillWindow window, uint64_t protect) {
+                                      MoePrefillWindow window, uint64_t protect, bool staged_ahead) {
   auto& e = entries_[eid];
   if (!e.packed_bytes) return Status::err(ErrorCode::InvalidArgument, "Missing expert");
   if (!speculative) {
@@ -369,7 +389,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     if (id == protect) continue;
     if (speculative && (entries_[id].layer == active_layer_ ||
                         !drv.event_ready(device_[i].consumed) ||
-                        !drv.event_ready(device_[i].ready))) continue;
+                        (!staging_only_ && !drv.event_ready(device_[i].ready)))) continue;
     const auto& resident = entries_[id];
     victim.consider(i, window.victim_key(resident.last_use, resident.reuse_rank));
   }
@@ -396,15 +416,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     Status st = speculative ? Status::ok() : drv.event_synchronize(host.dma_done);
     if (!st) return st;
     auto* dst = static_cast<std::byte*>(host.ptr);
-    const auto read = [&](const TensorView& view, size_t off) {
-      return mapped_source_.read(view.data, {dst + off, view.byte_size});
-    };
-    const TensorView* views[] = {&e.source.gate_proj, &e.source.up_proj, &e.source.down_proj};
-    const size_t offsets[] = {e.off_gate, e.off_up, e.off_down};
-    const bool staged = mapped_source_.available() &&
-        read_projections(projection_reads_.get(), [&](size_t i) {
-          return read(*views[i], offsets[i]);
-        });
+    const bool staged = staged_ahead || read_expert(e, dst);
     if (staged) {
       ++counters_.positional_stages;
     } else {
@@ -467,6 +479,9 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
   counters_.bytes_padding += e.packed_bytes - src.gate_proj.byte_size -
                              src.up_proj.byte_size - src.down_proj.byte_size;
   if (st) st = drv.event_record(host.dma_done, transfer_stream_);
+  // A queued CUDA wait captures the prior record, even if this upload
+  // re-records the same event before the consumer has completed.
+  if (staging_only_) slot.ready = slot.consumed;
   if (st) st = drv.event_record(slot.ready, transfer_stream_);
   if (!st) {
     drv.stream_synchronize(transfer_stream_);
@@ -748,8 +763,37 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     }
   }
 
+  // Keep the ring and residency stable while the CPU reads the next miss.
+  // Destroy the future before unlocking, including on early return. No CUDA
+  // calls run on the reader and no extra expert buffer is allocated.
+  const bool overlap = batch == 1 && window.decode && !window.full &&
+                       staging_only_ && mapped_source_.available() && !projection_reads_ &&
+                       (!shared_expert || !shared_expert->adapt);
+  std::unique_lock<std::mutex> decode_lock(mu_, std::defer_lock);
+  std::future<bool> pending;
+  int pending_expert = -1;
+  auto read_ahead = [&](size_t start) {
+    if (!overlap || pending.valid()) return;
+    for (size_t i = start; i < order.size(); ++i) {
+      const auto& entry = entries_[flat_id(layer_idx, order[i])];
+      if (entry.tier == MemoryTier::GpuVram) continue;
+      auto& host = host_[next_host_];
+      if (entry.tier != MemoryTier::NvmeStorage || host.owner != empty ||
+          !drv.event_ready(host.dma_done)) return;
+      try {
+        pending = std::async(std::launch::async, [this, &entry, dst = host.ptr] {
+          return read_expert(entry, static_cast<std::byte*>(dst));
+        });
+        pending_expert = order[i];
+      } catch (const std::system_error&) {
+        // Thread resources exhausted. Demand staging remains synchronous.
+      }
+      return;
+    }
+  };
+
   // Submit the first transfer before shared compute, even under a one-slot budget.
-  if (!verification && batch == 1 && !order.empty()) {
+  if (!overlap && !verification && batch == 1 && !order.empty()) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto first = flat_id(layer_idx, order.front());
     if (entries_[first].tier == MemoryTier::GpuVram) ++vram_hits_;
@@ -774,6 +818,11 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       if (predictions) *predictions = std::move(ids);
       else if (auto queued = prefetch_experts(layer_idx + 1, ids); !queued) return queued;
     }
+  }
+
+  if (overlap) {
+    decode_lock.lock();
+    read_ahead(0);
   }
 
   // Shared compute is independent of expert readiness.
@@ -815,9 +864,9 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   auto stage = [&](int expert, int protect) {
     const uint64_t eid = flat_id(layer_idx, expert);
     auto& pe = entries_[eid];
-    if ((verification || batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
+    if ((overlap || verification || batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
     // The first decode expert was already submitted before shared compute.
-    if (window.decode && expert == order.front() && pe.tier == MemoryTier::GpuVram)
+    if (!overlap && window.decode && expert == order.front() && pe.tier == MemoryTier::GpuVram)
       return true;
     const auto before = h2d_transfers_;
     // Rank full-prompt residents by recent demand. Counting every row
@@ -831,8 +880,13 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
           [](const auto& item, uint32_t row) { return item.row < row; });
       uses = moe_tail_score(group.end() - start, group.end() - tail);
     }
+    // A preceding miss may evict a later hit. Drain any pending writer
+    // before taking the ring slot, even if the expected expert changed.
+    bool staged = false;
+    if (pending.valid() && pe.tier != MemoryTier::GpuVram)
+      staged = pending.get() && pending_expert == expert;
     st = ensure_locked(eid, false, uses, window,
-                       protect < 0 ? empty : flat_id(layer_idx, protect));
+                       protect < 0 ? empty : flat_id(layer_idx, protect), staged);
     if (!st) return false;
     if (verification && before != h2d_transfers_) {
       ++verification->h2d;
@@ -849,16 +903,35 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     } else {
       ++counters_.prefetch_misses;
     }
-    st = drv.stream_wait_event(backend_->stream(), slot.ready);
-    if (!st) return false;
+    if (slot.ready) {
+      st = drv.stream_wait_event(backend_->stream(), slot.ready);
+      if (!st) return false;
+      // Subsequent hits use the same compute stream. The cache lock
+      // protects the transition until the consumed record below.
+      if (staging_only_) slot.ready = nullptr;
+    }
     const CuDevicePtr w_gate = slot.ptr + pe.off_gate;
     const CuDevicePtr w_up = slot.ptr + pe.off_up;
     const CuDevicePtr w_down = slot.ptr + pe.off_down;
     for (const auto& r : groups[expert]) {
       const auto input = d_x + r.row * stride;
-      st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
-      if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
-      if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
+      // Decode consumes the output row immediately. Before the down projection
+      // it can hold both adjacent Q4_K projections with the same warp reduction.
+      const bool joint = staging_only_ && window.decode && batch == 1 && !verification &&
+                         !replay_tiles && INTER <= H / 2 && INTER <= 512 &&
+                         pe.source.types.gate == uint32_t(GgmlType::Q4_K) &&
+                         pe.source.types.up == pe.source.types.gate &&
+                         w_up - w_gate == pe.source.gate_proj.byte_size;
+      if (joint) {
+        st = matvec(d_exp_out_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate,
+                    input, 2 * INTER, H);
+        if (st) st = backend_->launch_swiglu(d_swi_buf, d_exp_out_buf,
+                                              d_exp_out_buf + INTER * sizeof(float), INTER);
+      } else {
+        st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
+        if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
+        if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
+      }
       const auto result = d_exp_out_buf + r.index * stride;
       if (st) st = matvec(result, w_down, pe.source.down_proj.dtype,
                           pe.source.types.down, d_swi_buf, H, INTER);
@@ -886,10 +959,13 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       return Status::err(ErrorCode::BoundsError, "Missing MoE staging slots");
     }
   } else {
-    for (auto expert : order) {
+    for (size_t i = 0; i < order.size(); ++i) {
+      const auto expert = order[i];
       std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
-      if (!verification) lock.lock();
-      if (!stage(expert, -1) || !consume(expert)) return st;
+      if (!verification && !overlap) lock.lock();
+      if (!stage(expert, -1)) return st;
+      read_ahead(i + 1);
+      if (!consume(expert)) return st;
     }
   }
   if (replay_tiles) {
