@@ -259,6 +259,8 @@ class CudaModelRunner {
     uint64_t captures = 0, launches = 0;
     uint64_t qkv = 0, gate_up = 0;  // Grouped nodes recorded during capture.
     double capture_ms = 0;
+    uint64_t delta_captures = 0, delta_launches = 0;
+    double delta_capture_ms = 0;
   };
   DecodeStats decode_stats() const { return decode_stats_; }
   void enable_decode_graph(bool enabled);
@@ -352,6 +354,8 @@ class CudaModelRunner {
     int32_t shared_inter_size = 0;
     CuDevicePtr k_cache = 0;
     CuDevicePtr v_cache = 0;
+    void* delta_graph = nullptr;
+    bool delta_attempted = false;
     CuDevicePtr delta_s = 0;
     size_t delta_s_bytes = 0;
     CuDevicePtr conv_state = 0;
