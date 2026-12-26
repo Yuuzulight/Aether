@@ -245,13 +245,51 @@ CudaMoeStreamer::~CudaMoeStreamer() {
 
 Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
   auto& drv = CudaDriver::instance();
+  // A cut through a slab retires its remaining entries too. Rebuild the
+  // short tail below after freeing the slab, never exceeding the budget.
+  bool inside_slab = false;
+  while (device_.size() > devices || inside_slab) {
+    auto& slot = device_.back();
+    if (slot.owner != empty) entries_[slot.owner].tier = MemoryTier::NvmeStorage;
+    inside_slab = !slot.allocation_start;
+    if (!inside_slab) drv.mem_free(slot.ptr);
+    if (slot.predicted) ++counters_.prefetch_unused;
+    if (!staging_only_) drv.destroy_event(slot.ready);
+    drv.destroy_event(slot.consumed);
+    device_.pop_back();
+    vram_used_ = device_.size() * max_expert_bytes_;
+  }
+  // Keep a standalone minimum slot even if regrowth fails. Pack only
+  // aligned staging-only slots to reduce per-allocation driver overhead.
+  size_t remaining = 0;
+  CuDevicePtr next = 0;
   while (device_.size() < devices) {
     auto event = drv.create_event();
     if (!event) return event.status();
-    auto ptr = drv.mem_alloc(max_expert_bytes_);
+    if (remaining) {
+      device_.push_back({next, event.value(), nullptr, false});
+      next += max_expert_bytes_;
+      --remaining;
+      continue;
+    }
+    size_t count = 1;
+    if (staging_only_ && !device_.empty() && max_expert_bytes_ % 256 == 0 &&
+        max_expert_bytes_ <= (64u << 20) / 32)
+      count = std::min<size_t>(32, devices - device_.size());
+    auto ptr = drv.mem_alloc(count * max_expert_bytes_);
+    if (!ptr && count > 1) {
+      count = 1;
+      ptr = drv.mem_alloc(max_expert_bytes_);
+    }
     if (!ptr) {
       drv.destroy_event(event.value());
       return ptr.status();
+    }
+    if (staging_only_) {
+      device_.push_back({ptr.value(), event.value()});
+      remaining = count - 1;
+      next = ptr.value() + max_expert_bytes_;
+      continue;
     }
     auto ready = drv.create_event();
     if (!ready) {
@@ -270,15 +308,6 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
       return ptr.status();
     }
     host_.push_back({ptr.value(), event.value()});
-  }
-  while (device_.size() > devices) {
-    auto& slot = device_.back();
-    if (slot.owner != empty) entries_[slot.owner].tier = MemoryTier::NvmeStorage;
-    drv.mem_free(slot.ptr);
-    if (slot.predicted) ++counters_.prefetch_unused;
-    drv.destroy_event(slot.ready);
-    drv.destroy_event(slot.consumed);
-    device_.pop_back();
   }
   while (host_.size() > hosts) {
     auto& slot = host_.back();
@@ -343,7 +372,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     if (id == protect) continue;
     if (speculative && (entries_[id].layer == active_layer_ ||
                         !drv.event_ready(device_[i].consumed) ||
-                        !drv.event_ready(device_[i].ready))) continue;
+                        (device_[i].ready && !drv.event_ready(device_[i].ready)))) continue;
     const auto& resident = entries_[id];
     victim.consider(i, window.victim_key(resident.last_use, resident.reuse_rank));
   }
@@ -369,6 +398,14 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
   if (!cached) {
     Status st = speculative ? Status::ok() : drv.event_synchronize(host.dma_done);
     if (!st) return st;
+    // In staging-only mode the host fence and the upload fence coincide.
+    // Before re-recording it, retire its old destination under the cache lock.
+    // A second host may already have overwritten that same device slot.
+    if (host.pending_device != SIZE_MAX) {
+      auto& previous = device_[host.pending_device];
+      if (previous.ready == host.dma_done) previous.ready = nullptr;
+      host.pending_device = SIZE_MAX;
+    }
     auto* dst = static_cast<std::byte*>(host.ptr);
     const auto read = [&](const TensorView& view, size_t off) {
       return mapped_source_.read(view.data, {dst + off, view.byte_size});
@@ -441,7 +478,12 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
   counters_.bytes_padding += e.packed_bytes - src.gate_proj.byte_size -
                              src.up_proj.byte_size - src.down_proj.byte_size;
   if (st) st = drv.event_record(host.dma_done, transfer_stream_);
-  if (st) st = drv.event_record(slot.ready, transfer_stream_);
+  if (st && staging_only_) {
+    host.pending_device = index;
+    slot.ready = host.dma_done;
+  } else if (st) {
+    st = drv.event_record(slot.ready, transfer_stream_);
+  }
   if (!st) {
     drv.stream_synchronize(transfer_stream_);
     return st;
@@ -555,6 +597,11 @@ Status CudaMoeStreamer::resize_budget(uint64_t new_vram_budget_bytes,
     Status st = drv.stream_synchronize(backend_->stream());
     if (st) st = drv.stream_synchronize(transfer_stream_);
     if (!st) return st;
+    // Both streams are drained. Drop borrowed events before either ring shrinks.
+    if (staging_only_) {
+      for (auto& slot : device_) slot.ready = nullptr;
+      for (auto& host : host_) host.pending_device = SIZE_MAX;
+    }
   }
   Status st = resize_slots_locked(devices, hosts);
   if (!st) {
@@ -823,16 +870,32 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     } else {
       ++counters_.prefetch_misses;
     }
-    st = drv.stream_wait_event(backend_->stream(), slot.ready);
-    if (!st) return false;
+    if (slot.ready) {
+      st = drv.stream_wait_event(backend_->stream(), slot.ready);
+      if (!st) return false;
+    }
     const CuDevicePtr w_gate = slot.ptr + pe.off_gate;
     const CuDevicePtr w_up = slot.ptr + pe.off_up;
     const CuDevicePtr w_down = slot.ptr + pe.off_down;
     for (const auto& r : groups[expert]) {
       const auto input = d_x + r.row * stride;
-      st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
-      if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
-      if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
+      // Decode consumes the output row immediately. Before the down projection
+      // it can hold both adjacent Q4_K projections with the same warp reduction.
+      const bool joint = staging_only_ && window.decode && batch == 1 && !verification &&
+                         !replay_tiles && INTER <= H / 2 && INTER <= 512 &&
+                         pe.source.types.gate == uint32_t(GgmlType::Q4_K) &&
+                         pe.source.types.up == pe.source.types.gate &&
+                         w_up - w_gate == pe.source.gate_proj.byte_size;
+      if (joint) {
+        st = matvec(d_exp_out_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate,
+                    input, 2 * INTER, H);
+        if (st) st = backend_->launch_swiglu(d_swi_buf, d_exp_out_buf,
+                                              d_exp_out_buf + INTER * sizeof(float), INTER);
+      } else {
+        st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
+        if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
+        if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
+      }
       const auto result = d_exp_out_buf + r.index * stride;
       if (st) st = matvec(result, w_down, pe.source.down_proj.dtype,
                           pe.source.types.down, d_swi_buf, H, INTER);
