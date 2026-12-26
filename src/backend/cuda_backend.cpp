@@ -936,6 +936,7 @@ void CudaModelRunner::release_all() {
   auto& drv = CudaDriver::instance();
   drv.set_current_context(backend_->context());
   drv.destroy_graph(decode_graph_);
+  for (auto& layer : layers_) drv.destroy_graph(layer.delta_graph);
   for (CuDevicePtr p : owned_allocs_) {
     drv.mem_free(p);
   }
@@ -1598,8 +1599,15 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
     return Status::ok();
   };
 
-  Status st = check_and_upload("token_embd.weight", true, runner->embed_tokens_);
-  if (st && runner->embed_tokens_.is_gguf_quant) {
+  // Both decode and prefill dequantize native GGUF embedding rows on the
+  // host. With a separate output matrix, leave that VRAM for routed experts.
+  const auto* emb = gguf.find_tensor("token_embd.weight");
+  const bool host_only = cfg.is_moe() && gguf.find_tensor("output.weight") && emb &&
+      (emb->type == uint32_t(GgmlType::Q4_K) || emb->type == uint32_t(GgmlType::Q5_K) ||
+       emb->type == uint32_t(GgmlType::Q6_K) || emb->type == uint32_t(GgmlType::Q8_0));
+  Status st = host_only ? Status::ok()
+                        : check_and_upload("token_embd.weight", true, runner->embed_tokens_);
+  if (st && (host_only || runner->embed_tokens_.is_gguf_quant)) {
     auto emb_bytes = gguf.tensor_bytes("token_embd.weight");
     if (!emb_bytes) return emb_bytes.status();
     const auto* emb_info = gguf.find_tensor("token_embd.weight");
@@ -1857,11 +1865,16 @@ void CudaModelRunner::reset_kv() {
 
 void CudaModelRunner::enable_decode_graph(bool enabled) {
   graph_enabled_ = enabled;
-  if (!enabled && decode_graph_) {
+  if (!enabled && backend_) {
     auto& drv = CudaDriver::instance();
     drv.set_current_context(backend_->context());
     drv.destroy_graph(decode_graph_);
     decode_graph_ = nullptr;
+    for (auto& layer : layers_) {
+      drv.destroy_graph(layer.delta_graph);
+      layer.delta_graph = nullptr;
+      layer.delta_attempted = false;
+    }
   }
 }
 
@@ -1976,44 +1989,79 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
       return Status::err(ErrorCode::Cancelled, "CUDA inference cancelled");
     }
-    const auto& gl = layers_[static_cast<size_t>(l)];
+    auto& gl = layers_[static_cast<size_t>(l)];
 
     if (engram_ && engram_->has_layer(l)) {
       st = engram_->apply_layer_cuda(*backend_, l, engram_token_history_, d_x_);
       if (!st) return st;
     }
 
-    st = backend_->launch_rms_norm(d_xb_, d_x_, gl.in_ln.ptr, gl.in_ln.dtype, 1, H, cfg_.rms_norm_eps);
-    if (!st) return st;
-
     if (gl.is_delta_net) {
-      st = launch_linear(d_qkv_, gl.qkv_proj, d_xb_, static_cast<uint32_t>(delta_conv_dim_), H);
-      if (st && lora_) st = apply_lora(l, Projection::Qkv, d_xb_, d_qkv_, H, delta_conv_dim_, 1);
-      if (st) st = launch_linear(d_z_, gl.z_proj, d_xb_, inner_dim, H);
-      if (st && lora_) st = apply_lora(l, Projection::Z, d_xb_, d_z_, H, inner_dim, 1);
-      if (st) st = launch_linear(d_alpha_, gl.alpha_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
-      if (st && lora_) st = apply_lora(l, Projection::Alpha, d_xb_, d_alpha_, H, delta_vh_, 1);
-      if (st) st = launch_linear(d_beta_, gl.beta_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
-      if (st && lora_) st = apply_lora(l, Projection::Beta, d_xb_, d_beta_, H, delta_vh_, 1);
-      if (st) {
-        st = backend_->launch_conv1d_silu_step(d_qkv_, gl.conv_state, gl.conv1d_w.ptr,
-                                               static_cast<uint32_t>(delta_conv_dim_),
-                                               static_cast<uint32_t>(delta_conv_k_));
+      // Only fixed runner-owned buffers participate. Routing and position-
+      // dependent attention remain eager. Reset updates state in place.
+      auto segment = [&]() -> Status {
+        Status st = backend_->launch_rms_norm(d_xb_, d_x_, gl.in_ln.ptr, gl.in_ln.dtype, 1, H, cfg_.rms_norm_eps);
+        if (st) st = launch_linear(d_qkv_, gl.qkv_proj, d_xb_, static_cast<uint32_t>(delta_conv_dim_), H);
+        if (st && lora_) st = apply_lora(l, Projection::Qkv, d_xb_, d_qkv_, H, delta_conv_dim_, 1);
+        if (st) st = launch_linear(d_z_, gl.z_proj, d_xb_, inner_dim, H);
+        if (st && lora_) st = apply_lora(l, Projection::Z, d_xb_, d_z_, H, inner_dim, 1);
+        if (st) st = launch_linear(d_alpha_, gl.alpha_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
+        if (st && lora_) st = apply_lora(l, Projection::Alpha, d_xb_, d_alpha_, H, delta_vh_, 1);
+        if (st) st = launch_linear(d_beta_, gl.beta_proj, d_xb_, static_cast<uint32_t>(delta_vh_), H);
+        if (st && lora_) st = apply_lora(l, Projection::Beta, d_xb_, d_beta_, H, delta_vh_, 1);
+        if (st) {
+          st = backend_->launch_conv1d_silu_step(d_qkv_, gl.conv_state, gl.conv1d_w.ptr,
+                                                 static_cast<uint32_t>(delta_conv_dim_),
+                                                 static_cast<uint32_t>(delta_conv_k_));
+        }
+        if (st) {
+          st = backend_->launch_gated_delta_step(
+              d_attn_out_, gl.delta_s, d_qkv_, d_alpha_, d_beta_, gl.ssm_a.ptr, gl.dt_bias.ptr,
+              static_cast<uint32_t>(delta_kh_), static_cast<uint32_t>(delta_vh_),
+              static_cast<uint32_t>(delta_hd_), gl.grouped);
+        }
+        if (st) {
+          st = backend_->launch_rmsnorm_silu_gate(d_attn_out_, d_z_, gl.ssm_norm.ptr,
+                                                  static_cast<uint32_t>(delta_vh_),
+                                                  static_cast<uint32_t>(delta_hd_), cfg_.rms_norm_eps);
+        }
+        if (st) st = launch_linear(d_proj_out_, gl.ssm_out, d_attn_out_, H, inner_dim);
+        if (st && lora_) st = apply_lora(l, Projection::SsmOut, d_attn_out_, d_proj_out_, inner_dim, H, 1);
+        if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
+        if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
+        return st;
+      };
+      const bool eligible = gl.is_moe && graph_enabled_ && !pos && !lora_ &&
+                            !engram_ && !backend_->dp4a_ && compute_logits;
+      if (eligible && !gl.delta_attempted) {
+        gl.delta_attempted = true;
+        const auto start = std::chrono::steady_clock::now();
+        if (drv.begin_capture(backend_->stream())) {
+          Status recorded;
+          try {
+            recorded = segment();
+          } catch (...) {
+            drv.end_capture(backend_->stream(), false);
+            throw;
+          }
+          gl.delta_graph = drv.end_capture(backend_->stream(), static_cast<bool>(recorded));
+          if (gl.delta_graph) ++decode_stats_.delta_captures;
+        }
+        decode_stats_.delta_capture_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
       }
-      if (st) {
-        st = backend_->launch_gated_delta_step(
-            d_attn_out_, gl.delta_s, d_qkv_, d_alpha_, d_beta_, gl.ssm_a.ptr, gl.dt_bias.ptr,
-            static_cast<uint32_t>(delta_kh_), static_cast<uint32_t>(delta_vh_),
-            static_cast<uint32_t>(delta_hd_), gl.grouped);
+      if (eligible && gl.delta_graph) {
+        // Never replay a potentially submitted recurrent state update.
+        if (!drv.launch_graph(gl.delta_graph, backend_->stream()))
+          return Status::err(ErrorCode::InternalError, "CUDA delta graph launch failed");
+        ++decode_stats_.delta_launches;
+        st = Status::ok();
+      } else {
+        st = segment();
       }
-      if (st) {
-        st = backend_->launch_rmsnorm_silu_gate(d_attn_out_, d_z_, gl.ssm_norm.ptr,
-                                                static_cast<uint32_t>(delta_vh_),
-                                                static_cast<uint32_t>(delta_hd_), cfg_.rms_norm_eps);
-      }
-      if (st) st = launch_linear(d_proj_out_, gl.ssm_out, d_attn_out_, H, inner_dim);
-      if (st && lora_) st = apply_lora(l, Projection::SsmOut, d_attn_out_, d_proj_out_, inner_dim, H, 1);
     } else {
+      st = backend_->launch_rms_norm(d_xb_, d_x_, gl.in_ln.ptr, gl.in_ln.dtype, 1, H, cfg_.rms_norm_eps);
+      if (!st) return st;
       const bool fuse = pos && !gl.is_gated_attn && H % 256 == 0 &&
                         Q_DIM % 8 == 0 && KV_DIM % 8 == 0 &&
                         compatible(gl.q_proj) && compatible(gl.k_proj) && compatible(gl.v_proj);
@@ -2077,10 +2125,9 @@ Status CudaModelRunner::forward_x_device(int32_t kv_pos, int32_t pos_t, int32_t 
       if (st) st = launch_linear(d_proj_out_, gl.o_proj, d_attn_out_, H, Q_DIM);
       if (st && lora_) st = apply_lora(l, Projection::O, d_attn_out_, d_proj_out_, Q_DIM, H, 1);
       if (st && gl.o_bias.ptr) st = backend_->launch_add_bias_inplace(d_proj_out_, gl.o_bias.ptr, gl.o_bias.dtype, H);
+      if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
+      if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
     }
-    if (st) st = backend_->launch_add_inplace(d_x_, d_proj_out_, H);
-
-    if (st) st = backend_->launch_rms_norm(d_xb_, d_x_, gl.post_ln.ptr, gl.post_ln.dtype, 1, H, cfg_.rms_norm_eps);
     if (st) {
       if (gl.is_moe && moe_streamer_) {
         st = run_moe(l, gl, 1, nullptr, 0, decode_window_);

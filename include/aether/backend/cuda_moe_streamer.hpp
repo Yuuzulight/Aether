@@ -141,7 +141,16 @@ class CudaMoeStreamer {
   struct ExpertEntry {
     int32_t layer = 0;
     int32_t expert = 0;
-    ExpertSourceSpec source;
+    // Shapes are validated at creation. Keep only the fields used by staging.
+    struct ProjectionView {
+      const std::byte* data = nullptr;
+      size_t byte_size = 0;
+      DType dtype = DType::F32;
+    };
+    struct {
+      ProjectionView gate_proj, up_proj, down_proj;
+      ExpertTypes types;
+    } source;
     size_t off_gate = 0;
     size_t off_up = 0;
     size_t off_down = 0;
@@ -158,6 +167,15 @@ class CudaMoeStreamer {
     return static_cast<uint64_t>(layer) * static_cast<uint64_t>(moe_cfg_.num_routed_experts) +
            static_cast<uint64_t>(expert);
   }
+  struct DemandRead {
+    CudaMoeStreamer& owner;
+    uint64_t id = empty;
+    std::byte* dst = nullptr;
+    bool ok = false;
+    bool finish(uint64_t expected);
+    ~DemandRead() { finish(empty); }
+  };
+  DemandRead* demand_ = nullptr;  // Published under prefetch_mu_.
   void worker_loop();
   static constexpr uint64_t empty = UINT64_MAX;
   struct DeviceSlot {
@@ -182,12 +200,14 @@ class CudaMoeStreamer {
   CuEvent router_done_ = nullptr;
   Status resize_slots_locked(size_t devices, size_t hosts);
   std::unique_ptr<ThreadPool> projection_reads_;
+  MmapFile::Reader down_reader_, up_reader_;
+  std::unique_ptr<ThreadPool> decode_reads_;
   MmapFile::Reader mapped_source_;  // Same lifetime as the borrowed expert views.
   bool reuse_cache_ = false;
-  bool read_expert(const ExpertEntry& e, std::byte* dst);
+  bool read_expert(const ExpertEntry& e, std::byte* dst, bool decode = false);
   Status ensure_locked(uint64_t eid, bool speculative = false, size_t uses = 1,
                        MoePrefillWindow window = {}, uint64_t protect = UINT64_MAX,
-                       bool staged_ahead = false);
+                       DemandRead* pending = nullptr);
   size_t take_host_locked();
   CudaBackend* backend_ = nullptr;
   MoeConfig moe_cfg_{};

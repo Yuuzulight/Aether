@@ -168,6 +168,21 @@ MmapFile::Reader MmapFile::positional_reader() const {
   return reader;
 }
 
+MmapFile::Reader MmapFile::Reader::concurrent_reader() const {
+#ifdef _WIN32
+  if (!available()) return {};
+  // DuplicateHandle would share the synchronous file object's I/O lock.
+  HANDLE h = ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ, 0);
+  if (h == INVALID_HANDLE_VALUE) return {};
+  Reader other = *this;
+  other.independent_.reset(h, CloseHandle);
+  other.handle_ = h;
+  return other;
+#else
+  return *this;  // pread does not share a file position.
+#endif
+}
+
 bool MmapFile::Reader::read(const std::byte* src, std::span<std::byte> dst) const {
 #if defined(__linux__) || defined(_WIN32)
   const auto begin = reinterpret_cast<std::uintptr_t>(data_);
