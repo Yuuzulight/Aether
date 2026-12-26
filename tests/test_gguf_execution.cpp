@@ -61,7 +61,7 @@ TEST(GgufExecutionTest, LoadsConfigTokenizerAndQ8TensorAndGeneratesOnCpu) {
 
   std::vector<std::string> tokens = {
       "<unk>", "<|im_start|>", "<|im_end|>", "<|endoftext|>",
-      "h", "e", "l", "o", " ", "u", "s", "r", "a", "i", "he", "llo"
+      "h", "e", "l", "o", " ", "u", "s", "r", "", std::string("i\0d", 3), "he", "he"
   };
 
   struct TensorSpec {
@@ -146,7 +146,9 @@ TEST(GgufExecutionTest, LoadsConfigTokenizerAndQ8TensorAndGeneratesOnCpu) {
   push_str(buf, "tokenizer.ggml.merges");
   push_u32(buf, 9);
   push_u32(buf, 8);
-  push_u64(buf, 1);
+  push_u64(buf, 3);
+  push_str(buf, "invalid");
+  push_str(buf, "h e");
   push_str(buf, "h e");
 
   uint64_t off = 0;
@@ -180,6 +182,19 @@ TEST(GgufExecutionTest, LoadsConfigTokenizerAndQ8TensorAndGeneratesOnCpu) {
     for (size_t i = 0; i < tokens.size(); ++i)
       EXPECT_EQ(eng.tokenizer().token_string(static_cast<int32_t>(i)), tokens[i]);
     ASSERT_EQ(enc.value(), (std::vector<int32_t>{1, 14}));
+    auto copy = eng.tokenizer();
+    EXPECT_EQ(copy.find_token_id("he"), 14);
+    EXPECT_EQ(copy.find_token_id(""), 12);
+    EXPECT_EQ(copy.find_token_id(std::string_view("i\0d", 3)), 13);
+    EXPECT_EQ(copy.find_token_id("absent"), -1);
+    EXPECT_TRUE(copy.token_string(-1).empty());
+    EXPECT_TRUE(copy.token_string(16).empty());
+    const std::vector<int32_t> edge{12, 13, 15};
+    auto edge_decoded = copy.decode(edge);
+    ASSERT_TRUE(edge_decoded);
+    EXPECT_EQ(edge_decoded.value(), std::string("i\0dhe", 5));
+    EXPECT_FALSE(copy.decode(std::vector<int32_t>{-1}));
+    EXPECT_FALSE(copy.decode(std::vector<int32_t>{16}));
     auto decoded = eng.tokenizer().decode(enc.value(), true);
     ASSERT_TRUE(decoded);
     EXPECT_EQ(decoded.value(), "he");
