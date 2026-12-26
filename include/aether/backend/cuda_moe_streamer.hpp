@@ -184,8 +184,10 @@ class CudaMoeStreamer {
   std::unique_ptr<ThreadPool> projection_reads_;
   MmapFile::Reader mapped_source_;  // Same lifetime as the borrowed expert views.
   bool reuse_cache_ = false;
+  bool read_expert(const ExpertEntry& e, std::byte* dst);
   Status ensure_locked(uint64_t eid, bool speculative = false, size_t uses = 1,
-                       MoePrefillWindow window = {}, uint64_t protect = UINT64_MAX);
+                       MoePrefillWindow window = {}, uint64_t protect = UINT64_MAX,
+                       bool staged_ahead = false);
   size_t take_host_locked();
   CudaBackend* backend_ = nullptr;
   MoeConfig moe_cfg_{};

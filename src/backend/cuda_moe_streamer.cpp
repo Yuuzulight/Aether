@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <numeric>
 #include <span>
 
@@ -341,8 +342,20 @@ MoePrefillWindow CudaMoeStreamer::begin_prefill() const {
   return {true, clock_};
 }
 
+bool CudaMoeStreamer::read_expert(const ExpertEntry& e, std::byte* dst) {
+  const auto read = [&](const TensorView& view, size_t off) {
+    return mapped_source_.read(view.data, {dst + off, view.byte_size});
+  };
+  const TensorView* views[] = {&e.source.gate_proj, &e.source.up_proj, &e.source.down_proj};
+  const size_t offsets[] = {e.off_gate, e.off_up, e.off_down};
+  return mapped_source_.available() &&
+      read_projections(projection_reads_.get(), [&](size_t i) {
+        return read(*views[i], offsets[i]);
+      });
+}
+
 Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t uses,
-                                      MoePrefillWindow window, uint64_t protect) {
+                                      MoePrefillWindow window, uint64_t protect, bool staged_ahead) {
   auto& e = entries_[eid];
   if (!e.packed_bytes) return Status::err(ErrorCode::InvalidArgument, "Missing expert");
   if (!speculative) {
@@ -396,15 +409,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     Status st = speculative ? Status::ok() : drv.event_synchronize(host.dma_done);
     if (!st) return st;
     auto* dst = static_cast<std::byte*>(host.ptr);
-    const auto read = [&](const TensorView& view, size_t off) {
-      return mapped_source_.read(view.data, {dst + off, view.byte_size});
-    };
-    const TensorView* views[] = {&e.source.gate_proj, &e.source.up_proj, &e.source.down_proj};
-    const size_t offsets[] = {e.off_gate, e.off_up, e.off_down};
-    const bool staged = mapped_source_.available() &&
-        read_projections(projection_reads_.get(), [&](size_t i) {
-          return read(*views[i], offsets[i]);
-        });
+    const bool staged = staged_ahead || read_expert(e, dst);
     if (staged) {
       ++counters_.positional_stages;
     } else {
@@ -748,8 +753,37 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     }
   }
 
+  // Keep the ring and residency stable while the CPU reads the next miss.
+  // Destroy the future before unlocking, including on early return. No CUDA
+  // calls run on the reader and no extra expert buffer is allocated.
+  const bool overlap = batch == 1 && window.decode && !window.full &&
+                       staging_only_ && mapped_source_.available() && !projection_reads_ &&
+                       (!shared_expert || !shared_expert->adapt);
+  std::unique_lock<std::mutex> decode_lock(mu_, std::defer_lock);
+  std::future<bool> pending;
+  int pending_expert = -1;
+  auto read_ahead = [&](size_t start) {
+    if (!overlap || pending.valid()) return;
+    for (size_t i = start; i < order.size(); ++i) {
+      const auto& entry = entries_[flat_id(layer_idx, order[i])];
+      if (entry.tier == MemoryTier::GpuVram) continue;
+      auto& host = host_[next_host_];
+      if (entry.tier != MemoryTier::NvmeStorage || host.owner != empty ||
+          !drv.event_ready(host.dma_done)) return;
+      try {
+        pending = std::async(std::launch::async, [this, &entry, dst = host.ptr] {
+          return read_expert(entry, static_cast<std::byte*>(dst));
+        });
+        pending_expert = order[i];
+      } catch (const std::system_error&) {
+        // Thread resources exhausted. Demand staging remains synchronous.
+      }
+      return;
+    }
+  };
+
   // Submit the first transfer before shared compute, even under a one-slot budget.
-  if (!verification && batch == 1 && !order.empty()) {
+  if (!overlap && !verification && batch == 1 && !order.empty()) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto first = flat_id(layer_idx, order.front());
     if (entries_[first].tier == MemoryTier::GpuVram) ++vram_hits_;
@@ -774,6 +808,11 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       if (predictions) *predictions = std::move(ids);
       else if (auto queued = prefetch_experts(layer_idx + 1, ids); !queued) return queued;
     }
+  }
+
+  if (overlap) {
+    decode_lock.lock();
+    read_ahead(0);
   }
 
   // Shared compute is independent of expert readiness.
@@ -815,9 +854,9 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
   auto stage = [&](int expert, int protect) {
     const uint64_t eid = flat_id(layer_idx, expert);
     auto& pe = entries_[eid];
-    if ((verification || batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
+    if ((overlap || verification || batch > 1 || expert != order.front()) && pe.tier == MemoryTier::GpuVram) ++vram_hits_;
     // The first decode expert was already submitted before shared compute.
-    if (window.decode && expert == order.front() && pe.tier == MemoryTier::GpuVram)
+    if (!overlap && window.decode && expert == order.front() && pe.tier == MemoryTier::GpuVram)
       return true;
     const auto before = h2d_transfers_;
     // Rank full-prompt residents by recent demand. Counting every row
@@ -831,8 +870,13 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
           [](const auto& item, uint32_t row) { return item.row < row; });
       uses = moe_tail_score(group.end() - start, group.end() - tail);
     }
+    // A preceding miss may evict a later hit. Drain any pending writer
+    // before taking the ring slot, even if the expected expert changed.
+    bool staged = false;
+    if (pending.valid() && pe.tier != MemoryTier::GpuVram)
+      staged = pending.get() && pending_expert == expert;
     st = ensure_locked(eid, false, uses, window,
-                       protect < 0 ? empty : flat_id(layer_idx, protect));
+                       protect < 0 ? empty : flat_id(layer_idx, protect), staged);
     if (!st) return false;
     if (verification && before != h2d_transfers_) {
       ++verification->h2d;
@@ -886,10 +930,13 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
       return Status::err(ErrorCode::BoundsError, "Missing MoE staging slots");
     }
   } else {
-    for (auto expert : order) {
+    for (size_t i = 0; i < order.size(); ++i) {
+      const auto expert = order[i];
       std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
-      if (!verification) lock.lock();
-      if (!stage(expert, -1) || !consume(expert)) return st;
+      if (!verification && !overlap) lock.lock();
+      if (!stage(expert, -1)) return st;
+      read_ahead(i + 1);
+      if (!consume(expert)) return st;
     }
   }
   if (replay_tiles) {
