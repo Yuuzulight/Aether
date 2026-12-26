@@ -1598,8 +1598,15 @@ Result<std::unique_ptr<CudaModelRunner>> CudaModelRunner::create_from_gguf(
     return Status::ok();
   };
 
-  Status st = check_and_upload("token_embd.weight", true, runner->embed_tokens_);
-  if (st && runner->embed_tokens_.is_gguf_quant) {
+  // Both decode and prefill dequantize native GGUF embedding rows on the
+  // host. With a separate output matrix, leave that VRAM for routed experts.
+  const auto* emb = gguf.find_tensor("token_embd.weight");
+  const bool host_only = cfg.is_moe() && gguf.find_tensor("output.weight") && emb &&
+      (emb->type == uint32_t(GgmlType::Q4_K) || emb->type == uint32_t(GgmlType::Q5_K) ||
+       emb->type == uint32_t(GgmlType::Q6_K) || emb->type == uint32_t(GgmlType::Q8_0));
+  Status st = host_only ? Status::ok()
+                        : check_and_upload("token_embd.weight", true, runner->embed_tokens_);
+  if (st && (host_only || runner->embed_tokens_.is_gguf_quant)) {
     auto emb_bytes = gguf.tensor_bytes("token_embd.weight");
     if (!emb_bytes) return emb_bytes.status();
     const auto* emb_info = gguf.find_tensor("token_embd.weight");

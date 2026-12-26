@@ -34,6 +34,8 @@ class MmapFile {
       return fd_ >= 0;
 #endif
     }
+    // Same borrowed mapping, independent file position for concurrent reads.
+    Reader concurrent_reader() const;
     // On failure the caller must overwrite the entire destination.
     bool read(const std::byte* src, std::span<std::byte> dst) const;
 
@@ -43,6 +45,7 @@ class MmapFile {
     size_t size_ = 0;
 #ifdef _WIN32
     void* handle_ = nullptr;
+    std::shared_ptr<void> independent_;
 #else
     int fd_ = -1;
 #endif

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <utility>
 
 int main() {
@@ -33,6 +34,16 @@ int main() {
     assert(!reader.read(bytes.data(), out));
 #if defined(__linux__) || defined(_WIN32)
     assert(reader.available());
+    auto second = reader.concurrent_reader();
+    assert(second.available());
+    assert(!second.read(moved.data() + 4097, out));
+    std::array<std::byte, 8193> packed{};
+    std::thread worker([&] {
+      assert(reader.read(moved.data(), std::span(packed).first(4096)));
+    });
+    assert(second.read(moved.data() + 4096, std::span(packed).subspan(4096)));
+    worker.join();
+    assert(packed == bytes);
     for (size_t offset : {4096u, 9u}) {
       assert(reader.read(moved.data() + offset, out));
       assert(!std::memcmp(out.data(), bytes.data() + offset, out.size()));
