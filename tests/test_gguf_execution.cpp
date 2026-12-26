@@ -176,7 +176,13 @@ TEST(GgufExecutionTest, LoadsConfigTokenizerAndQ8TensorAndGeneratesOnCpu) {
     ASSERT_TRUE(eng.has_tokenizer());
     auto enc = eng.tokenizer().encode("<|im_start|>he");
     ASSERT_TRUE(enc.is_ok()) << enc.status().to_string();
-    ASSERT_FALSE(enc.value().empty());
+    EXPECT_EQ(eng.tokenizer().vocab_size(), tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i)
+      EXPECT_EQ(eng.tokenizer().token_string(static_cast<int32_t>(i)), tokens[i]);
+    ASSERT_EQ(enc.value(), (std::vector<int32_t>{1, 14}));
+    auto decoded = eng.tokenizer().decode(enc.value(), true);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded.value(), "he");
     auto gen = eng.generate(enc.value(), 4);
     ASSERT_TRUE(gen.is_ok()) << gen.status().to_string();
     EXPECT_EQ(gen.value().generated_tokens.size(), 4u);

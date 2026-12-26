@@ -76,6 +76,7 @@ Result<std::unique_ptr<InferenceEngine>> InferenceEngine::load(
     engine->config_ = std::move(cfg_res.value());
     if (auto tok_res = BpeTokenizer::load_from_gguf(*engine->gguf_); tok_res) {
       engine->tokenizer_ = std::move(tok_res.value());
+      engine->gguf_->release_tokenizer_arrays();
     }
     if (auto ct = engine->gguf_->get_string("tokenizer.chat_template"); ct) {
       engine->chat_template_raw_ = ct.value();

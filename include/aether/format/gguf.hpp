@@ -105,6 +105,14 @@ class GgufFile {
   Result<std::string> sha256_hex() const;
 
  private:
+  friend class InferenceEngine;
+  // Only the engine's private mapping can discard these after tokenizer import.
+  void release_tokenizer_arrays() {
+    metadata_.erase("tokenizer.ggml.tokens");
+    metadata_.erase("tokenizer.ggml.token_type");
+    metadata_.erase("tokenizer.ggml.merges");
+  }
+
   MmapFile mmap_;
   std::filesystem::path path_;
   uint32_t version_ = 0;
