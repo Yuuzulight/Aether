@@ -659,7 +659,9 @@ void check_chunked_prefill(bool dense) {
     std::cout << "max abs " << diff << std::endl;
   };
   compare(ref);
+  const auto demotions = runner.moe_streamer_stats().d2h_evictions;
   ASSERT_TRUE(runner.forward_token(7, 8, got).is_ok());
+  EXPECT_EQ(runner.moe_streamer_stats().d2h_evictions, demotions);
   compare(next);
   runner.reset_kv();
   prompt.resize(67);

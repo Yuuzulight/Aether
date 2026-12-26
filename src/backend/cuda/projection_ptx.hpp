@@ -26,8 +26,14 @@ inline std::string q4k_decode_ptx(bool grouped = false, bool vector_header = tru
   ld.param.u64 x,[src]; ld.param.u64 w,[weights]; ld.param.u64 y,[dst];
   ld.param.u32 n,[rows]; ld.param.u32 blocks,[cols]; shr.u32 blocks,blocks,8;
   mov.u32 tid,%tid.x; and.b32 lane,tid,31; shr.u32 warp,tid,5;
-  mov.u32 row,%ctaid.x; mad.lo.u32 row,row,8,warp;
-  )";
+  mov.u32 row,%ctaid.x;
+)";
+  // Small standalone matrices can use fewer warps per CTA. Each warp
+  // still owns one row and preserves the original lane reduction order.
+  if (!grouped && vector_header && !q5)
+    p << "  mov.u32 tmp,%ntid.x; shr.u32 tmp,tmp,5; mad.lo.u32 row,row,tmp,warp;\n";
+  else
+    p << "  mad.lo.u32 row,row,8,warp;\n";
   // Concatenate row ranges without copying weights or changing the reduction.
   if (grouped) p << R"(
   setp.lt.u32 done,row,n; @done bra SELECTED;

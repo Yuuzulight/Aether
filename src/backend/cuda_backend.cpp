@@ -362,8 +362,11 @@ Status CudaBackend::launch_matvec_gguf(CuDevicePtr d_out, CuDevicePtr d_w, uint3
   } else if (ggml_type == 14) fn = fn_mv_q6k_;
   else return Status::err(ErrorCode::Unimplemented, "Unsupported GGUF CUDA weight type");
   void* params[] = {&d_out, &d_w, &d_x, &out_dim, &in_dim};
+  // Spread narrow expert projections across more SMs without changing
+  // weight layout, arithmetic or the eight-warp launch for larger matrices.
+  const uint32_t warps = fn == fn_mv_q4k_unrolled_ && out_dim <= 1024 ? 2 : 8;
   return CudaDriver::instance().launch_kernel(
-      fn, ceil_div(out_dim, 8), 1, 1, 256, 1, 1, 0, stream_, params);
+      fn, ceil_div(out_dim, warps), 1, 1, 32 * warps, 1, 1, 0, stream_, params);
 }
 
 // Called under projection_mutex_. Keep optional JIT cost off the default path.
@@ -2786,6 +2789,11 @@ Status CudaModelRunner::forward_sequence(std::span<const int32_t> tokens,
     if (!st) return st;
     offset += chunk;
   }
+  // Immutable experts can be reloaded from backing storage. As after a
+  // full prefill, avoid copying every victim to host on the decode path.
+  // Keep tiled prefill's ordinary LRU policy by leaving the window inactive.
+  decode_window_ = {};
+  decode_window_.decode = true;
   return Status::ok();
 }
 
