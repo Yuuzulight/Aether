@@ -172,7 +172,6 @@ class CudaMoeStreamer {
     void* ptr = nullptr;
     CuEvent dma_done = nullptr;
     uint64_t owner = empty;
-    size_t pending_device = SIZE_MAX;  // staging-only DMA destination
   };
   std::vector<DeviceSlot> device_;
   std::vector<HostSlot> host_;
