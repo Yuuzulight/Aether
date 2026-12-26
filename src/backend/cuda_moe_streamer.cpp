@@ -255,7 +255,7 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
     inside_slab = !slot.allocation_start;
     if (!inside_slab) drv.mem_free(slot.ptr);
     if (slot.predicted) ++counters_.prefetch_unused;
-    drv.destroy_event(slot.ready);
+    if (!staging_only_) drv.destroy_event(slot.ready);
     drv.destroy_event(slot.consumed);
     device_.pop_back();
     vram_used_ = device_.size() * max_expert_bytes_;
@@ -279,6 +279,13 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
     for (size_t i = 0; i < count; ++i) {
       auto consumed = drv.create_event();
       if (consumed) {
+        // A staging-only slot changes ownership in stream order. One
+        // event alternates between upload and consumption. ready is a
+        // non-owning alias until the first compute wait has been issued.
+        if (staging_only_) {
+          group[i] = {ptr.value() + i * max_expert_bytes_, consumed.value(), nullptr, i == 0};
+          continue;
+        }
         auto ready = drv.create_event();
         if (ready) {
           group[i] = {ptr.value() + i * max_expert_bytes_, consumed.value(), ready.value(), i == 0};
@@ -289,7 +296,7 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
       }
       for (size_t j = 0; j < i; ++j) {
         drv.destroy_event(group[j].consumed);
-        drv.destroy_event(group[j].ready);
+        if (!staging_only_) drv.destroy_event(group[j].ready);
       }
       drv.mem_free(ptr.value());
       return consumed.status();
@@ -382,7 +389,7 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     if (id == protect) continue;
     if (speculative && (entries_[id].layer == active_layer_ ||
                         !drv.event_ready(device_[i].consumed) ||
-                        !drv.event_ready(device_[i].ready))) continue;
+                        (!staging_only_ && !drv.event_ready(device_[i].ready)))) continue;
     const auto& resident = entries_[id];
     victim.consider(i, window.victim_key(resident.last_use, resident.reuse_rank));
   }
@@ -472,6 +479,9 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
   counters_.bytes_padding += e.packed_bytes - src.gate_proj.byte_size -
                              src.up_proj.byte_size - src.down_proj.byte_size;
   if (st) st = drv.event_record(host.dma_done, transfer_stream_);
+  // A queued CUDA wait captures the prior record, even if this upload
+  // re-records the same event before the consumer has completed.
+  if (staging_only_) slot.ready = slot.consumed;
   if (st) st = drv.event_record(slot.ready, transfer_stream_);
   if (!st) {
     drv.stream_synchronize(transfer_stream_);
@@ -893,16 +903,35 @@ Status CudaMoeStreamer::forward_layer(int32_t layer_idx, CuDevicePtr d_router_ga
     } else {
       ++counters_.prefetch_misses;
     }
-    st = drv.stream_wait_event(backend_->stream(), slot.ready);
-    if (!st) return false;
+    if (slot.ready) {
+      st = drv.stream_wait_event(backend_->stream(), slot.ready);
+      if (!st) return false;
+      // Subsequent hits use the same compute stream. The cache lock
+      // protects the transition until the consumed record below.
+      if (staging_only_) slot.ready = nullptr;
+    }
     const CuDevicePtr w_gate = slot.ptr + pe.off_gate;
     const CuDevicePtr w_up = slot.ptr + pe.off_up;
     const CuDevicePtr w_down = slot.ptr + pe.off_down;
     for (const auto& r : groups[expert]) {
       const auto input = d_x + r.row * stride;
-      st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
-      if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
-      if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
+      // Decode consumes the output row immediately. Before the down projection
+      // it can hold both adjacent Q4_K projections with the same warp reduction.
+      const bool joint = staging_only_ && window.decode && batch == 1 && !verification &&
+                         !replay_tiles && INTER <= H / 2 && INTER <= 512 &&
+                         pe.source.types.gate == uint32_t(GgmlType::Q4_K) &&
+                         pe.source.types.up == pe.source.types.gate &&
+                         w_up - w_gate == pe.source.gate_proj.byte_size;
+      if (joint) {
+        st = matvec(d_exp_out_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate,
+                    input, 2 * INTER, H);
+        if (st) st = backend_->launch_swiglu(d_swi_buf, d_exp_out_buf,
+                                              d_exp_out_buf + INTER * sizeof(float), INTER);
+      } else {
+        st = matvec(d_gate_buf, w_gate, pe.source.gate_proj.dtype, pe.source.types.gate, input, INTER, H);
+        if (st) st = matvec(d_up_buf, w_up, pe.source.up_proj.dtype, pe.source.types.up, input, INTER, H);
+        if (st) st = backend_->launch_swiglu(d_swi_buf, d_gate_buf, d_up_buf, INTER);
+      }
       const auto result = d_exp_out_buf + r.index * stride;
       if (st) st = matvec(result, w_down, pe.source.down_proj.dtype,
                           pe.source.types.down, d_swi_buf, H, INTER);
