@@ -164,6 +164,7 @@ class CudaMoeStreamer {
     CuDevicePtr ptr = 0;
     CuEvent consumed = nullptr;
     CuEvent ready = nullptr;
+    bool allocation_start = true;
     bool predicted = false;
     uint64_t owner = empty;
   };

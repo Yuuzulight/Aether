@@ -788,6 +788,15 @@ void check_streaming_parity(bool stress) {
     EXPECT_EQ(stats.ram_used_bytes, 0u);
     ASSERT_TRUE(staged.value()->resize_moe_budget(total_vram_cap, 1).is_ok());
     EXPECT_LT(staged.value()->moe_streamer_stats().pinned_host_bytes, stats.pinned_host_bytes);
+    // Exercise a partial slab shrink, one-slot recycling and regrowth.
+    for (uint64_t slots : {12, 5, 1, 8}) {
+      const auto budget = dense_base_vram + slots * 98304;
+      ASSERT_TRUE(staged.value()->resize_moe_budget(budget, slots == 5 ? 1 : tight_ram_cap));
+      EXPECT_EQ(staged.value()->moe_streamer_stats().vram_used_bytes, slots * 98304);
+      staged.value()->reset_kv();
+      ASSERT_TRUE(staged.value()->forward_sequence(tokens, replay));
+      EXPECT_EQ(replay, gpu_logits);
+    }
   }
 
   // Live resize mid-session down to 1 expert slot and run another token (vs CPU next token)

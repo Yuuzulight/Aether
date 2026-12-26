@@ -245,21 +245,56 @@ CudaMoeStreamer::~CudaMoeStreamer() {
 
 Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
   auto& drv = CudaDriver::instance();
+  // A cut through a slab retires its remaining entries too. Rebuild the
+  // short tail below after freeing the slab, never exceeding the budget.
+  bool inside_slab = false;
+  while (device_.size() > devices || inside_slab) {
+    auto& slot = device_.back();
+    if (slot.owner != empty) entries_[slot.owner].tier = MemoryTier::NvmeStorage;
+    inside_slab = !slot.allocation_start;
+    if (!inside_slab) drv.mem_free(slot.ptr);
+    if (slot.predicted) ++counters_.prefetch_unused;
+    drv.destroy_event(slot.ready);
+    drv.destroy_event(slot.consumed);
+    device_.pop_back();
+    vram_used_ = device_.size() * max_expert_bytes_;
+  }
+  // Keep a standalone minimum slot even if regrowth fails. Pack only
+  // aligned staging-only slots to reduce per-allocation driver overhead.
   while (device_.size() < devices) {
-    auto event = drv.create_event();
-    if (!event) return event.status();
-    auto ptr = drv.mem_alloc(max_expert_bytes_);
-    if (!ptr) {
-      drv.destroy_event(event.value());
-      return ptr.status();
+    size_t count = 1;
+    if (staging_only_ && !device_.empty() && max_expert_bytes_ % 256 == 0 &&
+        max_expert_bytes_ <= (64u << 20) / 32)
+      count = std::min<size_t>(32, devices - device_.size());
+    auto ptr = drv.mem_alloc(count * max_expert_bytes_);
+    if (!ptr && count > 1) {
+      count = 1;
+      ptr = drv.mem_alloc(max_expert_bytes_);
     }
-    auto ready = drv.create_event();
-    if (!ready) {
+    if (!ptr) return ptr.status();
+    // Publish only complete groups so an event failure cannot leave an
+    // unaccounted tail in a partially populated allocation.
+    DeviceSlot group[32];
+    for (size_t i = 0; i < count; ++i) {
+      auto consumed = drv.create_event();
+      if (consumed) {
+        auto ready = drv.create_event();
+        if (ready) {
+          group[i] = {ptr.value() + i * max_expert_bytes_, consumed.value(), ready.value(), i == 0};
+          continue;
+        }
+        drv.destroy_event(consumed.value());
+        consumed = ready.status();
+      }
+      for (size_t j = 0; j < i; ++j) {
+        drv.destroy_event(group[j].consumed);
+        drv.destroy_event(group[j].ready);
+      }
       drv.mem_free(ptr.value());
-      drv.destroy_event(event.value());
-      return ready.status();
+      return consumed.status();
     }
-    device_.push_back({ptr.value(), event.value(), ready.value()});
+    device_.insert(device_.end(), group, group + count);
+    vram_used_ = device_.size() * max_expert_bytes_;
   }
   while (host_.size() < hosts) {
     auto event = drv.create_event();
@@ -270,15 +305,6 @@ Status CudaMoeStreamer::resize_slots_locked(size_t devices, size_t hosts) {
       return ptr.status();
     }
     host_.push_back({ptr.value(), event.value()});
-  }
-  while (device_.size() > devices) {
-    auto& slot = device_.back();
-    if (slot.owner != empty) entries_[slot.owner].tier = MemoryTier::NvmeStorage;
-    drv.mem_free(slot.ptr);
-    if (slot.predicted) ++counters_.prefetch_unused;
-    drv.destroy_event(slot.ready);
-    drv.destroy_event(slot.consumed);
-    device_.pop_back();
   }
   while (host_.size() > hosts) {
     auto& slot = host_.back();
