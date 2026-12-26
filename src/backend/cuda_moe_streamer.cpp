@@ -158,6 +158,8 @@ Result<std::unique_ptr<CudaMoeStreamer>> CudaMoeStreamer::create(
   streamer->moe_cfg_ = moe_cfg;
   streamer->hidden_size_ = hidden_size;
   streamer->previous_routes_.resize(layer_sources.size());
+  const char* staging = std::getenv("AETHER_MOE_STAGING_ONLY");
+  streamer->staging_only_ = staging && std::strcmp(staging, "1") == 0;
   const char* reuse = std::getenv("AETHER_MOE_REUSE_RANK");
   streamer->reuse_cache_ = reuse && std::strcmp(reuse, "1") == 0;
   streamer->num_layers_ = static_cast<int32_t>(layer_sources.size());
@@ -377,7 +379,9 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
         read_projections(projection_reads_.get(), [&](size_t i) {
           return read(*views[i], offsets[i]);
         });
-    if (!staged) {
+    if (staged) {
+      ++counters_.positional_stages;
+    } else {
       pack_expert_bytes(e.source.gate_proj, e.source.up_proj, e.source.down_proj,
                         e.off_gate, e.off_up, e.off_down, dst);
     }
@@ -392,7 +396,8 @@ Status CudaMoeStreamer::ensure_locked(uint64_t eid, bool speculative, size_t use
     Status st = speculative ? Status::ok() : drv.stream_wait_event(transfer_stream_, slot.consumed);
     if (!st) return st;
     auto& old = entries_[slot.owner];
-    if (!speculative && !window.full && !window.decode && host_.size() > 1 && ram_budget_bytes_ >= old.packed_bytes) {
+    if (!staging_only_ && !speculative && !window.full && !window.decode &&
+        host_.size() > 1 && ram_budget_bytes_ >= old.packed_bytes) {
       if (next_host_ == source) next_host_ = (source + 1) % host_.size();
       const size_t target = take_host_locked();
       auto& dst = host_[target];
@@ -543,7 +548,8 @@ Status CudaMoeStreamer::resize_budget(uint64_t new_vram_budget_bytes,
   };
   const size_t devices = capacity(new_vram_budget_bytes);
   // Bound page-locked memory even for unlimited RAM. One scratch slot is mandatory.
-  const size_t hosts = std::min<size_t>(capacity(new_ram_budget_bytes), 8);
+  // Without a host cache, alternate two slots to overlap packing with DMA.
+  const size_t hosts = std::min<size_t>(capacity(new_ram_budget_bytes), staging_only_ ? 2 : 8);
   const size_t old_devices = device_.size(), old_hosts = host_.size();
   if (devices < old_devices || hosts < old_hosts) {
     Status st = drv.stream_synchronize(backend_->stream());
@@ -896,6 +902,8 @@ MoeStreamerStats CudaMoeStreamer::stats() const {
     }
     s.vram_used_bytes = vram_used_;
     s.ram_used_bytes = ram_used_;
+    s.pinned_host_bytes = host_.size() * max_expert_bytes_ +
+                          64ull * moe_cfg_.num_routed_experts * sizeof(float);
     s.duplicate_weight_bytes = 0;  // Strict zero cross-tier weight duplication invariant
     s.vram_hits = vram_hits_;
     s.ram_hits = ram_hits_;

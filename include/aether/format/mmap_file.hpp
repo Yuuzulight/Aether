@@ -27,7 +27,13 @@ class MmapFile {
   // preserves this view. Closing it invalidates both views.
   class Reader {
    public:
-    bool available() const { return fd_ >= 0; }
+    bool available() const {
+#ifdef _WIN32
+      return handle_ != nullptr;
+#else
+      return fd_ >= 0;
+#endif
+    }
     // On failure the caller must overwrite the entire destination.
     bool read(const std::byte* src, std::span<std::byte> dst) const;
 
@@ -35,7 +41,11 @@ class MmapFile {
     friend class MmapFile;
     const std::byte* data_ = nullptr;
     size_t size_ = 0;
+#ifdef _WIN32
+    void* handle_ = nullptr;
+#else
     int fd_ = -1;
+#endif
   };
   Reader positional_reader() const;
   size_t size() const { return size_; }

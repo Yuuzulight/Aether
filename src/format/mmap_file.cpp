@@ -158,25 +158,38 @@ Result<MmapFile> MmapFile::open(const std::filesystem::path& path) {
 
 MmapFile::Reader MmapFile::positional_reader() const {
   Reader reader;
-#if defined(__linux__)
+#if defined(_WIN32)
+  reader.handle_ = file_handle_;
+#elif defined(__linux__)
   reader.fd_ = fd_;
+#endif
   reader.data_ = data_;
   reader.size_ = size_;
-#endif
   return reader;
 }
 
 bool MmapFile::Reader::read(const std::byte* src, std::span<std::byte> dst) const {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
   const auto begin = reinterpret_cast<std::uintptr_t>(data_);
   const auto pos = reinterpret_cast<std::uintptr_t>(src);
-  if (fd_ < 0 || !data_ || pos < begin || pos - begin > size_) return false;
+  if (!available() || !data_ || pos < begin || pos - begin > size_) return false;
   size_t offset = pos - begin;
   if (dst.size() > size_ - offset) return false;
   while (!dst.empty()) {
+#ifdef _WIN32
+    // Use an explicit 64-bit offset on the existing synchronous file handle.
+    // ReadFile completes before returning, even with an OVERLAPPED offset.
+    OVERLAPPED at{};
+    at.Offset = static_cast<DWORD>(offset);
+    at.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
+    DWORD n = 0;
+    const DWORD chunk = dst.size() > MAXDWORD ? MAXDWORD : static_cast<DWORD>(dst.size());
+    if (!ReadFile(handle_, dst.data(), chunk, &n, &at) || !n) return false;
+#else
     const auto n = ::pread(fd_, dst.data(), dst.size(), static_cast<off_t>(offset));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return false;
+#endif
     offset += static_cast<size_t>(n);
     dst = dst.subspan(static_cast<size_t>(n));
   }

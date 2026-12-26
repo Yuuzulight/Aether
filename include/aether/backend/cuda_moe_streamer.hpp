@@ -94,6 +94,9 @@ struct MoeStreamerStats {
   uint64_t prefetch_skipped = 0, prefetch_submitted = 0;
   uint64_t prefetch_requests = 0;
   uint64_t prefetch_completed = 0;
+  // Requested page-locked storage, including empty slots and router scratch.
+  uint64_t pinned_host_bytes = 0;
+  uint64_t positional_stages = 0;
 };
 
 // Dynamic 3-tier CUDA MoE expert streaming cache (VRAM / System RAM / mmap-NVMe backing)
@@ -172,6 +175,7 @@ class CudaMoeStreamer {
   std::vector<DeviceSlot> device_;
   std::vector<HostSlot> host_;
   size_t next_host_ = 0;
+  bool staging_only_ = false;
   uint64_t clock_ = 0;
   float* logits_ = nullptr;
   CuEvent router_done_ = nullptr;

@@ -31,7 +31,7 @@ int main() {
     assert(!file.value().positional_reader().available());
     assert(!reader.read(moved.data() + 4097, out));
     assert(!reader.read(bytes.data(), out));
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     assert(reader.available());
     for (size_t offset : {4096u, 9u}) {
       assert(reader.read(moved.data() + offset, out));

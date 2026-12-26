@@ -760,6 +760,36 @@ void check_streaming_parity(bool stress) {
   EXPECT_GT(ms.h2d_transfers, 0u);
   EXPECT_GT(ms.d2h_evictions, 0u);  // Evicted and demoted to RAM under tight 2-expert cap!
 
+  if (!stress) {
+    const char* original = std::getenv("AETHER_MOE_STAGING_ONLY");
+    const bool present = original != nullptr;
+    const std::string previous = present ? original : "";
+#ifdef _WIN32
+    _putenv_s("AETHER_MOE_STAGING_ONLY", "1");
+#else
+    setenv("AETHER_MOE_STAGING_ONLY", "1", 1);
+#endif
+    auto staged = aether::CudaModelRunner::create(cuda, cfg, *arch_res.value(), 32,
+                                                  total_vram_cap, nullptr, false, tight_ram_cap);
+#ifdef _WIN32
+    _putenv_s("AETHER_MOE_STAGING_ONLY", previous.c_str());
+#else
+    if (present) setenv("AETHER_MOE_STAGING_ONLY", previous.c_str(), 1);
+    else unsetenv("AETHER_MOE_STAGING_ONLY");
+#endif
+    ASSERT_TRUE(staged.is_ok());
+    std::vector<float> replay(cfg.vocab_size);
+    ASSERT_TRUE(staged.value()->forward_sequence(tokens, replay).is_ok());
+    EXPECT_EQ(replay, gpu_logits);
+    auto stats = staged.value()->moe_streamer_stats();
+    EXPECT_GT(stats.pinned_host_bytes, 0u);
+    EXPECT_LT(stats.pinned_host_bytes, ms.pinned_host_bytes);
+    EXPECT_EQ(stats.d2h_evictions, 0u);
+    EXPECT_EQ(stats.ram_used_bytes, 0u);
+    ASSERT_TRUE(staged.value()->resize_moe_budget(total_vram_cap, 1).is_ok());
+    EXPECT_LT(staged.value()->moe_streamer_stats().pinned_host_bytes, stats.pinned_host_bytes);
+  }
+
   // Live resize mid-session down to 1 expert slot and run another token (vs CPU next token)
   ASSERT_TRUE(runner.resize_moe_budget(dense_base_vram + 102400ull, tight_ram_cap).is_ok());
   EXPECT_LE(runner.moe_streamer_stats().vram_experts, 1u);
