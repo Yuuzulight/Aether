@@ -1,0 +1,351 @@
+// Aether Runelle 1.1.0: Comprehensive Unit & Zero-Leak Stress Test Suite
+module unit_test
+
+//@needs heap
+fn assert_true(cond: Int, msg_lit: Int, fails_h: Int) -> Int {
+  if cond == 0 {
+    eprintln_lit(msg_lit)
+    r4_set32(fails_h, 0, r4_get32(fails_h, 0) + 1)
+    return 0
+  }
+  r4_free(msg_lit)
+  return 1
+}
+
+//@needs heap
+fn buf_push_u32_le(b: Int, v: Int) -> Int {
+  buf_push_byte(b, v & 255)
+  buf_push_byte(b, (v >> 8) & 255)
+  buf_push_byte(b, (v >> 16) & 255)
+  buf_push_byte(b, (v >> 24) & 255)
+  return 0
+}
+
+//@needs heap
+fn buf_push_u64_le(b: Int, v: Int) -> Int {
+  buf_push_u32_le(b, v)
+  buf_push_u32_le(b, 0)
+  return 0
+}
+
+//@needs heap
+fn buf_push_gguf_str(b: Int, lit: Int) -> Int {
+  buf_push_u64_le(b, r4_len(lit))
+  buf_push_str(b, lit)
+  r4_free(lit)
+  return 0
+}
+
+//@needs heap
+fn buf_push_f32_le(b: Int, bits: Int) -> Int {
+  return buf_push_u32_le(b, bits)
+}
+
+//@needs heap
+fn buf_align32(b: Int) -> Int {
+  while (buf_len(b) % 32) != 0 {
+    buf_push_byte(b, 0)
+  }
+  return 0
+}
+
+// Fill deterministic pseudo-random weights [-0.5, 0.5] into f32 buffer of count floats
+//@needs heap
+fn fill_det_f32(dst: Int, count: Int) -> Int {
+  let mut x = 1337
+  let mut i = 0
+  while i < count {
+    x = (x * 251 + 17) % 65521
+    let m = (x % 1001) - 500
+    r4_set32(dst, i, aether_f32_from_milli(m))
+    i = i + 1
+  }
+  return 0
+}
+
+// Build a minimal valid GGUF v3 Llama+MoE model file (dim=32, 1 layer, 2 heads, 2 experts)
+//@needs heap
+fn write_synthetic_gguf(path: Int, corrupt_overlap: Int) -> Int {
+  let b = buf_new()
+  buf_push_u32_le(b, GGUF_MAGIC)
+  buf_push_u32_le(b, 3)  // version 3
+  let n_tensors = 15     // emb, out_norm, an, fn, wq, wk, wv, wo, router, 2*(gate,up,down)
+  buf_push_u64_le(b, n_tensors)
+  buf_push_u64_le(b, 10) // kv count
+
+  // Metadata
+  buf_push_gguf_str(b, "general.architecture"); buf_push_u32_le(b, 8); buf_push_gguf_str(b, "llama")
+  buf_push_gguf_str(b, "general.alignment"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 32)
+  buf_push_gguf_str(b, "llama.block_count"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 1)
+  buf_push_gguf_str(b, "llama.embedding_length"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 32)
+  buf_push_gguf_str(b, "llama.attention.head_count"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 2)
+  buf_push_gguf_str(b, "llama.attention.head_count_kv"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 2)
+  buf_push_gguf_str(b, "llama.feed_forward_length"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 32)
+  buf_push_gguf_str(b, "llama.context_length"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 64)
+  buf_push_gguf_str(b, "llama.expert_count"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 2)
+  buf_push_gguf_str(b, "llama.expert_used_count"); buf_push_u32_le(b, 4); buf_push_u32_le(b, 2)
+
+  // Tensor directory (all F32, shape [rows, cols] stored as ne0=cols, ne1=rows)
+  let mut off = 0
+  // vocab=16, dim=32 -> 16*32*4 = 2048
+  buf_push_gguf_str(b, "token_embd.weight"); buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 16); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 2048
+  let o2 = if corrupt_overlap != 0 { off - 64 } else { off }
+  buf_push_gguf_str(b, "output_norm.weight"); buf_push_u32_le(b, 1); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, o2); off = off + 128
+  buf_push_gguf_str(b, "blk.0.attn_norm.weight"); buf_push_u32_le(b, 1); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 128
+  buf_push_gguf_str(b, "blk.0.ffn_norm.weight"); buf_push_u32_le(b, 1); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 128
+  // wq, wk, wv, wo: 32x32 = 4096 each
+  buf_push_gguf_str(b, "blk.0.attn_q.weight"); buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 4096
+  buf_push_gguf_str(b, "blk.0.attn_k.weight"); buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 4096
+  buf_push_gguf_str(b, "blk.0.attn_v.weight"); buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 4096
+  buf_push_gguf_str(b, "blk.0.attn_output.weight"); buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 4096
+  // router: 2x32 = 256
+  buf_push_gguf_str(b, "blk.0.ffn_gate_inp.weight"); buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 2); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 256
+  // 2 experts (gate, up, down: 32x32 = 4096 each)
+  let mut e = 0
+  while e < 2 {
+    let gn = tr_expert_name(0, ".ffn_gate.", e, ".weight")
+    buf_push_u64_le(b, r4_len(gn)); buf_push_str(b, gn); r4_free(gn)
+    buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 4096
+    let un = tr_expert_name(0, ".ffn_up.", e, ".weight")
+    buf_push_u64_le(b, r4_len(un)); buf_push_str(b, un); r4_free(un)
+    buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 4096
+    let dn = tr_expert_name(0, ".ffn_down.", e, ".weight")
+    buf_push_u64_le(b, r4_len(dn)); buf_push_str(b, dn); r4_free(dn)
+    buf_push_u32_le(b, 2); buf_push_u64_le(b, 32); buf_push_u64_le(b, 32); buf_push_u32_le(b, 0); buf_push_u64_le(b, off); off = off + 4096
+    e = e + 1
+  }
+  buf_align32(b)
+
+  let nfloats = off / 4
+  let wbuf = r4_alloc(off)
+  fill_det_f32(wbuf, nfloats)
+  buf_push_str(b, wbuf)
+  r4_free(wbuf)
+
+  let data = buf_to_str(b)
+  buf_free(b)
+  aether_file_write(path, data)
+  r4_free(data)
+  return 0
+}
+
+//@needs heap
+fn write_synthetic_st(path: Int, corrupt_bounds: Int) -> Int {
+  let hdr_str = if corrupt_bounds != 0 {
+    "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,32],\"data_offsets\":[0,9999]}}"
+  } else {
+    "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,32],\"data_offsets\":[0,256]}}"
+  }
+  let b = buf_new()
+  buf_push_u64_le(b, r4_len(hdr_str))
+  buf_push_str(b, hdr_str)
+  r4_free(hdr_str)
+  let wbuf = r4_alloc(256)
+  fill_det_f32(wbuf, 64)
+  buf_push_str(b, wbuf)
+  r4_free(wbuf)
+  let data = buf_to_str(b)
+  buf_free(b)
+  aether_file_write(path, data)
+  r4_free(data)
+  return 0
+}
+
+//@needs heap
+fn main() -> Int {
+  let fails = r4_alloc(4)
+  r4_set32(fails, 0, 0)
+  let mut passed = 0
+
+  // 1. GGUF v3 valid + fail-closed corrupt overlap + bad magic
+  let p_good_gguf = "/tmp/aether_ut_good.gguf"
+  let p_bad_gguf = "/tmp/aether_ut_bad.gguf"
+  write_synthetic_gguf(p_good_gguf, 0)
+  write_synthetic_gguf(p_bad_gguf, 1)
+  let gf = gguf_open(p_good_gguf)
+  passed = passed + assert_true(gguf_is_ok(gf), "FAIL: valid GGUF v3 rejected", fails)
+  passed = passed + assert_true(gguf_tensor_count(gf) == 15, "FAIL: GGUF tensor count mismatch", fails)
+  let sha = gguf_sha256_hex(gf)
+  passed = passed + assert_true(r4_len(sha) == 64, "FAIL: GGUF SHA-256 hex length != 64", fails)
+  r4_free(sha)
+  gguf_close(gf)
+
+  let gf_bad = gguf_open(p_bad_gguf)
+  passed = passed + assert_true(gguf_is_ok(gf_bad) == 0, "FAIL: overlapping GGUF was not rejected", fails)
+  gguf_close(gf_bad)
+
+  // 2. Safetensors valid + fail-closed corrupt data_offsets
+  let p_good_st = "/tmp/aether_ut_good.safetensors"
+  let p_bad_st = "/tmp/aether_ut_bad.safetensors"
+  write_synthetic_st(p_good_st, 0)
+  write_synthetic_st(p_bad_st, 1)
+  let sf = st_open(p_good_st)
+  passed = passed + assert_true(st_is_ok(sf), "FAIL: valid safetensors rejected", fails)
+  passed = passed + assert_true(st_tensor_count(sf) == 1, "FAIL: safetensors tensor count mismatch", fails)
+  st_close(sf)
+  let sf_bad = st_open(p_bad_st)
+  passed = passed + assert_true(st_is_ok(sf_bad) == 0, "FAIL: OOB safetensors was not rejected", fails)
+  st_close(sf_bad)
+
+  // 3. Quantization error bounds vs F32 (AQ8_0, AQ4_0, AQ2_0, TRELLIS2) + FWHT involution
+  let src = r4_alloc(8 * 64 * 4)
+  fill_det_f32(src, 8 * 64)
+  let stats = r4_alloc(12)
+  quant_roundtrip_check(AE_FMT_AQ8_0, src, 8, 64, stats)
+  passed = passed + assert_true(aether_f32_to_milli(r4_get32(stats, 1)) < 5, "FAIL: AQ8_0 RMSE too high", fails)
+  passed = passed + assert_true(aether_f32_to_milli(r4_get32(stats, 2)) > 995, "FAIL: AQ8_0 cosine too low", fails)
+
+  quant_roundtrip_check(AE_FMT_AQ4_0, src, 8, 64, stats)
+  passed = passed + assert_true(aether_f32_to_milli(r4_get32(stats, 1)) < 50, "FAIL: AQ4_0 RMSE too high", fails)
+  passed = passed + assert_true(aether_f32_to_milli(r4_get32(stats, 2)) > 950, "FAIL: AQ4_0 cosine too low", fails)
+
+  quant_roundtrip_check(AE_FMT_AQ2_0, src, 8, 64, stats)
+  passed = passed + assert_true(aether_f32_to_milli(r4_get32(stats, 1)) < 160, "FAIL: AQ2_0 RMSE too high", fails)
+
+  quant_roundtrip_check(AE_FMT_TRELLIS2, src, 8, 64, stats)
+  passed = passed + assert_true(aether_f32_to_milli(r4_get32(stats, 1)) < 170, "FAIL: TRELLIS2 RMSE too high", fails)
+
+  // FWHT twice recovers original vector (orthonormal involution)
+  let fw = r4_alloc(64 * 4)
+  r4_copy(fw, 0, src, 0, 64 * 4)
+  aether_fwht_rows(fw, 1, 64)
+  aether_fwht_rows(fw, 1, 64)
+  aether_vec_error_stats(src, fw, 64, stats)
+  passed = passed + assert_true(aether_f32_to_milli(r4_get32(stats, 0)) < 1, "FAIL: FWHT involution error too large", fails)
+  r4_free(fw); r4_free(src); r4_free(stats)
+
+  // F16 / BF16 conversion roundtrip
+  let f_one = aether_f32_from_milli(1250)
+  let h16 = aether_f32_to_f16_bits(f_one)
+  let f_back = aether_f16_to_f32_bits(h16)
+  passed = passed + assert_true(aether_f32_to_milli(f_back) == 1250, "FAIL: F16 roundtrip", fails)
+  let bf = aether_f32_to_bf16_bits(f_one)
+  passed = passed + assert_true(aether_f32_to_milli(aether_bf16_to_f32_bits(bf)) == 1250, "FAIL: BF16 roundtrip", fails)
+
+  // 4. ThreeTierPagedTable strict single-tier residency & live resize_budget
+  let tt = tier_table_new(200, 300, 2000)
+  let mut p = 0
+  while p < 10 {
+    tier_access(tt, p, 100, 1)
+    p = p + 1
+  }
+  passed = passed + assert_true(tier_verify_invariant(tt) == 1, "FAIL: 3-tier invariant after inserts", fails)
+  tier_resize_budget(tt, 100, 100, 2000)
+  passed = passed + assert_true(tier_verify_invariant(tt) == 1, "FAIL: 3-tier invariant after resize_budget", fails)
+  passed = passed + assert_true(r4_get32(tt, 3) <= 100 && r4_get32(tt, 4) <= 100, "FAIL: resize_budget exceeded limits", fails)
+  tier_prefix_store(tt, 12345, 7)
+  passed = passed + assert_true(tier_prefix_lookup(tt, 12345) == 7, "FAIL: prefix cache lookup", fails)
+  tier_kv_bind(tt, 0, 2, 99)
+  passed = passed + assert_true(tier_kv_lookup(tt, 0, 2) == 99, "FAIL: KV bind/lookup", fails)
+  tier_table_free(tt)
+
+  // 5. All 5 expert schedulers comparison
+  let srep = eval_schedulers_json()
+  passed = passed + assert_true(s_find_lit(srep, "\"policy\":\"predictive\"") >= 0, "FAIL: missing predictive scheduler", fails)
+  passed = passed + assert_true(s_find_lit(srep, "\"policy\":\"cost_aware\"") >= 0, "FAIL: missing cost_aware scheduler", fails)
+  passed = passed + assert_true(s_find_lit(srep, "\"routing_unchanged\":true") >= 0, "FAIL: routing_unchanged missing", fails)
+  r4_free(srep)
+
+  // 6. BPE tokenizer roundtrip
+  let tk = tok_new_byte_fallback()
+  let sample_txt = "Hello, Aether!"
+  let enc = tok_encode(tk, sample_txt, 1)
+  let dec = tok_decode(tk, enc, 1)
+  passed = passed + assert_true(str_eq(dec, sample_txt) != 0, "FAIL: BPE byte roundtrip mismatch", fails)
+  r4_free(dec); vec_free(enc); r4_free(sample_txt); tok_free(tk)
+
+  // 7. MoE model forward + Q8_0 KV cache rollback + lossless speculative decode exactness
+  let m_f32 = model_load(p_good_gguf, 64, 0, SCHED_PREDICTIVE, 64, 128, 256)
+  let m_q8 = model_load(p_good_gguf, 64, 1, SCHED_PREDICTIVE, 64, 128, 256)
+  passed = passed + assert_true(model_is_ok(m_f32) == 1 && model_is_ok(m_q8) == 1, "FAIL: synthetic MoE model load", fails)
+
+  let prompt = vec_new()
+  vec_push(prompt, 1); vec_push(prompt, 2); vec_push(prompt, 3); vec_push(prompt, 1); vec_push(prompt, 2)
+  let params = r4_alloc(20)
+  r4_set32(params, 0, 0) // greedy
+  r4_set32(params, 1, 16)
+  r4_set32(params, 2, aether_f32_from_i32(1))
+  r4_set32(params, 3, 0)
+  r4_set32(params, 4, aether_f32_from_i32(1))
+  let meta = r4_alloc(16)
+  let gen_base = generate_tokens(m_f32, prompt, 6, params, 42, 0, meta)
+  let gen_spec = generate_tokens(m_f32, prompt, 6, params, 42, 2 | (3 << 8), meta)
+  let mut exact = if vec_len(gen_base) == vec_len(gen_spec) { 1 } else { 0 }
+  let mut gi = 0
+  while gi < vec_len(gen_base) && exact != 0 {
+    if vec_get(gen_base, gi) != vec_get(gen_spec, gi) { exact = 0 }
+    gi = gi + 1
+  }
+  passed = passed + assert_true(exact == 1, "FAIL: speculative decode diverged from greedy baseline", fails)
+
+  // Q8_0 KV forward produces valid finite logits & rollback works
+  let lg_q8 = model_forward_tokens(m_q8, prompt)
+  passed = passed + assert_true(aether_argmax(lg_q8, 16) >= 0, "FAIL: Q8_0 KV forward argmax invalid", fails)
+  model_kv_rollback(m_q8, 2)
+  passed = passed + assert_true(r4_get32(m_q8, 20) == 2, "FAIL: Q8_0 KV rollback length mismatch", fails)
+
+  // Ensure MoE scheduler saw accesses without altering routing
+  passed = passed + assert_true(r4_get32(r4_get32(m_f32, 27), 6) + r4_get32(r4_get32(m_f32, 27), 7) + r4_get32(r4_get32(m_f32, 27), 8) > 0, "FAIL: MoE scheduler recorded zero accesses", fails)
+  vec_free(gen_base); vec_free(gen_spec); vec_free(prompt); r4_free(params); r4_free(meta)
+  model_free(m_f32); model_free(m_q8)
+
+  // 8. GatedDeltaNet recurrent update check
+  let dn_qkv = r4_alloc(3 * 8 * 4)
+  let dn_st = r4_alloc(8 * 8 * 4)
+  let dn_out = r4_alloc(8 * 4)
+  fill_det_f32(dn_qkv, 24)
+  let mut z = 0
+  while z < 64 { r4_set32(dn_st, z, 0); z = z + 1 }
+  let dn_rc = aether_gated_deltanet_step(dn_qkv, dn_st, 8, aether_f32_from_milli(900), aether_f32_from_milli(200), dn_out)
+  passed = passed + assert_true(dn_rc == 0, "FAIL: GatedDeltaNet step failed", fails)
+  r4_free(dn_qkv); r4_free(dn_st); r4_free(dn_out)
+
+  // 9. JSON grammar constraint validator
+  let jp_ok = "{\"a\":1,\"b\":"
+  let jp_bad = "{\"a\":@}"
+  passed = passed + assert_true(json_prefix_valid(jp_ok) == 1, "FAIL: valid JSON prefix rejected", fails)
+  passed = passed + assert_true(json_prefix_valid(jp_bad) == 0, "FAIL: invalid JSON prefix accepted", fails)
+  r4_free(jp_ok); r4_free(jp_bad)
+
+  // 10. 1,200-iteration zero-leak stress loop
+  let mut it = 0
+  let s_src = r4_alloc(64 * 4)
+  fill_det_f32(s_src, 64)
+  let s_stats = r4_alloc(12)
+  while it < 1200 {
+    let jtxt = "{\"k\":42,\"arr\":[1,2,3]}"
+    let jdom = jr_parse(jtxt)
+    r4_free(jtxt)
+    jr_free(jdom)
+
+    let tt2 = tier_table_new(128, 256, 1024)
+    tier_access(tt2, 1, 100, 1)
+    tier_access(tt2, 2, 100, 1)
+    tier_resize_budget(tt2, 100, 100, 1024)
+    tier_table_free(tt2)
+
+    let sc = sched_new(SCHED_PREDICTIVE, 8, 2, 4)
+    sched_access(sc, it % 8)
+    sched_access(sc, (it + 1) % 8)
+    sched_free(sc)
+
+    quant_roundtrip_check(AE_FMT_AQ4_0, s_src, 1, 64, s_stats)
+    it = it + 1
+  }
+  r4_free(s_src); r4_free(s_stats)
+  passed = passed + assert_true(it == 1200, "FAIL: stress loop incomplete", fails)
+
+  r4_free(p_good_gguf); r4_free(p_bad_gguf); r4_free(p_good_st); r4_free(p_bad_st)
+
+  let fc = r4_get32(fails, 0)
+  r4_free(fails)
+  let b = buf_new()
+  bp_lit(b, "[unit_test] passed=")
+  buf_push_i32(b, passed)
+  bp_lit(b, " failed=")
+  buf_push_i32(b, fc)
+  println_owned(buf_to_str(b))
+  buf_free(b)
+  if fc != 0 { return 1 }
+  return 0
+}

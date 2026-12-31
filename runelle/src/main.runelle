@@ -1,0 +1,302 @@
+// Aether Runelle 1.1.0: CLI Entrypoint
+module main
+
+//@needs heap
+fn print_help() -> Int {
+  println_lit("Aether CLI 1.1.0 (Runelle native)")
+  println_lit("Usage:")
+  println_lit("  aether --help | -h | --version")
+  println_lit("  aether devices [--json]")
+  println_lit("  aether eval-schedulers [--json]")
+  println_lit("  aether inspect <model_file_or_dir> [--json]")
+  println_lit("  aether verify <model_file_or_dir> [--json]")
+  println_lit("  aether quantize --model <path> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|trellis2] [--json]")
+  println_lit("  aether forward --model <path> --tokens <csv> [--top-k 5] [--kv-quant none|aq8_0] [--scheduler predictive|lru|lfu|cost_aware|static] [--ctx 512] [--json]")
+  println_lit("  aether generate --model <path> [--prompt <text> | --tokens <csv>] [--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] [--repeat-penalty 1.0] [--seed 42] [--kv-quant none|aq8_0] [--scheduler ...] [--speculative] [--speculative-draft 4] [--json-mode] [--ctx 512] [--json]")
+  println_lit("  aether bench-kernels [--rows 256] [--cols 256] [--iters 40] [--json]")
+  println_lit("  aether serve [--model <path>] [--model-id <id>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--ctx 2048] [--vram-budget-mb 512] [--ram-budget-mb 2048] [--nvme-budget-mb 8192] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0] [--speculative] [--speculative-draft 4]")
+  return 0
+}
+
+//@needs heap
+fn cli_flag_val(argc: Int, name_lit: Int, def_s: Int) -> Int {
+  let mut i = 2
+  while i < argc - 1 {
+    let a = io_argv(i)
+    let matched = str_eq(a, name_lit)
+    r4_free(a)
+    if matched != 0 {
+      r4_free(name_lit)
+      return io_argv(i + 1)
+    }
+    i = i + 1
+  }
+  r4_free(name_lit)
+  return s_clone(def_s)
+}
+
+//@needs heap
+fn cli_flag_val_lit(argc: Int, name_lit: Int, def_lit: Int) -> Int {
+  let out = cli_flag_val(argc, name_lit, def_lit)
+  r4_free(def_lit)
+  return out
+}
+
+//@needs heap
+fn cli_flag_i32(argc: Int, name_lit: Int, def_val: Int) -> Int {
+  let s = cli_flag_val_lit(argc, name_lit, "")
+  if r4_len(s) == 0 { r4_free(s); return def_val }
+  let ok_b = r4_alloc(4)
+  let v = s_parse_i32_strict(s, ok_b)
+  let ok = r4_get32(ok_b, 0)
+  r4_free(ok_b)
+  r4_free(s)
+  if ok != 0 { return v }
+  return def_val
+}
+
+//@needs heap
+fn cli_flag_f32(argc: Int, name_lit: Int, def_bits: Int) -> Int {
+  let s = cli_flag_val_lit(argc, name_lit, "")
+  if r4_len(s) == 0 { r4_free(s); return def_bits }
+  let v = s_parse_f32_bits(s, def_bits)
+  r4_free(s)
+  return v
+}
+
+//@needs heap
+fn cli_has_flag(argc: Int, name_lit: Int) -> Int {
+  let mut i = 2
+  while i < argc {
+    let a = io_argv(i)
+    let matched = str_eq(a, name_lit)
+    r4_free(a)
+    if matched != 0 { r4_free(name_lit); return 1 }
+    i = i + 1
+  }
+  r4_free(name_lit)
+  return 0
+}
+
+//@needs heap
+fn cmd_inspect(path: Int, include_sha: Int) -> Int {
+  let resolved = resolve_model_file(path)
+  if resolved <= 0 {
+    eprintln_lit("error: model file not found")
+    return 1
+  }
+  let mut ok = 0
+  let mut out = 0
+  if s_ends_lit(resolved, ".safetensors") != 0 {
+    let sf = st_open(resolved)
+    ok = st_is_ok(sf)
+    out = st_inspect_json(sf, resolved, include_sha)
+    st_close(sf)
+  } else {
+    let gf = gguf_open(resolved)
+    ok = gguf_is_ok(gf)
+    out = gguf_inspect_json(gf, resolved, include_sha)
+    gguf_close(gf)
+  }
+  r4_free(resolved)
+  println_owned(out)
+  if ok != 0 { return 0 }
+  return 1
+}
+
+//@needs heap
+fn main() -> Int {
+  let argc = io_argc()
+  if argc < 2 {
+    print_help()
+    return 0
+  }
+  let cmd = io_argv(1)
+  if s_eq_lit(cmd, "--version") != 0 || s_eq_lit(cmd, "-V") != 0 {
+    r4_free(cmd)
+    println_lit("aether 1.1.0 (runelle)")
+    return 0
+  }
+  if s_eq_lit(cmd, "--help") != 0 || s_eq_lit(cmd, "-h") != 0 || s_eq_lit(cmd, "help") != 0 {
+    r4_free(cmd)
+    print_help()
+    return 0
+  }
+  if s_eq_lit(cmd, "devices") != 0 {
+    r4_free(cmd)
+    println_owned(aether_devices_json())
+    return 0
+  }
+  if s_eq_lit(cmd, "eval-schedulers") != 0 {
+    r4_free(cmd)
+    println_owned(eval_schedulers_json())
+    return 0
+  }
+  if s_eq_lit(cmd, "bench-kernels") != 0 {
+    r4_free(cmd)
+    let rows = cli_flag_i32(argc, "--rows", 256)
+    let cols = cli_flag_i32(argc, "--cols", 256)
+    let iters = cli_flag_i32(argc, "--iters", 40)
+    println_owned(aether_bench_matvec_json(rows, cols, iters))
+    return 0
+  }
+  if s_eq_lit(cmd, "inspect") != 0 {
+    r4_free(cmd)
+    if argc < 3 {
+      eprintln_lit("error: inspect requires <model_file_or_dir>")
+      return 1
+    }
+    let path = io_argv(2)
+    let rc = cmd_inspect(path, 0)
+    r4_free(path)
+    return rc
+  }
+  if s_eq_lit(cmd, "verify") != 0 {
+    r4_free(cmd)
+    if argc < 3 {
+      eprintln_lit("error: verify requires <model_file_or_dir>")
+      return 1
+    }
+    let path = io_argv(2)
+    let rc = cmd_inspect(path, 1)
+    r4_free(path)
+    return rc
+  }
+  if s_eq_lit(cmd, "quantize") != 0 {
+    r4_free(cmd)
+    let model_p = cli_flag_val_lit(argc, "--model", "")
+    let out_p = cli_flag_val_lit(argc, "--out", "")
+    let fmt = cli_flag_val_lit(argc, "--format", "aq4_0")
+    if r4_len(model_p) == 0 || r4_len(out_p) == 0 {
+      r4_free(model_p); r4_free(out_p); r4_free(fmt)
+      eprintln_lit("error: quantize requires --model <path> and --out <dir>")
+      return 1
+    }
+    let res = quantize_model_to_dir(model_p, out_p, fmt)
+    let ok = if s_find_lit(res, "\"ok\":true") >= 0 { 0 } else { 1 }
+    println_owned(res)
+    r4_free(model_p); r4_free(out_p); r4_free(fmt)
+    return ok
+  }
+  if s_eq_lit(cmd, "forward") != 0 {
+    r4_free(cmd)
+    let model_p = cli_flag_val_lit(argc, "--model", "")
+    let toks_s = cli_flag_val_lit(argc, "--tokens", "1")
+    let top_k = cli_flag_i32(argc, "--top-k", 5)
+    let ctx = cli_flag_i32(argc, "--ctx", 512)
+    let kv_s = cli_flag_val_lit(argc, "--kv-quant", "none")
+    let sch_s = cli_flag_val_lit(argc, "--scheduler", "predictive")
+    let kv_q = if s_eq_ci_lit(kv_s, "aq8_0") != 0 || s_eq_ci_lit(kv_s, "q8_0") != 0 { 1 } else { 0 }
+    let sch_p = sched_parse_policy(sch_s)
+    r4_free(kv_s); r4_free(sch_s)
+    if r4_len(model_p) == 0 {
+      r4_free(model_p); r4_free(toks_s)
+      eprintln_lit("error: forward requires --model <path>")
+      return 1
+    }
+    let m = model_load(model_p, ctx, kv_q, sch_p, 512, 2048, 8192)
+    r4_free(model_p)
+    if model_is_ok(m) == 0 {
+      eprintln_owned(s_clone(model_err_msg(m)))
+      model_free(m)
+      r4_free(toks_s)
+      return 1
+    }
+    let tv = s_parse_csv_ints(toks_s)
+    r4_free(toks_s)
+    if vec_len(tv) == 0 { vec_push(tv, 1) }
+    println_owned(model_forward_json(m, tv, top_k))
+    vec_free(tv)
+    model_free(m)
+    return 0
+  }
+  if s_eq_lit(cmd, "generate") != 0 {
+    r4_free(cmd)
+    let model_p = cli_flag_val_lit(argc, "--model", "")
+    let prompt_s = cli_flag_val_lit(argc, "--prompt", "")
+    let toks_s = cli_flag_val_lit(argc, "--tokens", "")
+    let max_tok = cli_flag_i32(argc, "--max-tokens", 32)
+    let temp_b = cli_flag_f32(argc, "--temp", 0)
+    let top_k = cli_flag_i32(argc, "--top-k", 40)
+    let top_p_b = cli_flag_f32(argc, "--top-p", aether_f32_from_milli(900))
+    let min_p_b = cli_flag_f32(argc, "--min-p", 0)
+    let rep_b = cli_flag_f32(argc, "--repeat-penalty", aether_f32_from_i32(1))
+    let seed = cli_flag_i32(argc, "--seed", 42)
+    let ctx = cli_flag_i32(argc, "--ctx", 512)
+    let json_mode = cli_has_flag(argc, "--json-mode")
+    let spec = cli_has_flag(argc, "--speculative")
+    let draft_k = cli_flag_i32(argc, "--speculative-draft", 4)
+    let kv_s = cli_flag_val_lit(argc, "--kv-quant", "none")
+    let sch_s = cli_flag_val_lit(argc, "--scheduler", "predictive")
+    let kv_q = if s_eq_ci_lit(kv_s, "aq8_0") != 0 || s_eq_ci_lit(kv_s, "q8_0") != 0 { 1 } else { 0 }
+    let sch_p = sched_parse_policy(sch_s)
+    r4_free(kv_s); r4_free(sch_s)
+    if r4_len(model_p) == 0 {
+      r4_free(model_p); r4_free(prompt_s); r4_free(toks_s)
+      eprintln_lit("error: generate requires --model <path>")
+      return 1
+    }
+    let m = model_load(model_p, ctx, kv_q, sch_p, 512, 2048, 8192)
+    r4_free(model_p)
+    if model_is_ok(m) == 0 {
+      eprintln_owned(s_clone(model_err_msg(m)))
+      model_free(m)
+      r4_free(prompt_s); r4_free(toks_s)
+      return 1
+    }
+    let prompt_ids = if r4_len(toks_s) > 0 { s_parse_csv_ints(toks_s) } else { tok_encode(r4_get32(m, 5), prompt_s, 1) }
+    r4_free(prompt_s); r4_free(toks_s)
+    if vec_len(prompt_ids) == 0 { vec_push(prompt_ids, 1) }
+    let params = r4_alloc(20)
+    r4_set32(params, 0, temp_b)
+    r4_set32(params, 1, top_k)
+    r4_set32(params, 2, top_p_b)
+    r4_set32(params, 3, min_p_b)
+    r4_set32(params, 4, rep_b)
+    let spec_cfg = (json_mode & 1) | ((spec & 1) << 1) | ((draft_k & 255) << 8)
+    println_owned(generate_json(m, prompt_ids, max_tok, params, seed, spec_cfg))
+    r4_free(params)
+    vec_free(prompt_ids)
+    model_free(m)
+    return 0
+  }
+  if s_eq_lit(cmd, "serve") != 0 {
+    r4_free(cmd)
+    let model_p = cli_flag_val_lit(argc, "--model", "")
+    let model_id = cli_flag_val_lit(argc, "--model-id", "aether-local")
+    let host = cli_flag_val_lit(argc, "--host", "127.0.0.1")
+    let port = cli_flag_i32(argc, "--port", 8080)
+    let api_key = cli_flag_val_lit(argc, "--api-key", "")
+    let ctx = cli_flag_i32(argc, "--ctx", 2048)
+    let vmb = cli_flag_i32(argc, "--vram-budget-mb", 512)
+    let rmb = cli_flag_i32(argc, "--ram-budget-mb", 2048)
+    let nmb = cli_flag_i32(argc, "--nvme-budget-mb", 8192)
+    let spec = cli_has_flag(argc, "--speculative")
+    let draft_k = cli_flag_i32(argc, "--speculative-draft", 4)
+    let kv_s = cli_flag_val_lit(argc, "--kv-quant", "none")
+    let sch_s = cli_flag_val_lit(argc, "--scheduler", "predictive")
+    let kv_q = if s_eq_ci_lit(kv_s, "aq8_0") != 0 || s_eq_ci_lit(kv_s, "q8_0") != 0 { 1 } else { 0 }
+    let sch_p = sched_parse_policy(sch_s)
+    r4_free(kv_s); r4_free(sch_s)
+
+    let mut m = 0
+    if r4_len(model_p) > 0 {
+      m = model_load(model_p, ctx, kv_q, sch_p, vmb, rmb, nmb)
+      if model_is_ok(m) == 0 {
+        eprintln_owned(s_clone(model_err_msg(m)))
+        model_free(m)
+        r4_free(model_p); r4_free(model_id); r4_free(host); r4_free(api_key)
+        return 1
+      }
+    }
+    r4_free(model_p)
+    let rc = server_run(m, model_id, host, port, api_key, spec, draft_k)
+    if m > 0 { model_free(m) }
+    r4_free(model_id); r4_free(host); r4_free(api_key)
+    return rc
+  }
+
+  r4_free(cmd)
+  eprintln_lit("error: unknown command (run with --help)")
+  return 1
+}

@@ -1,0 +1,325 @@
+// Aether Runelle 1.1.0: Three-Tier Paged Memory Table (VRAM / Host RAM / NVMe)
+// Enforces strict single-tier residency invariant and live budget resizing.
+module memory_tiers
+
+export const TIER_NONE: Int = -1
+export const TIER_VRAM: Int = 0
+export const TIER_RAM: Int = 1
+export const TIER_NVME: Int = 2
+
+// ThreeTierPagedTable layout (64 bytes = 16 i32 words):
+//   [0]=vram_budget, [1]=ram_budget, [2]=nvme_budget
+//   [3]=vram_used,   [4]=ram_used,   [5]=nvme_used
+//   [6]=tick (monotonic access counter)
+//   [7]=evictions,   [8]=promotions, [9]=prefix_hits, [10]=prefix_misses
+//   [11]=pages_v (vec of page descriptors, 24 bytes each)
+//   [12]=page_idx_map (map: page_id -> index in pages_v)
+//   [13]=prefix_map (map: prefix_hash -> kv_page_id)
+//   [14]=kv_pos_map (map: packed (layer<<16)|page_no -> page_id)
+//   [15]=0
+// Page descriptor (24 bytes = 6 i32 words):
+//   [0]=page_id, [1]=bytes, [2]=tier, [3]=last_tick, [4]=freq, [5]=pinned
+
+//@needs heap
+export fn tier_table_new(vram_b: Int, ram_b: Int, nvme_b: Int) -> Int {
+  let t = r4_alloc(64)
+  r4_set32(t, 0, if vram_b < 0 { 0 } else { vram_b })
+  r4_set32(t, 1, if ram_b < 0 { 0 } else { ram_b })
+  r4_set32(t, 2, if nvme_b < 0 { 0 } else { nvme_b })
+  r4_set32(t, 3, 0)
+  r4_set32(t, 4, 0)
+  r4_set32(t, 5, 0)
+  r4_set32(t, 6, 1)
+  r4_set32(t, 7, 0)
+  r4_set32(t, 8, 0)
+  r4_set32(t, 9, 0)
+  r4_set32(t, 10, 0)
+  r4_set32(t, 11, vec_new())
+  r4_set32(t, 12, map_new())
+  r4_set32(t, 13, map_new())
+  r4_set32(t, 14, map_new())
+  r4_set32(t, 15, 0)
+  return t
+}
+
+//@needs heap
+export fn tier_table_free(t: Int) -> Int {
+  if t <= 0 { return 0 }
+  let pv = r4_get32(t, 11)
+  let n = vec_len(pv)
+  let mut i = 0
+  while i < n {
+    let p = vec_get(pv, i)
+    if p > 0 { r4_free(p) }
+    i = i + 1
+  }
+  vec_free(pv)
+  map_free(r4_get32(t, 12))
+  map_free(r4_get32(t, 13))
+  map_free(r4_get32(t, 14))
+  r4_free(t)
+  return 0
+}
+
+//@needs heap
+fn tt_find_page(t: Int, page_id: Int) -> Int {
+  let idx = map_get_or(r4_get32(t, 12), page_id, -1)
+  if idx < 0 { return 0 }
+  return vec_get(r4_get32(t, 11), idx)
+}
+
+//@needs heap
+export fn tier_get_residency(t: Int, page_id: Int) -> Int {
+  let p = tt_find_page(t, page_id)
+  if p <= 0 { return TIER_NONE }
+  return r4_get32(p, 2)
+}
+
+//@needs heap
+fn tt_used_add(t: Int, tier: Int, delta: Int) -> Int {
+  if tier >= 0 && tier <= 2 {
+    r4_set32(t, 3 + tier, r4_get32(t, 3 + tier) + delta)
+  }
+  return 0
+}
+
+// Find victim page in tier with lowest last_tick (non-pinned, excluding exclude_id)
+//@needs heap
+fn tt_pick_victim(t: Int, tier: Int, exclude_id: Int) -> Int {
+  let pv = r4_get32(t, 11)
+  let n = vec_len(pv)
+  let mut best = 0
+  let mut best_tick = 2147483647
+  let mut i = 0
+  while i < n {
+    let p = vec_get(pv, i)
+    if r4_get32(p, 2) == tier && r4_get32(p, 0) != exclude_id && r4_get32(p, 5) == 0 {
+      let tk = r4_get32(p, 3)
+      if tk < best_tick {
+        best_tick = tk
+        best = p
+      }
+    }
+    i = i + 1
+  }
+  return best
+}
+
+// Evict a single page down to the next lower tier (VRAM->RAM->NVMe)
+//@needs heap
+fn tt_demote_one(t: Int, p: Int) -> Int {
+  let cur = r4_get32(p, 2)
+  let bytes = r4_get32(p, 1)
+  let pid = r4_get32(p, 0)
+  if cur == TIER_VRAM {
+    while r4_get32(t, 4) + bytes > r4_get32(t, 1) {
+      let vic = tt_pick_victim(t, TIER_RAM, pid)
+      if vic <= 0 { break }
+      let vb = r4_get32(vic, 1)
+      tt_used_add(t, TIER_RAM, -vb)
+      tt_used_add(t, TIER_NVME, vb)
+      r4_set32(vic, 2, TIER_NVME)
+      r4_set32(t, 7, r4_get32(t, 7) + 1)
+    }
+    tt_used_add(t, TIER_VRAM, -bytes)
+    tt_used_add(t, TIER_RAM, bytes)
+    r4_set32(p, 2, TIER_RAM)
+    r4_set32(t, 7, r4_get32(t, 7) + 1)
+    return 1
+  } else if cur == TIER_RAM {
+    tt_used_add(t, TIER_RAM, -bytes)
+    tt_used_add(t, TIER_NVME, bytes)
+    r4_set32(p, 2, TIER_NVME)
+    r4_set32(t, 7, r4_get32(t, 7) + 1)
+    return 1
+  }
+  return 0
+}
+
+// Enforce budget bounds on VRAM and RAM (strict single-tier residency)
+//@needs heap
+fn tt_enforce_budgets(t: Int, exclude_id: Int) -> Int {
+  while r4_get32(t, 3) > r4_get32(t, 0) {
+    let vic = tt_pick_victim(t, TIER_VRAM, exclude_id)
+    if vic <= 0 { break }
+    tt_demote_one(t, vic)
+  }
+  while r4_get32(t, 4) > r4_get32(t, 1) {
+    let vic = tt_pick_victim(t, TIER_RAM, exclude_id)
+    if vic <= 0 { break }
+    tt_demote_one(t, vic)
+  }
+  return 0
+}
+
+// Register or touch a page, optionally promoting to VRAM (if space/evict allows).
+// Returns the tier the page was found in BEFORE promotion (or TIER_NONE on first insert).
+//@needs heap
+export fn tier_access(t: Int, page_id: Int, bytes: Int, promote_vram: Int) -> Int {
+  let tick = r4_get32(t, 6) + 1
+  r4_set32(t, 6, tick)
+  let mut p = tt_find_page(t, page_id)
+  if p <= 0 {
+    p = r4_alloc(24)
+    r4_set32(p, 0, page_id)
+    r4_set32(p, 1, bytes)
+    r4_set32(p, 2, TIER_NVME)
+    r4_set32(p, 3, tick)
+    r4_set32(p, 4, 1)
+    r4_set32(p, 5, 0)
+    let pv = r4_get32(t, 11)
+    let idx = vec_len(pv)
+    vec_push(pv, p)
+    map_put(r4_get32(t, 12), page_id, idx)
+    tt_used_add(t, TIER_NVME, bytes)
+    if promote_vram != 0 && bytes <= r4_get32(t, 0) {
+      while r4_get32(t, 3) + bytes > r4_get32(t, 0) {
+        let vic = tt_pick_victim(t, TIER_VRAM, page_id)
+        if vic <= 0 { break }
+        tt_demote_one(t, vic)
+      }
+      if r4_get32(t, 3) + bytes <= r4_get32(t, 0) {
+        tt_used_add(t, TIER_NVME, -bytes)
+        tt_used_add(t, TIER_VRAM, bytes)
+        r4_set32(p, 2, TIER_VRAM)
+        r4_set32(t, 8, r4_get32(t, 8) + 1)
+      }
+    }
+    return TIER_NONE
+  }
+  let prev_tier = r4_get32(p, 2)
+  r4_set32(p, 3, tick)
+  r4_set32(p, 4, r4_get32(p, 4) + 1)
+  if promote_vram != 0 && prev_tier != TIER_VRAM && bytes <= r4_get32(t, 0) {
+    while r4_get32(t, 3) + bytes > r4_get32(t, 0) {
+      let vic = tt_pick_victim(t, TIER_VRAM, page_id)
+      if vic <= 0 { break }
+      tt_demote_one(t, vic)
+    }
+    if r4_get32(t, 3) + bytes <= r4_get32(t, 0) {
+      tt_used_add(t, prev_tier, -bytes)
+      tt_used_add(t, TIER_VRAM, bytes)
+      r4_set32(p, 2, TIER_VRAM)
+      r4_set32(t, 8, r4_get32(t, 8) + 1)
+    }
+  }
+  return prev_tier
+}
+
+// Live budget resize — immediately demotes pages so every tier respects its new limit
+//@needs heap
+export fn tier_resize_budget(t: Int, new_vram: Int, new_ram: Int, new_nvme: Int) -> Int {
+  if t <= 0 { return -1 }
+  r4_set32(t, 0, if new_vram < 0 { 0 } else { new_vram })
+  r4_set32(t, 1, if new_ram < 0 { 0 } else { new_ram })
+  r4_set32(t, 2, if new_nvme < 0 { 0 } else { new_nvme })
+  tt_enforce_budgets(t, -1)
+  return 0
+}
+
+// Prefix cache: overflow-safe hash of token id slice
+//@needs heap
+export fn tier_prefix_hash(tokens_v: Int, count: Int) -> Int {
+  let mut h = 5381
+  let n = u_min(count, vec_len(tokens_v))
+  let mut i = 0
+  while i < n {
+    let t = vec_get(tokens_v, i) & 65535
+    h = (((h * 33) ^ t) & 2147483647) % 1000003
+    i = i + 1
+  }
+  return h & 2147483647
+}
+
+//@needs heap
+export fn tier_prefix_lookup(t: Int, hash_key: Int) -> Int {
+  let val = map_get_or(r4_get32(t, 13), hash_key, -1)
+  if val >= 0 {
+    r4_set32(t, 9, r4_get32(t, 9) + 1)
+  } else {
+    r4_set32(t, 10, r4_get32(t, 10) + 1)
+  }
+  return val
+}
+
+//@needs heap
+export fn tier_prefix_store(t: Int, hash_key: Int, kv_page_id: Int) -> Int {
+  map_put(r4_get32(t, 13), hash_key, kv_page_id)
+  return 0
+}
+
+//@needs heap
+export fn tier_kv_bind(t: Int, layer: Int, page_no: Int, page_id: Int) -> Int {
+  let key = ((layer & 32767) << 16) | (page_no & 65535)
+  map_put(r4_get32(t, 14), key, page_id)
+  return 0
+}
+
+//@needs heap
+export fn tier_kv_lookup(t: Int, layer: Int, page_no: Int) -> Int {
+  let key = ((layer & 32767) << 16) | (page_no & 65535)
+  return map_get_or(r4_get32(t, 14), key, -1)
+}
+
+// Verify strict single-tier residency invariant and budget compliance
+//@needs heap
+export fn tier_verify_invariant(t: Int) -> Int {
+  if t <= 0 { return 0 }
+  let pv = r4_get32(t, 11)
+  let n = vec_len(pv)
+  let mut u0 = 0
+  let mut u1 = 0
+  let mut u2 = 0
+  let seen = map_new()
+  let mut i = 0
+  while i < n {
+    let p = vec_get(pv, i)
+    let pid = r4_get32(p, 0)
+    let b = r4_get32(p, 1)
+    let tr = r4_get32(p, 2)
+    if map_has(seen, pid) != 0 { map_free(seen); return 0 }
+    map_put(seen, pid, 1)
+    if tr == TIER_VRAM { u0 = u0 + b }
+    else if tr == TIER_RAM { u1 = u1 + b }
+    else if tr == TIER_NVME { u2 = u2 + b }
+    else { map_free(seen); return 0 }
+    i = i + 1
+  }
+  map_free(seen)
+  if u0 != r4_get32(t, 3) || u1 != r4_get32(t, 4) || u2 != r4_get32(t, 5) { return 0 }
+  if u0 > r4_get32(t, 0) || u1 > r4_get32(t, 1) { return 0 }
+  return 1
+}
+
+//@needs heap
+export fn tier_stats_json(t: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"vram_budget\":")
+  buf_push_i32(b, r4_get32(t, 0))
+  bp_lit(b, ",\"vram_used\":")
+  buf_push_i32(b, r4_get32(t, 3))
+  bp_lit(b, ",\"ram_budget\":")
+  buf_push_i32(b, r4_get32(t, 1))
+  bp_lit(b, ",\"ram_used\":")
+  buf_push_i32(b, r4_get32(t, 4))
+  bp_lit(b, ",\"nvme_budget\":")
+  buf_push_i32(b, r4_get32(t, 2))
+  bp_lit(b, ",\"nvme_used\":")
+  buf_push_i32(b, r4_get32(t, 5))
+  bp_lit(b, ",\"pages\":")
+  buf_push_i32(b, vec_len(r4_get32(t, 11)))
+  bp_lit(b, ",\"evictions\":")
+  buf_push_i32(b, r4_get32(t, 7))
+  bp_lit(b, ",\"promotions\":")
+  buf_push_i32(b, r4_get32(t, 8))
+  bp_lit(b, ",\"prefix_hits\":")
+  buf_push_i32(b, r4_get32(t, 9))
+  bp_lit(b, ",\"prefix_misses\":")
+  buf_push_i32(b, r4_get32(t, 10))
+  bp_lit(b, ",\"invariant_ok\":")
+  if tier_verify_invariant(t) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  buf_push_byte(b, 125)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

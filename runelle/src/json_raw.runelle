@@ -1,0 +1,504 @@
+// Aether Runelle 1.1.0: Strict RFC 8259 JSON Parser, DOM & Serializer (depth <= 64)
+module json_raw
+
+export const JR_ERR: Int = 0
+export const JR_NULL: Int = 1
+export const JR_BOOL: Int = 2
+export const JR_NUM: Int = 3
+export const JR_STR: Int = 4
+export const JR_ARR: Int = 5
+export const JR_OBJ: Int = 6
+
+const JR_MAX_DEPTH: Int = 64
+
+// Node layout (16 bytes = 4 i32 words):
+//   JR_ERR=0:  [1]=pos, [2]=msg_h
+//   JR_NULL=1: empty
+//   JR_BOOL=2: [1]=0|1
+//   JR_NUM=3:  [1]=raw_str_h, [2]=i32_val, [3]=is_exact_i32
+//   JR_STR=4:  [1]=str_h
+//   JR_ARR=5:  [1]=vec of child node handles
+//   JR_OBJ=6:  [1]=vec of key str handles, [2]=vec of val node handles
+
+//@needs heap
+fn jr_node(kind: Int, d1: Int, d2: Int, d3: Int) -> Int {
+  let v = r4_alloc(16)
+  r4_set32(v, 0, kind)
+  r4_set32(v, 1, d1)
+  r4_set32(v, 2, d2)
+  r4_set32(v, 3, d3)
+  return v
+}
+
+//@needs heap
+fn jr_err(pos: Int, msg_lit: Int) -> Int {
+  return jr_node(JR_ERR, pos, msg_lit, 0)
+}
+
+//@needs heap
+fn jr_kind(v: Int) -> Int {
+  if v <= 0 { return JR_ERR }
+  return r4_get32(v, 0)
+}
+
+//@needs heap
+fn jr_is_err(v: Int) -> Int {
+  if v <= 0 { return 1 }
+  if r4_get32(v, 0) == JR_ERR { return 1 }
+  return 0
+}
+
+//@needs heap
+fn jr_null() -> Int { return jr_node(JR_NULL, 0, 0, 0) }
+
+//@needs heap
+fn jr_bool(b: Int) -> Int { return jr_node(JR_BOOL, if b != 0 { 1 } else { 0 }, 0, 0) }
+
+//@needs heap
+fn jr_int(n: Int) -> Int { return jr_node(JR_NUM, str_from_i32(n), n, 1) }
+
+//@needs heap
+fn jr_str_owned(s: Int) -> Int { return jr_node(JR_STR, s, 0, 0) }
+
+//@needs heap
+fn jr_arr() -> Int { return jr_node(JR_ARR, vec_new(), 0, 0) }
+
+//@needs heap
+fn jr_obj() -> Int { return jr_node(JR_OBJ, vec_new(), vec_new(), 0) }
+
+//@needs heap
+fn jr_free(v: Int) -> Int {
+  if v <= 0 { return 0 }
+  let k = r4_get32(v, 0)
+  if k == JR_ERR {
+    let m = r4_get32(v, 2)
+    if m > 0 { r4_free(m) }
+  } else if k == JR_NUM || k == JR_STR {
+    let s = r4_get32(v, 1)
+    if s > 0 { r4_free(s) }
+  } else if k == JR_ARR {
+    let arr = r4_get32(v, 1)
+    let n = vec_len(arr)
+    let mut i = 0
+    while i < n {
+      jr_free(vec_get(arr, i))
+      i = i + 1
+    }
+    vec_free(arr)
+  } else if k == JR_OBJ {
+    let keys = r4_get32(v, 1)
+    let vals = r4_get32(v, 2)
+    let n = vec_len(keys)
+    let mut i = 0
+    while i < n {
+      let ks = vec_get(keys, i)
+      if ks > 0 { r4_free(ks) }
+      jr_free(vec_get(vals, i))
+      i = i + 1
+    }
+    vec_free(keys)
+    vec_free(vals)
+  }
+  r4_free(v)
+  return 0
+}
+
+//@needs heap
+fn jr_arr_len(arr: Int) -> Int {
+  if arr <= 0 || r4_get32(arr, 0) != JR_ARR { return 0 }
+  return vec_len(r4_get32(arr, 1))
+}
+
+//@needs heap
+fn jr_arr_get(arr: Int, idx: Int) -> Int {
+  if arr <= 0 || r4_get32(arr, 0) != JR_ARR { return 0 }
+  let v = r4_get32(arr, 1)
+  if idx < 0 || idx >= vec_len(v) { return 0 }
+  return vec_get(v, idx)
+}
+
+//@needs heap
+fn jr_obj_len(obj: Int) -> Int {
+  if obj <= 0 || r4_get32(obj, 0) != JR_OBJ { return 0 }
+  return vec_len(r4_get32(obj, 1))
+}
+
+//@needs heap
+fn jr_obj_key_at(obj: Int, idx: Int) -> Int {
+  if obj <= 0 || r4_get32(obj, 0) != JR_OBJ { return 0 }
+  return vec_get(r4_get32(obj, 1), idx)
+}
+
+//@needs heap
+fn jr_obj_val_at(obj: Int, idx: Int) -> Int {
+  if obj <= 0 || r4_get32(obj, 0) != JR_OBJ { return 0 }
+  return vec_get(r4_get32(obj, 2), idx)
+}
+
+//@needs heap
+fn jr_obj_get(obj: Int, key: Int) -> Int {
+  if obj <= 0 || r4_get32(obj, 0) != JR_OBJ || key <= 0 { return 0 }
+  let keys = r4_get32(obj, 1)
+  let vals = r4_get32(obj, 2)
+  let n = vec_len(keys)
+  let mut i = n - 1
+  while i >= 0 {
+    if str_eq(vec_get(keys, i), key) != 0 { return vec_get(vals, i) }
+    i = i - 1
+  }
+  return 0
+}
+
+//@needs heap
+fn jr_obj_get_lit(obj: Int, key_lit: Int) -> Int {
+  let v = jr_obj_get(obj, key_lit)
+  r4_free(key_lit)
+  return v
+}
+
+//@needs heap
+fn jr_as_str_ref(v: Int) -> Int {
+  if v <= 0 || r4_get32(v, 0) != JR_STR { return 0 }
+  return r4_get32(v, 1)
+}
+
+//@needs heap
+fn jr_as_i32(v: Int, def_val: Int) -> Int {
+  if v <= 0 || r4_get32(v, 0) != JR_NUM { return def_val }
+  if r4_get32(v, 3) != 0 { return r4_get32(v, 2) }
+  let ok_b = r4_alloc(4)
+  let iv = s_parse_i32_strict(r4_get32(v, 1), ok_b)
+  let ok = r4_get32(ok_b, 0)
+  r4_free(ok_b)
+  if ok != 0 { return iv }
+  return def_val
+}
+
+//@needs heap
+fn jr_as_f32_bits(v: Int, def_bits: Int) -> Int {
+  if v <= 0 || r4_get32(v, 0) != JR_NUM { return def_bits }
+  return s_parse_f32_bits(r4_get32(v, 1), def_bits)
+}
+
+//@needs heap
+fn jr_as_bool(v: Int, def_val: Int) -> Int {
+  if v <= 0 || r4_get32(v, 0) != JR_BOOL { return def_val }
+  return r4_get32(v, 1)
+}
+
+// --- Parser State (16 bytes: [0]=src_h, [1]=len, [2]=pos, [3]=0) ---
+
+//@needs heap
+fn jrp_skip_ws(ps: Int) -> Int {
+  let src = r4_get32(ps, 0)
+  let n = r4_get32(ps, 1)
+  let mut p = r4_get32(ps, 2)
+  while p < n && s_is_ws(r4_get8(src, p)) != 0 { p = p + 1 }
+  r4_set32(ps, 2, p)
+  return p
+}
+
+//@needs heap
+fn jrp_parse_hex4(src: Int, n: Int, pos: Int) -> Int {
+  if pos + 4 > n { return -1 }
+  let mut acc = 0
+  let mut i = 0
+  while i < 4 {
+    let hv = u_hex_val(r4_get8(src, pos + i))
+    if hv < 0 { return -1 }
+    acc = (acc << 4) | hv
+    i = i + 1
+  }
+  return acc
+}
+
+//@needs heap
+fn jrp_push_utf8(b: Int, cp: Int) -> Int {
+  if cp < 128 {
+    buf_push_byte(b, cp)
+  } else if cp < 2048 {
+    buf_push_byte(b, 192 | (cp >> 6))
+    buf_push_byte(b, 128 | (cp & 63))
+  } else if cp < 65536 {
+    buf_push_byte(b, 224 | (cp >> 12))
+    buf_push_byte(b, 128 | ((cp >> 6) & 63))
+    buf_push_byte(b, 128 | (cp & 63))
+  } else {
+    buf_push_byte(b, 240 | (cp >> 18))
+    buf_push_byte(b, 128 | ((cp >> 12) & 63))
+    buf_push_byte(b, 128 | ((cp >> 6) & 63))
+    buf_push_byte(b, 128 | (cp & 63))
+  }
+  return buf_len(b)
+}
+
+//@needs heap
+fn jrp_parse_string_raw(ps: Int) -> Int {
+  let src = r4_get32(ps, 0)
+  let n = r4_get32(ps, 1)
+  let mut p = r4_get32(ps, 2)
+  if p >= n || r4_get8(src, p) != 34 { return -1 }
+  p = p + 1
+  let b = buf_new()
+  while p < n {
+    let c = r4_get8(src, p) & 255
+    if c == 34 {
+      r4_set32(ps, 2, p + 1)
+      let s = buf_to_str(b)
+      buf_free(b)
+      return s
+    }
+    if c < 32 {
+      buf_free(b)
+      return -1
+    }
+    if c == 92 {
+      p = p + 1
+      if p >= n { buf_free(b); return -1 }
+      let e = r4_get8(src, p) & 255
+      if e == 34 { buf_push_byte(b, 34) }
+      else if e == 92 { buf_push_byte(b, 92) }
+      else if e == 47 { buf_push_byte(b, 47) }
+      else if e == 98 { buf_push_byte(b, 8) }
+      else if e == 102 { buf_push_byte(b, 12) }
+      else if e == 110 { buf_push_byte(b, 10) }
+      else if e == 114 { buf_push_byte(b, 13) }
+      else if e == 116 { buf_push_byte(b, 9) }
+      else if e == 117 {
+        let h1 = jrp_parse_hex4(src, n, p + 1)
+        if h1 < 0 { buf_free(b); return -1 }
+        p = p + 4
+        if h1 >= 55296 && h1 <= 56319 {
+          if p + 6 < n && r4_get8(src, p + 1) == 92 && r4_get8(src, p + 2) == 117 {
+            let h2 = jrp_parse_hex4(src, n, p + 3)
+            if h2 >= 56320 && h2 <= 57343 {
+              let cp = 65536 + ((h1 - 55296) << 10) + (h2 - 56320)
+              jrp_push_utf8(b, cp)
+              p = p + 6
+            } else {
+              jrp_push_utf8(b, 65533)
+            }
+          } else {
+            jrp_push_utf8(b, 65533)
+          }
+        } else {
+          jrp_push_utf8(b, h1)
+        }
+      } else {
+        buf_free(b)
+        return -1
+      }
+      p = p + 1
+    } else {
+      buf_push_byte(b, c)
+      p = p + 1
+    }
+  }
+  buf_free(b)
+  return -1
+}
+
+//@needs heap
+fn jrp_match_lit(ps: Int, lit: Int) -> Int {
+  let src = r4_get32(ps, 0)
+  let n = r4_get32(ps, 1)
+  let p = r4_get32(ps, 2)
+  let ll = r4_len(lit)
+  let mut ok = 1
+  if p + ll > n {
+    ok = 0
+  } else {
+    let mut i = 0
+    while i < ll {
+      if r4_get8(src, p + i) != r4_get8(lit, i) { ok = 0; break }
+      i = i + 1
+    }
+  }
+  r4_free(lit)
+  if ok != 0 { r4_set32(ps, 2, p + ll) }
+  return ok
+}
+
+//@needs heap
+fn jrp_parse_number(ps: Int) -> Int {
+  let src = r4_get32(ps, 0)
+  let n = r4_get32(ps, 1)
+  let start = r4_get32(ps, 2)
+  let mut p = start
+  let mut is_int = 1
+  if p < n && r4_get8(src, p) == 45 { p = p + 1 }
+  if p >= n { return jr_err(start, "invalid number") }
+  let d0 = r4_get8(src, p)
+  if d0 == 48 {
+    p = p + 1
+  } else if d0 >= 49 && d0 <= 57 {
+    p = p + 1
+    while p < n && r4_get8(src, p) >= 48 && r4_get8(src, p) <= 57 { p = p + 1 }
+  } else {
+    return jr_err(start, "invalid number")
+  }
+  if p < n && r4_get8(src, p) == 46 {
+    is_int = 0
+    p = p + 1
+    if p >= n || r4_get8(src, p) < 48 || r4_get8(src, p) > 57 {
+      return jr_err(p, "invalid fraction")
+    }
+    while p < n && r4_get8(src, p) >= 48 && r4_get8(src, p) <= 57 { p = p + 1 }
+  }
+  if p < n && (r4_get8(src, p) == 101 || r4_get8(src, p) == 69) {
+    is_int = 0
+    p = p + 1
+    if p < n && (r4_get8(src, p) == 43 || r4_get8(src, p) == 45) { p = p + 1 }
+    if p >= n || r4_get8(src, p) < 48 || r4_get8(src, p) > 57 {
+      return jr_err(p, "invalid exponent")
+    }
+    while p < n && r4_get8(src, p) >= 48 && r4_get8(src, p) <= 57 { p = p + 1 }
+  }
+  r4_set32(ps, 2, p)
+  let raw = str_slice(src, start, p)
+  let mut iv = 0
+  let mut exact = 0
+  if is_int != 0 {
+    let ok_b = r4_alloc(4)
+    iv = s_parse_i32_strict(raw, ok_b)
+    exact = r4_get32(ok_b, 0)
+    r4_free(ok_b)
+  }
+  return jr_node(JR_NUM, raw, iv, exact)
+}
+
+//@needs heap
+fn jrp_parse_value(ps: Int, depth: Int) -> Int {
+  if depth > JR_MAX_DEPTH {
+    return jr_err(r4_get32(ps, 2), "json max depth exceeded")
+  }
+  let p = jrp_skip_ws(ps)
+  let src = r4_get32(ps, 0)
+  let n = r4_get32(ps, 1)
+  if p >= n { return jr_err(p, "unexpected eof") }
+  let c = r4_get8(src, p) & 255
+  if c == 34 {
+    let s = jrp_parse_string_raw(ps)
+    if s < 0 { return jr_err(p, "invalid string") }
+    return jr_str_owned(s)
+  }
+  if c == 123 {
+    r4_set32(ps, 2, p + 1)
+    let obj = jr_obj()
+    let keys = r4_get32(obj, 1)
+    let vals = r4_get32(obj, 2)
+    let mut cur = jrp_skip_ws(ps)
+    if cur < n && r4_get8(src, cur) == 125 {
+      r4_set32(ps, 2, cur + 1)
+      return obj
+    }
+    while 1 == 1 {
+      cur = jrp_skip_ws(ps)
+      let ks = jrp_parse_string_raw(ps)
+      if ks < 0 { jr_free(obj); return jr_err(cur, "expected object key") }
+      cur = jrp_skip_ws(ps)
+      if cur >= n || r4_get8(src, cur) != 58 {
+        r4_free(ks)
+        jr_free(obj)
+        return jr_err(cur, "expected colon")
+      }
+      r4_set32(ps, 2, cur + 1)
+      let val = jrp_parse_value(ps, depth + 1)
+      if jr_is_err(val) != 0 {
+        r4_free(ks)
+        jr_free(obj)
+        return val
+      }
+      vec_push(keys, ks)
+      vec_push(vals, val)
+      cur = jrp_skip_ws(ps)
+      if cur >= n { jr_free(obj); return jr_err(cur, "unterminated object") }
+      let sep = r4_get8(src, cur)
+      if sep == 125 {
+        r4_set32(ps, 2, cur + 1)
+        return obj
+      }
+      if sep != 44 {
+        jr_free(obj)
+        return jr_err(cur, "expected comma or brace")
+      }
+      r4_set32(ps, 2, cur + 1)
+    }
+  }
+  if c == 91 {
+    r4_set32(ps, 2, p + 1)
+    let arr = jr_arr()
+    let items = r4_get32(arr, 1)
+    let mut cur = jrp_skip_ws(ps)
+    if cur < n && r4_get8(src, cur) == 93 {
+      r4_set32(ps, 2, cur + 1)
+      return arr
+    }
+    while 1 == 1 {
+      let elem = jrp_parse_value(ps, depth + 1)
+      if jr_is_err(elem) != 0 {
+        jr_free(arr)
+        return elem
+      }
+      vec_push(items, elem)
+      cur = jrp_skip_ws(ps)
+      if cur >= n { jr_free(arr); return jr_err(cur, "unterminated array") }
+      let sep = r4_get8(src, cur)
+      if sep == 93 {
+        r4_set32(ps, 2, cur + 1)
+        return arr
+      }
+      if sep != 44 {
+        jr_free(arr)
+        return jr_err(cur, "expected comma or bracket")
+      }
+      r4_set32(ps, 2, cur + 1)
+    }
+  }
+  if c == 116 {
+    if jrp_match_lit(ps, "true") != 0 { return jr_bool(1) }
+    return jr_err(p, "invalid literal")
+  }
+  if c == 102 {
+    if jrp_match_lit(ps, "false") != 0 { return jr_bool(0) }
+    return jr_err(p, "invalid literal")
+  }
+  if c == 110 {
+    if jrp_match_lit(ps, "null") != 0 { return jr_null() }
+    return jr_err(p, "invalid literal")
+  }
+  if c == 45 || (c >= 48 && c <= 57) {
+    return jrp_parse_number(ps)
+  }
+  return jr_err(p, "unexpected token")
+}
+
+//@needs heap
+export fn jr_parse(src: Int) -> Int {
+  if src <= 0 { return jr_err(0, "null json input") }
+  let ps = r4_alloc(16)
+  r4_set32(ps, 0, src)
+  r4_set32(ps, 1, r4_len(src))
+  r4_set32(ps, 2, 0)
+  r4_set32(ps, 3, 0)
+  let root = jrp_parse_value(ps, 0)
+  if jr_is_err(root) == 0 {
+    let tail = jrp_skip_ws(ps)
+    if tail < r4_get32(ps, 1) {
+      jr_free(root)
+      r4_free(ps)
+      return jr_err(tail, "trailing data")
+    }
+  }
+  r4_free(ps)
+  return root
+}
+
+// Lightweight check for complete valid JSON string (returns 1 if valid, 0 if invalid)
+//@needs heap
+export fn jr_is_valid_json(src: Int) -> Int {
+  let root = jr_parse(src)
+  let ok = if jr_is_err(root) == 0 { 1 } else { 0 }
+  jr_free(root)
+  return ok
+}

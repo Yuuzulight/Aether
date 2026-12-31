@@ -1,0 +1,654 @@
+// Aether Runelle 1.1.0: Core Utilities, Extern Declarations, 64-bit Offset & F32 Helpers
+module util
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_realloc(h: Int, new_bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_copy(dst: Int, dst_off: Int, src: Int, src_off: Int, n: Int) -> Int
+extern fn r4_print_h(h: Int) -> Int
+extern fn r4_eprint_h(h: Int) -> Int
+extern fn r4_write(b: Int) -> Int
+
+// --- Aether C11 Host Bridge (aether_host_bridge.c) ---
+extern fn aether_f32_from_i32(x: Int) -> Int
+extern fn aether_f32_from_milli(m: Int) -> Int
+extern fn aether_f32_from_micro(u: Int) -> Int
+extern fn aether_f32_to_milli(b: Int) -> Int
+extern fn aether_f32_add(a: Int, b: Int) -> Int
+extern fn aether_f32_sub(a: Int, b: Int) -> Int
+extern fn aether_f32_mul(a: Int, b: Int) -> Int
+extern fn aether_f32_div(a: Int, b: Int) -> Int
+extern fn aether_f32_sqrt(a: Int) -> Int
+extern fn aether_f32_abs(a: Int) -> Int
+extern fn aether_f32_cmp(a: Int, b: Int) -> Int
+extern fn aether_f16_to_f32_bits(u16: Int) -> Int
+extern fn aether_f32_to_f16_bits(b: Int) -> Int
+extern fn aether_bf16_to_f32_bits(u16: Int) -> Int
+extern fn aether_f32_to_bf16_bits(b: Int) -> Int
+extern fn aether_f32_fmt(bits: Int, prec: Int) -> Int
+
+extern fn aether_quant_row_bytes(fmt: Int, cols: Int) -> Int
+extern fn aether_quantize_row(fmt: Int, f32_src_h: Int, dst_h: Int, dst_off: Int, cols: Int) -> Int
+extern fn aether_dequantize_row(fmt: Int, src_h: Int, src_off: Int, f32_dst_h: Int, cols: Int) -> Int
+extern fn aether_quantize_matrix(fmt: Int, f32_src_h: Int, rows: Int, cols: Int, dst_h: Int) -> Int
+extern fn aether_dequantize_matrix(fmt: Int, src_h: Int, rows: Int, cols: Int, f32_dst_h: Int) -> Int
+extern fn aether_fwht_rows(f32_h: Int, rows: Int, cols: Int) -> Int
+extern fn aether_vec_error_stats(ref_h: Int, test_h: Int, count: Int, out_stats_h: Int) -> Int
+
+extern fn aether_mmap_open(path_h: Int) -> Int
+extern fn aether_mmap_close(mh: Int) -> Int
+extern fn aether_mmap_size_lo(mh: Int) -> Int
+extern fn aether_mmap_size_hi(mh: Int) -> Int
+extern fn aether_mmap_read(mh: Int, off_lo: Int, off_hi: Int, len: Int) -> Int
+extern fn aether_mmap_copy_into(mh: Int, off_lo: Int, off_hi: Int, dst_h: Int, dst_off: Int, len: Int) -> Int
+extern fn aether_mmap_get_u8(mh: Int, off_lo: Int, off_hi: Int) -> Int
+extern fn aether_mmap_get_u32_le(mh: Int, off_lo: Int, off_hi: Int) -> Int
+extern fn aether_mmap_sha256_hex(mh: Int) -> Int
+extern fn aether_sha256_hex(data_h: Int) -> Int
+
+extern fn aether_matvec(fmt: Int, w_h: Int, rows: Int, cols: Int, x_h: Int, out_h: Int) -> Int
+extern fn aether_matvec_mmap(fmt: Int, mh: Int, off_lo: Int, off_hi: Int, rows: Int, cols: Int, x_h: Int, out_h: Int) -> Int
+extern fn aether_embed_lookup_mmap(fmt: Int, mh: Int, off_lo: Int, off_hi: Int, token_id: Int, dim: Int, out_h: Int) -> Int
+
+extern fn aether_rmsnorm(x_h: Int, w_h: Int, count: Int, eps_bits: Int, out_h: Int) -> Int
+extern fn aether_rope(x_h: Int, n_heads: Int, head_dim: Int, pos: Int, freq_base_bits: Int) -> Int
+extern fn aether_silu_mul(gate_h: Int, up_h: Int, count: Int, out_h: Int) -> Int
+extern fn aether_vec_add_inplace(dst_h: Int, src_h: Int, count: Int) -> Int
+extern fn aether_vec_scale_inplace(dst_h: Int, count: Int, scale_bits: Int) -> Int
+extern fn aether_softmax_inplace(x_h: Int, count: Int) -> Int
+extern fn aether_gqa_attn_step(q_h: Int, k_cache_h: Int, v_cache_h: Int, seq_len: Int, nh_nkv: Int, head_dim: Int, scale_bits: Int, out_h: Int) -> Int
+extern fn aether_gqa_attn_q8_step(q_h: Int, k_q8_h: Int, v_q8_h: Int, seq_len: Int, nh_nkv: Int, head_dim: Int, scale_bits: Int, out_h: Int) -> Int
+extern fn aether_gated_deltanet_step(qkv_h: Int, state_h: Int, dim: Int, decay_bits: Int, lr_bits: Int, out_h: Int) -> Int
+extern fn aether_argmax(x_h: Int, count: Int) -> Int
+extern fn aether_topk_indices(x_h: Int, count: Int, k: Int, out_idx_h: Int, out_val_h: Int) -> Int
+extern fn aether_sample_token(logits_h: Int, vocab: Int, params_h: Int, hist_h: Int, hist_len: Int, mask_h: Int, rng_h: Int) -> Int
+
+extern fn aether_clock_ns_lo() -> Int
+extern fn aether_clock_ns_hi() -> Int
+extern fn aether_clock_ms() -> Int
+extern fn aether_cpu_cores() -> Int
+extern fn aether_ram_total_mb() -> Int
+extern fn aether_ram_avail_mb() -> Int
+extern fn aether_peak_rss_kb() -> Int
+extern fn aether_devices_json() -> Int
+extern fn aether_bench_matvec_json(rows: Int, cols: Int, iters: Int) -> Int
+
+extern fn aether_file_exists(path_h: Int) -> Int
+extern fn aether_is_dir(path_h: Int) -> Int
+extern fn aether_mkdir_p(path_h: Int) -> Int
+extern fn aether_file_read_max(path_h: Int, max_bytes: Int) -> Int
+extern fn aether_file_write(path_h: Int, data_h: Int) -> Int
+extern fn aether_file_append(path_h: Int, data_h: Int) -> Int
+extern fn aether_env_get(name_h: Int) -> Int
+extern fn aether_stdout_write(data_h: Int) -> Int
+extern fn aether_stderr_write(data_h: Int) -> Int
+
+extern fn aether_shutdown_requested() -> Int
+extern fn aether_is_loopback(host_h: Int) -> Int
+extern fn aether_net_listen(host_h: Int, port: Int) -> Int
+extern fn aether_net_local_port(ls: Int) -> Int
+extern fn aether_net_accept(ls: Int, timeout_ms: Int) -> Int
+extern fn aether_net_recv(cs: Int, max_bytes: Int, timeout_ms: Int) -> Int
+extern fn aether_net_send(cs: Int, data_h: Int) -> Int
+extern fn aether_net_close(sh: Int) -> Int
+
+// --- Format constants (matching aether_host_bridge.c) ---
+export const AE_FMT_F32: Int = 0
+export const AE_FMT_F16: Int = 1
+export const AE_FMT_BF16: Int = 2
+export const AE_FMT_AQ8_0: Int = 3
+export const AE_FMT_AQ4_0: Int = 4
+export const AE_FMT_AQ4_1: Int = 5
+export const AE_FMT_AQ2_0: Int = 6
+export const AE_FMT_AQ6_0: Int = 7
+export const AE_FMT_AQ5_0: Int = 8
+export const AE_FMT_AQ3_0: Int = 9
+export const AE_FMT_TRELLIS2: Int = 10
+
+// --- Pure Integer Helpers ---
+
+//@pure
+fn u_min(a: Int, b: Int) -> Int {
+  if a < b { return a }
+  return b
+}
+
+//@pure
+fn u_max(a: Int, b: Int) -> Int {
+  if a > b { return a }
+  return b
+}
+
+//@pure
+fn u_clamp(v: Int, lo: Int, hi: Int) -> Int {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  return v
+}
+
+//@pure
+fn u_abs(v: Int) -> Int {
+  if v < 0 {
+    if v == -2147483647 - 1 { return 2147483647 }
+    return -v
+  }
+  return v
+}
+
+//@pure
+fn u_u32_lt(a: Int, b: Int) -> Int {
+  let ax = a ^ (-2147483647 - 1)
+  let bx = b ^ (-2147483647 - 1)
+  if ax < bx { return 1 }
+  return 0
+}
+
+// 64-bit unsigned addition: stores sum into out_h (8 bytes: [0]=lo, [1]=hi)
+//@needs heap
+fn u64_add(alo: Int, ahi: Int, blo: Int, bhi: Int, out_h: Int) -> Int {
+  let lo = alo + blo
+  let carry = u_u32_lt(lo, alo)
+  let hi = ahi + bhi + carry
+  r4_set32(out_h, 0, lo)
+  r4_set32(out_h, 1, hi)
+  return lo
+}
+
+// Unsigned 64-bit compare: -1 if a < b, 0 if eq, 1 if a > b
+//@pure
+fn u64_cmp(alo: Int, ahi: Int, blo: Int, bhi: Int) -> Int {
+  if ahi != bhi {
+    if u_u32_lt(ahi, bhi) != 0 { return -1 }
+    return 1
+  }
+  if alo != blo {
+    if u_u32_lt(alo, blo) != 0 { return -1 }
+    return 1
+  }
+  return 0
+}
+
+//@pure
+fn u_hex_val(c: Int) -> Int {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  return -1
+}
+
+//@pure
+fn s_ascii_lower(c: Int) -> Int {
+  if c >= 65 && c <= 90 { return c + 32 }
+  return c
+}
+
+//@pure
+fn s_is_ws(c: Int) -> Int {
+  if c == 32 || c == 9 || c == 10 || c == 13 { return 1 }
+  return 0
+}
+
+// --- Zero-Leak Buffer & String Helpers ---
+
+//@needs heap
+fn bp_lit(b: Int, lit: Int) -> Int {
+  let n = buf_push_str(b, lit)
+  r4_free(lit)
+  return n
+}
+
+//@needs heap
+fn bp_owned(b: Int, s: Int) -> Int {
+  if s <= 0 { return buf_len(b) }
+  let n = buf_push_str(b, s)
+  r4_free(s)
+  return n
+}
+
+//@needs heap
+fn bp_f32(b: Int, bits: Int, prec: Int) -> Int {
+  let s = aether_f32_fmt(bits, prec)
+  return bp_owned(b, s)
+}
+
+//@needs heap
+fn bp_json_escaped(b: Int, s: Int) -> Int {
+  buf_push_byte(b, 34)
+  if s > 0 {
+    let n = r4_len(s)
+    let mut i = 0
+    while i < n {
+      let c = r4_get8(s, i) & 255
+      if c == 34 {
+        buf_push_byte(b, 92)
+        buf_push_byte(b, 34)
+      } else if c == 92 {
+        buf_push_byte(b, 92)
+        buf_push_byte(b, 92)
+      } else if c == 10 {
+        buf_push_byte(b, 92)
+        buf_push_byte(b, 110)
+      } else if c == 13 {
+        buf_push_byte(b, 92)
+        buf_push_byte(b, 114)
+      } else if c == 9 {
+        buf_push_byte(b, 92)
+        buf_push_byte(b, 116)
+      } else if c < 32 {
+        buf_push_byte(b, 92)
+        buf_push_byte(b, 117)
+        buf_push_byte(b, 48)
+        buf_push_byte(b, 48)
+        let hi = (c >> 4) & 15
+        let lo = c & 15
+        buf_push_byte(b, if hi < 10 { 48 + hi } else { 87 + hi })
+        buf_push_byte(b, if lo < 10 { 48 + lo } else { 87 + lo })
+      } else {
+        buf_push_byte(b, c)
+      }
+      i = i + 1
+    }
+  }
+  buf_push_byte(b, 34)
+  return buf_len(b)
+}
+
+//@needs heap
+fn bp_json_str_owned(b: Int, s: Int) -> Int {
+  let r = bp_json_escaped(b, s)
+  if s > 0 { r4_free(s) }
+  return r
+}
+
+//@needs heap
+fn println_lit(lit: Int) -> Int {
+  let n = aether_stdout_write(lit)
+  r4_free(lit)
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  aether_stdout_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+//@needs heap
+fn println_owned(s: Int) -> Int {
+  let n = if s > 0 { aether_stdout_write(s) } else { 0 }
+  if s > 0 { r4_free(s) }
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  aether_stdout_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+//@needs heap
+fn eprintln_lit(lit: Int) -> Int {
+  let n = aether_stderr_write(lit)
+  r4_free(lit)
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  aether_stderr_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+//@needs heap
+fn eprintln_owned(s: Int) -> Int {
+  let n = if s > 0 { aether_stderr_write(s) } else { 0 }
+  if s > 0 { r4_free(s) }
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  aether_stderr_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+//@needs heap
+fn s_empty() -> Int {
+  return r4_alloc(0)
+}
+
+//@needs heap
+fn s_clone(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  return str_from_lit(s)
+}
+
+//@needs heap
+fn s_eq_lit(s: Int, lit: Int) -> Int {
+  let ok = if s > 0 { str_eq(s, lit) } else { 0 }
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_eq_ci(a: Int, b: Int) -> Int {
+  if a <= 0 || b <= 0 { return 0 }
+  let la = r4_len(a)
+  let lb = r4_len(b)
+  if la != lb { return 0 }
+  let mut i = 0
+  while i < la {
+    if s_ascii_lower(r4_get8(a, i)) != s_ascii_lower(r4_get8(b, i)) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_eq_ci_lit(s: Int, lit: Int) -> Int {
+  let ok = s_eq_ci(s, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_starts_with(s: Int, pfx: Int) -> Int {
+  if s <= 0 || pfx <= 0 { return 0 }
+  let sl = r4_len(s)
+  let pl = r4_len(pfx)
+  if pl > sl { return 0 }
+  let mut i = 0
+  while i < pl {
+    if r4_get8(s, i) != r4_get8(pfx, i) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_starts_lit(s: Int, lit: Int) -> Int {
+  let ok = s_starts_with(s, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_ends_with(s: Int, sfx: Int) -> Int {
+  if s <= 0 || sfx <= 0 { return 0 }
+  let sl = r4_len(s)
+  let xl = r4_len(sfx)
+  if xl > sl { return 0 }
+  let off = sl - xl
+  let mut i = 0
+  while i < xl {
+    if r4_get8(s, off + i) != r4_get8(sfx, i) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_ends_lit(s: Int, lit: Int) -> Int {
+  let ok = s_ends_with(s, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_find_byte(s: Int, b: Int, start: Int) -> Int {
+  if s <= 0 { return -1 }
+  let n = r4_len(s)
+  let mut i = if start < 0 { 0 } else { start }
+  while i < n {
+    if (r4_get8(s, i) & 255) == (b & 255) { return i }
+    i = i + 1
+  }
+  return -1
+}
+
+//@needs heap
+fn s_find_lit(s: Int, lit: Int) -> Int {
+  let pos = if s > 0 { str_find(s, lit) } else { -1 }
+  r4_free(lit)
+  return pos
+}
+
+//@needs heap
+fn s_cat_free_both(a: Int, b: Int) -> Int {
+  let out = str_concat(a, b)
+  if a > 0 { r4_free(a) }
+  if b > 0 { r4_free(b) }
+  return out
+}
+
+//@needs heap
+fn s_trim(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  let n = r4_len(s)
+  let mut lo = 0
+  while lo < n && s_is_ws(r4_get8(s, lo)) != 0 { lo = lo + 1 }
+  let mut hi = n
+  while hi > lo && s_is_ws(r4_get8(s, hi - 1)) != 0 { hi = hi - 1 }
+  return str_slice(s, lo, hi)
+}
+
+//@needs heap
+fn s_parse_i32_strict(s: Int, out_ok: Int) -> Int {
+  r4_set32(out_ok, 0, 0)
+  if s <= 0 { return 0 }
+  let n = r4_len(s)
+  if n == 0 { return 0 }
+  let mut i = 0
+  let mut neg = 0
+  if r4_get8(s, 0) == 45 {
+    neg = 1
+    i = 1
+  } else if r4_get8(s, 0) == 43 {
+    i = 1
+  }
+  if i >= n { return 0 }
+  let mut acc = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c < 48 || c > 57 { return 0 }
+    let d = c - 48
+    if acc > 214748364 || (acc == 214748364 && d > 7) { return 0 }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  r4_set32(out_ok, 0, 1)
+  if neg != 0 { return -acc }
+  return acc
+}
+
+// Parse non-negative or signed decimal float string (e.g. "0.7", "1e-5", "1.25") into f32 bits
+//@needs heap
+fn s_parse_f32_bits(s: Int, fallback_bits: Int) -> Int {
+  if s <= 0 { return fallback_bits }
+  let n = r4_len(s)
+  if n == 0 { return fallback_bits }
+  let mut i = 0
+  let mut neg = 0
+  if r4_get8(s, i) == 45 { neg = 1; i = i + 1 }
+  else if r4_get8(s, i) == 43 { i = i + 1 }
+  let mut ipart = 0
+  let mut digits = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c >= 48 && c <= 57 {
+      if ipart < 200000000 { ipart = ipart * 10 + (c - 48) }
+      digits = digits + 1
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  let mut fpart = 0
+  let mut fdiv = 1
+  if i < n && r4_get8(s, i) == 46 {
+    i = i + 1
+    while i < n {
+      let c = r4_get8(s, i)
+      if c >= 48 && c <= 57 {
+        if fdiv < 1000000 {
+          fpart = fpart * 10 + (c - 48)
+          fdiv = fdiv * 10
+        }
+        digits = digits + 1
+        i = i + 1
+      } else {
+        break
+      }
+    }
+  }
+  if digits == 0 { return fallback_bits }
+  let mut v = aether_f32_add(aether_f32_from_i32(ipart), aether_f32_div(aether_f32_from_i32(fpart), aether_f32_from_i32(fdiv)))
+  if i < n && (r4_get8(s, i) == 101 || r4_get8(s, i) == 69) {
+    i = i + 1
+    let mut eneg = 0
+    if i < n && r4_get8(s, i) == 45 { eneg = 1; i = i + 1 }
+    else if i < n && r4_get8(s, i) == 43 { i = i + 1 }
+    let mut ev = 0
+    while i < n {
+      let c = r4_get8(s, i)
+      if c >= 48 && c <= 57 {
+        if ev < 38 { ev = ev * 10 + (c - 48) }
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    let ten = aether_f32_from_i32(10)
+    let mut k = 0
+    while k < ev {
+      if eneg != 0 { v = aether_f32_div(v, ten) }
+      else { v = aether_f32_mul(v, ten) }
+      k = k + 1
+    }
+  }
+  if neg != 0 { v = aether_f32_sub(aether_f32_from_i32(0), v) }
+  return v
+}
+
+// Parse comma-separated integers (e.g. "1,2,3") into a new vec
+//@needs heap
+fn s_parse_csv_ints(csv: Int) -> Int {
+  let out = vec_new()
+  if csv <= 0 { return out }
+  let n = r4_len(csv)
+  let ok_b = r4_alloc(4)
+  let mut i = 0
+  while i < n {
+    let mut j = i
+    while j < n && r4_get8(csv, j) != 44 { j = j + 1 }
+    let part = str_slice(csv, i, j)
+    let tr = s_trim(part)
+    r4_free(part)
+    if r4_len(tr) > 0 {
+      let val = s_parse_i32_strict(tr, ok_b)
+      if r4_get32(ok_b, 0) != 0 { vec_push(out, val) }
+    }
+    r4_free(tr)
+    i = j + 1
+  }
+  r4_free(ok_b)
+  return out
+}
+
+// Constant-time string comparison (avoids timing side-channels on API keys)
+//@needs heap
+fn s_ct_eq(a: Int, b: Int) -> Int {
+  if a <= 0 || b <= 0 { return 0 }
+  let la = r4_len(a)
+  let lb = r4_len(b)
+  let maxl = u_max(la, lb)
+  let mut diff = la ^ lb
+  let mut i = 0
+  while i < maxl {
+    let ba = if i < la { r4_get8(a, i) & 255 } else { 0 }
+    let bb = if i < lb { r4_get8(b, i) & 255 } else { 0 }
+    diff = diff | (ba ^ bb)
+    i = i + 1
+  }
+  if diff == 0 { return 1 }
+  return 0
+}
+
+// Read little-endian unsigned 16-bit integer from byte handle
+//@needs heap
+fn rd_u16_le(h: Int, off: Int) -> Int {
+  return (r4_get8(h, off) & 255) | ((r4_get8(h, off + 1) & 255) << 8)
+}
+
+// Read little-endian signed/unsigned 32-bit integer from byte handle
+//@needs heap
+fn rd_u32_le(h: Int, off: Int) -> Int {
+  let b0 = r4_get8(h, off) & 255
+  let b1 = r4_get8(h, off + 1) & 255
+  let b2 = r4_get8(h, off + 2) & 255
+  let b3 = r4_get8(h, off + 3) & 255
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+// Read little-endian 16-bit signed from byte handle
+//@needs heap
+fn rd_i16_le(h: Int, off: Int) -> Int {
+  let v = rd_u16_le(h, off)
+  if v >= 32768 { return v - 65536 }
+  return v
+}
+
+// Read little-endian 8-bit signed from byte handle
+//@needs heap
+fn rd_i8(h: Int, off: Int) -> Int {
+  let v = r4_get8(h, off) & 255
+  if v >= 128 { return v - 256 }
+  return v
+}
+
+// Write little-endian 32-bit int into byte handle at byte offset
+//@needs heap
+fn wr_u32_le(h: Int, off: Int, v: Int) -> Int {
+  r4_set8(h, off, v & 255)
+  r4_set8(h, off + 1, (v >> 8) & 255)
+  r4_set8(h, off + 2, (v >> 16) & 255)
+  r4_set8(h, off + 3, (v >> 24) & 255)
+  return off + 4
+}
+
+// Free a vec of owned string/buffer handles
+//@needs heap
+fn vec_free_owned(v: Int) -> Int {
+  if v <= 0 { return 0 }
+  let n = vec_len(v)
+  let mut i = 0
+  while i < n {
+    let h = vec_get(v, i)
+    if h > 0 { r4_free(h) }
+    i = i + 1
+  }
+  vec_free(v)
+  return 0
+}
+
+// Free a path string combined cleanly
+//@needs heap
+fn u_path_join(dir: Int, name: Int) -> Int {
+  if dir <= 0 || r4_len(dir) == 0 { return s_clone(name) }
+  let dl = r4_len(dir)
+  let last = r4_get8(dir, dl - 1)
+  if last == 47 || last == 92 {
+    return str_concat(dir, name)
+  }
+  let sep = r4_alloc(1)
+  r4_set8(sep, 0, 47)
+  let t = str_concat(dir, sep)
+  r4_free(sep)
+  let out = str_concat(t, name)
+  r4_free(t)
+  return out
+}
+
+//@needs heap
+fn u_path_join_lit(dir: Int, lit: Int) -> Int {
+  let out = u_path_join(dir, lit)
+  r4_free(lit)
+  return out
+}

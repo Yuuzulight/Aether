@@ -1,0 +1,18 @@
+# Aether Local LLM Inference Engine (Runelle 1.1.0)
+name = aether
+version = 1.1.0
+edition = 2026
+min_runelle = 1.1.0
+entry = src/main.runelle
+lib src/util.runelle
+lib src/json_raw.runelle
+lib src/gguf.runelle
+lib src/safetensors.runelle
+lib src/quant.runelle
+lib src/memory_tiers.runelle
+lib src/schedulers.runelle
+lib src/tokenizer.runelle
+lib src/transformer.runelle
+lib src/sampler.runelle
+lib src/server.runelle
+test tests/unit_test.runelle

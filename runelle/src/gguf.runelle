@@ -1,0 +1,825 @@
+// Aether Runelle 1.1.0: Fail-Closed Bounds-Checked GGUF v2/v3 Binary Parser
+module gguf
+
+export const GGUF_MAGIC: Int = 1179993927 // 0x46554747 "GGUF"
+const GGUF_MAX_COUNT: Int = 1000000
+const GGUF_MAX_STR_LEN: Int = 16777216
+const GGUF_MAX_DEPTH: Int = 8
+
+// GGUF metadata value types
+const GT_U8: Int = 0
+const GT_I8: Int = 1
+const GT_U16: Int = 2
+const GT_I16: Int = 3
+const GT_U32: Int = 4
+const GT_I32: Int = 5
+const GT_F32: Int = 6
+const GT_BOOL: Int = 7
+const GT_STR: Int = 8
+const GT_ARR: Int = 9
+const GT_U64: Int = 10
+const GT_I64: Int = 11
+const GT_F64: Int = 12
+
+// Map GGML tensor type id -> (block_size, type_bytes) stored in out_h [0]=bs, [1]=tb, [2]=ae_fmt
+//@needs heap
+export fn ggml_type_info(tid: Int, out_h: Int) -> Int {
+  let mut bs = 0
+  let mut tb = 0
+  let mut fm = -1
+  if tid == 0 { bs = 1; tb = 4; fm = AE_FMT_F32 }
+  else if tid == 1 { bs = 1; tb = 2; fm = AE_FMT_F16 }
+  else if tid == 2 { bs = 32; tb = 18; fm = AE_FMT_AQ4_0 }
+  else if tid == 3 { bs = 32; tb = 20; fm = AE_FMT_AQ4_1 }
+  else if tid == 6 { bs = 32; tb = 22; fm = -1 } // Q5_0
+  else if tid == 7 { bs = 32; tb = 24; fm = -1 } // Q5_1
+  else if tid == 8 { bs = 32; tb = 34; fm = AE_FMT_AQ8_0 }
+  else if tid == 9 { bs = 32; tb = 36; fm = -1 } // Q8_1
+  else if tid == 10 { bs = 256; tb = 84; fm = -1 } // Q2_K
+  else if tid == 11 { bs = 256; tb = 110; fm = -1 } // Q3_K
+  else if tid == 12 { bs = 256; tb = 144; fm = -1 } // Q4_K
+  else if tid == 13 { bs = 256; tb = 176; fm = -1 } // Q5_K
+  else if tid == 14 { bs = 256; tb = 210; fm = -1 } // Q6_K
+  else if tid == 15 { bs = 256; tb = 292; fm = -1 } // Q8_K
+  else if tid == 24 { bs = 1; tb = 1; fm = -1 } // I8
+  else if tid == 25 { bs = 1; tb = 2; fm = -1 } // I16
+  else if tid == 26 { bs = 1; tb = 4; fm = -1 } // I32
+  else if tid == 27 { bs = 1; tb = 8; fm = -1 } // I64
+  else if tid == 28 { bs = 1; tb = 8; fm = -1 } // F64
+  else if tid == 30 { bs = 1; tb = 2; fm = AE_FMT_BF16 }
+  else if tid == 34 { bs = 32; tb = 12; fm = AE_FMT_AQ2_0 } // AQ2_0 custom
+  else if tid == 39 { bs = 32; tb = 17; fm = -1 } // MXFP4
+  r4_set32(out_h, 0, bs)
+  r4_set32(out_h, 1, tb)
+  r4_set32(out_h, 2, fm)
+  return bs
+}
+
+//@needs heap
+export fn ggml_type_name(tid: Int) -> Int {
+  if tid == 0 { return "F32" }
+  if tid == 1 { return "F16" }
+  if tid == 2 { return "Q4_0" }
+  if tid == 3 { return "Q4_1" }
+  if tid == 6 { return "Q5_0" }
+  if tid == 7 { return "Q5_1" }
+  if tid == 8 { return "Q8_0" }
+  if tid == 9 { return "Q8_1" }
+  if tid == 10 { return "Q2_K" }
+  if tid == 11 { return "Q3_K" }
+  if tid == 12 { return "Q4_K" }
+  if tid == 13 { return "Q5_K" }
+  if tid == 14 { return "Q6_K" }
+  if tid == 15 { return "Q8_K" }
+  if tid == 30 { return "BF16" }
+  if tid == 34 { return "AQ2_0" }
+  if tid == 39 { return "MXFP4" }
+  return "UNKNOWN"
+}
+
+// GgufFile layout (64 bytes = 16 i32 words):
+//   [0]=ok (1/0), [1]=err_msg_h, [2]=mmap_h, [3]=version
+//   [4]=size_lo, [5]=size_hi, [6]=data_off_lo, [7]=data_off_hi
+//   [8]=alignment, [9]=meta_keys_v, [10]=meta_types_v, [11]=meta_i32_v
+//   [12]=meta_f32_v, [13]=meta_str_v, [14]=meta_sarr_v, [15]=tensors_v
+//   Plus path saved in meta under "@path" if needed, or callers hold path.
+// Tensor descriptor (40 bytes = 10 i32 words):
+//   [0]=name_h, [1]=n_dims, [2]=ne0 (cols), [3]=ne1 (rows),
+//   [4]=ggml_type, [5]=ae_fmt, [6]=rel_off_lo, [7]=rel_off_hi, [8]=byte_lo, [9]=byte_hi
+
+// Cursor (24 bytes = 6 i32 words):
+//   [0]=mh, [1]=pos_lo, [2]=pos_hi, [3]=size_lo, [4]=size_hi, [5]=tmp8_h
+
+//@needs heap
+fn gc_has(cur: Int, n: Int) -> Int {
+  if n < 0 { return 0 }
+  let plo = r4_get32(cur, 1)
+  let phi = r4_get32(cur, 2)
+  let slo = r4_get32(cur, 3)
+  let shi = r4_get32(cur, 4)
+  if u64_cmp(plo, phi, slo, shi) > 0 { return 0 }
+  let tmp = r4_get32(cur, 5)
+  u64_add(plo, phi, n, 0, tmp)
+  let nlo = r4_get32(tmp, 0)
+  let nhi = r4_get32(tmp, 1)
+  if u64_cmp(nlo, nhi, plo, phi) < 0 { return 0 } // overflow
+  if u64_cmp(nlo, nhi, slo, shi) > 0 { return 0 }
+  return 1
+}
+
+//@needs heap
+fn gc_advance(cur: Int, n: Int) -> Int {
+  let tmp = r4_get32(cur, 5)
+  u64_add(r4_get32(cur, 1), r4_get32(cur, 2), n, 0, tmp)
+  r4_set32(cur, 1, r4_get32(tmp, 0))
+  r4_set32(cur, 2, r4_get32(tmp, 1))
+  return 0
+}
+
+//@needs heap
+fn gc_read_u8(cur: Int, out_ok: Int) -> Int {
+  if gc_has(cur, 1) == 0 { r4_set32(out_ok, 0, 0); return 0 }
+  let v = aether_mmap_get_u8(r4_get32(cur, 0), r4_get32(cur, 1), r4_get32(cur, 2))
+  if v < 0 { r4_set32(out_ok, 0, 0); return 0 }
+  gc_advance(cur, 1)
+  r4_set32(out_ok, 0, 1)
+  return v & 255
+}
+
+//@needs heap
+fn gc_read_u16(cur: Int, out_ok: Int) -> Int {
+  if gc_has(cur, 2) == 0 { r4_set32(out_ok, 0, 0); return 0 }
+  let buf = aether_mmap_read(r4_get32(cur, 0), r4_get32(cur, 1), r4_get32(cur, 2), 2)
+  if buf <= 0 { r4_set32(out_ok, 0, 0); return 0 }
+  let v = rd_u16_le(buf, 0)
+  r4_free(buf)
+  gc_advance(cur, 2)
+  r4_set32(out_ok, 0, 1)
+  return v
+}
+
+//@needs heap
+fn gc_read_u32(cur: Int, out_ok: Int) -> Int {
+  if gc_has(cur, 4) == 0 { r4_set32(out_ok, 0, 0); return 0 }
+  let v = aether_mmap_get_u32_le(r4_get32(cur, 0), r4_get32(cur, 1), r4_get32(cur, 2))
+  gc_advance(cur, 4)
+  r4_set32(out_ok, 0, 1)
+  return v
+}
+
+//@needs heap
+fn gc_read_u64(cur: Int, out_lo_hi: Int) -> Int {
+  if gc_has(cur, 8) == 0 { return 0 }
+  let buf = aether_mmap_read(r4_get32(cur, 0), r4_get32(cur, 1), r4_get32(cur, 2), 8)
+  if buf <= 0 { return 0 }
+  r4_set32(out_lo_hi, 0, rd_u32_le(buf, 0))
+  r4_set32(out_lo_hi, 1, rd_u32_le(buf, 4))
+  r4_free(buf)
+  gc_advance(cur, 8)
+  return 1
+}
+
+//@needs heap
+fn gc_read_str(cur: Int, out_ok: Int) -> Int {
+  let lh = r4_alloc(8)
+  if gc_read_u64(cur, lh) == 0 {
+    r4_free(lh)
+    r4_set32(out_ok, 0, 0)
+    return 0
+  }
+  let lo = r4_get32(lh, 0)
+  let hi = r4_get32(lh, 1)
+  r4_free(lh)
+  if hi != 0 || lo < 0 || lo > GGUF_MAX_STR_LEN || gc_has(cur, lo) == 0 {
+    r4_set32(out_ok, 0, 0)
+    return 0
+  }
+  let s = aether_mmap_read(r4_get32(cur, 0), r4_get32(cur, 1), r4_get32(cur, 2), lo)
+  if s <= 0 {
+    r4_set32(out_ok, 0, 0)
+    return 0
+  }
+  gc_advance(cur, lo)
+  r4_set32(out_ok, 0, 1)
+  return s
+}
+
+//@needs heap
+fn gguf_read_value(cur: Int, vtype: Int, depth: Int, capture_sarr: Int, out_slot: Int) -> Int {
+  // out_slot (16 bytes): [0]=i32_val, [1]=f32_bits, [2]=str_h, [3]=sarr_v
+  if depth > GGUF_MAX_DEPTH { return 0 }
+  let ok_b = r4_alloc(4)
+  let mut ok = 0
+  if vtype == GT_U8 || vtype == GT_BOOL {
+    let v = gc_read_u8(cur, ok_b)
+    ok = r4_get32(ok_b, 0)
+    if ok != 0 && out_slot > 0 { r4_set32(out_slot, 0, v) }
+  } else if vtype == GT_I8 {
+    let v = gc_read_u8(cur, ok_b)
+    ok = r4_get32(ok_b, 0)
+    if ok != 0 && out_slot > 0 { r4_set32(out_slot, 0, if v >= 128 { v - 256 } else { v }) }
+  } else if vtype == GT_U16 {
+    let v = gc_read_u16(cur, ok_b)
+    ok = r4_get32(ok_b, 0)
+    if ok != 0 && out_slot > 0 { r4_set32(out_slot, 0, v) }
+  } else if vtype == GT_I16 {
+    let v = gc_read_u16(cur, ok_b)
+    ok = r4_get32(ok_b, 0)
+    if ok != 0 && out_slot > 0 { r4_set32(out_slot, 0, if v >= 32768 { v - 65536 } else { v }) }
+  } else if vtype == GT_U32 || vtype == GT_I32 {
+    let v = gc_read_u32(cur, ok_b)
+    ok = r4_get32(ok_b, 0)
+    if ok != 0 && out_slot > 0 { r4_set32(out_slot, 0, v) }
+  } else if vtype == GT_F32 {
+    let v = gc_read_u32(cur, ok_b)
+    ok = r4_get32(ok_b, 0)
+    if ok != 0 && out_slot > 0 { r4_set32(out_slot, 1, v) }
+  } else if vtype == GT_U64 || vtype == GT_I64 || vtype == GT_F64 {
+    let lh = r4_alloc(8)
+    ok = gc_read_u64(cur, lh)
+    if ok != 0 && out_slot > 0 && vtype != GT_F64 {
+      r4_set32(out_slot, 0, r4_get32(lh, 0))
+    }
+    r4_free(lh)
+  } else if vtype == GT_STR {
+    let s = gc_read_str(cur, ok_b)
+    ok = r4_get32(ok_b, 0)
+    if ok != 0 {
+      if out_slot > 0 { r4_set32(out_slot, 2, s) }
+      else { r4_free(s) }
+    }
+  } else if vtype == GT_ARR {
+    let et = gc_read_u32(cur, ok_b)
+    if r4_get32(ok_b, 0) == 0 { r4_free(ok_b); return 0 }
+    let lh = r4_alloc(8)
+    if gc_read_u64(cur, lh) == 0 { r4_free(lh); r4_free(ok_b); return 0 }
+    let lo = r4_get32(lh, 0)
+    let hi = r4_get32(lh, 1)
+    r4_free(lh)
+    if hi != 0 || lo < 0 || lo > GGUF_MAX_COUNT { r4_free(ok_b); return 0 }
+    let mut sarr = 0
+    if capture_sarr != 0 && et == GT_STR && lo <= 65536 {
+      sarr = vec_with_cap(if lo < 8 { 8 } else { lo })
+    }
+    let elem_slot = r4_alloc(16)
+    let mut i = 0
+    ok = 1
+    while i < lo {
+      r4_set32(elem_slot, 0, 0)
+      r4_set32(elem_slot, 1, 0)
+      r4_set32(elem_slot, 2, 0)
+      r4_set32(elem_slot, 3, 0)
+      let eok = gguf_read_value(cur, et, depth + 1, 0, if sarr > 0 { elem_slot } else { 0 })
+      if eok == 0 { ok = 0; break }
+      let es = r4_get32(elem_slot, 2)
+      let ea = r4_get32(elem_slot, 3)
+      if sarr > 0 && es > 0 {
+        vec_push(sarr, es)
+      } else if es > 0 {
+        r4_free(es)
+      }
+      if ea > 0 { vec_free_owned(ea) }
+      i = i + 1
+    }
+    r4_free(elem_slot)
+    if ok == 0 {
+      if sarr > 0 { vec_free_owned(sarr) }
+    } else if out_slot > 0 && sarr > 0 {
+      r4_set32(out_slot, 3, sarr)
+    } else if sarr > 0 {
+      vec_free_owned(sarr)
+    }
+  } else {
+    ok = 0
+  }
+  r4_free(ok_b)
+  return ok
+}
+
+//@needs heap
+export fn gguf_close(gf: Int) -> Int {
+  if gf <= 0 { return 0 }
+  let err_h = r4_get32(gf, 1)
+  if err_h > 0 { r4_free(err_h) }
+  let mh = r4_get32(gf, 2)
+  if mh > 0 { aether_mmap_close(mh) }
+  let mk = r4_get32(gf, 9)
+  if mk > 0 { vec_free_owned(mk) }
+  let mt = r4_get32(gf, 10)
+  if mt > 0 { vec_free(mt) }
+  let mi = r4_get32(gf, 11)
+  if mi > 0 { vec_free(mi) }
+  let mf = r4_get32(gf, 12)
+  if mf > 0 { vec_free(mf) }
+  let ms = r4_get32(gf, 13)
+  if ms > 0 { vec_free_owned(ms) }
+  let ma = r4_get32(gf, 14)
+  if ma > 0 {
+    let n = vec_len(ma)
+    let mut i = 0
+    while i < n {
+      let av = vec_get(ma, i)
+      if av > 0 { vec_free_owned(av) }
+      i = i + 1
+    }
+    vec_free(ma)
+  }
+  let tv = r4_get32(gf, 15)
+  if tv > 0 {
+    let n = vec_len(tv)
+    let mut i = 0
+    while i < n {
+      let ti = vec_get(tv, i)
+      if ti > 0 {
+        let nm = r4_get32(ti, 0)
+        if nm > 0 { r4_free(nm) }
+        r4_free(ti)
+      }
+      i = i + 1
+    }
+    vec_free(tv)
+  }
+  r4_free(gf)
+  return 0
+}
+
+//@needs heap
+fn gguf_fail(msg_lit: Int) -> Int {
+  let gf = r4_alloc(64)
+  let mut i = 0
+  while i < 16 { r4_set32(gf, i, 0); i = i + 1 }
+  r4_set32(gf, 0, 0)
+  r4_set32(gf, 1, msg_lit)
+  return gf
+}
+
+//@needs heap
+fn gguf_should_capture_array(key: Int) -> Int {
+  if s_eq_lit(key, "tokenizer.ggml.tokens") != 0 { return 1 }
+  if s_eq_lit(key, "tokenizer.ggml.merges") != 0 { return 1 }
+  return 0
+}
+
+// Compute 64-bit multiplication (a * b) into out_h (8 bytes), returning 1 on success, 0 on overflow
+//@needs heap
+fn u64_mul_u32(alo: Int, ahi: Int, b: Int, out_h: Int) -> Int {
+  if b == 0 {
+    r4_set32(out_h, 0, 0)
+    r4_set32(out_h, 1, 0)
+    return 1
+  }
+  if ahi != 0 { return 0 }
+  if u_u32_lt(alo, 0) != 0 || alo < 0 || b < 0 { return 0 }
+  if alo > 2147483647 / b { return 0 }
+  r4_set32(out_h, 0, alo * b)
+  r4_set32(out_h, 1, 0)
+  return 1
+}
+
+//@needs heap
+fn gguf_verify_no_overlap(tensors: Int) -> Int {
+  let n = vec_len(tensors)
+  let tmp = r4_alloc(8)
+  let mut i = 0
+  while i < n {
+    let a = vec_get(tensors, i)
+    let a_alo = r4_get32(a, 6)
+    let a_ahi = r4_get32(a, 7)
+    let a_sz = r4_get32(a, 8)
+    let a_shi = r4_get32(a, 9)
+    if a_sz != 0 || a_shi != 0 {
+      u64_add(a_alo, a_ahi, a_sz, a_shi, tmp)
+      let a_elo = r4_get32(tmp, 0)
+      let a_ehi = r4_get32(tmp, 1)
+      let mut j = i + 1
+      while j < n {
+        let b = vec_get(tensors, j)
+        let b_alo = r4_get32(b, 6)
+        let b_ahi = r4_get32(b, 7)
+        let b_sz = r4_get32(b, 8)
+        let b_shi = r4_get32(b, 9)
+        if b_sz != 0 || b_shi != 0 {
+          u64_add(b_alo, b_ahi, b_sz, b_shi, tmp)
+          let b_elo = r4_get32(tmp, 0)
+          let b_ehi = r4_get32(tmp, 1)
+          if u64_cmp(a_alo, a_ahi, b_elo, b_ehi) < 0 && u64_cmp(b_alo, b_ahi, a_elo, a_ehi) < 0 {
+            r4_free(tmp)
+            return 0
+          }
+        }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  r4_free(tmp)
+  return 1
+}
+
+//@needs heap
+export fn gguf_open(path: Int) -> Int {
+  let mh = aether_mmap_open(path)
+  if mh <= 0 { return gguf_fail("failed to open GGUF file") }
+  let slo = aether_mmap_size_lo(mh)
+  let shi = aether_mmap_size_hi(mh)
+  let cur = r4_alloc(24)
+  let tmp8 = r4_alloc(8)
+  r4_set32(cur, 0, mh)
+  r4_set32(cur, 1, 0)
+  r4_set32(cur, 2, 0)
+  r4_set32(cur, 3, slo)
+  r4_set32(cur, 4, shi)
+  r4_set32(cur, 5, tmp8)
+
+  let ok_b = r4_alloc(4)
+  let magic = gc_read_u32(cur, ok_b)
+  if r4_get32(ok_b, 0) == 0 || magic != GGUF_MAGIC {
+    r4_free(ok_b); r4_free(tmp8); r4_free(cur); aether_mmap_close(mh)
+    return gguf_fail("invalid GGUF magic bytes")
+  }
+  let ver = gc_read_u32(cur, ok_b)
+  if r4_get32(ok_b, 0) == 0 || (ver != 2 && ver != 3) {
+    r4_free(ok_b); r4_free(tmp8); r4_free(cur); aether_mmap_close(mh)
+    return gguf_fail("unsupported GGUF version (expected 2 or 3)")
+  }
+  let lh = r4_alloc(8)
+  if gc_read_u64(cur, lh) == 0 {
+    r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur); aether_mmap_close(mh)
+    return gguf_fail("truncated GGUF tensor count")
+  }
+  let tcnt = r4_get32(lh, 0)
+  let tcnt_hi = r4_get32(lh, 1)
+  if gc_read_u64(cur, lh) == 0 {
+    r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur); aether_mmap_close(mh)
+    return gguf_fail("truncated GGUF kv count")
+  }
+  let kvcnt = r4_get32(lh, 0)
+  let kvcnt_hi = r4_get32(lh, 1)
+  if tcnt_hi != 0 || kvcnt_hi != 0 || tcnt < 0 || kvcnt < 0 || tcnt > GGUF_MAX_COUNT || kvcnt > GGUF_MAX_COUNT {
+    r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur); aether_mmap_close(mh)
+    return gguf_fail("GGUF tensor/kv count exceeds safety cap")
+  }
+
+  let gf = r4_alloc(64)
+  let mut z = 0
+  while z < 16 { r4_set32(gf, z, 0); z = z + 1 }
+  r4_set32(gf, 0, 1)
+  r4_set32(gf, 2, mh)
+  r4_set32(gf, 3, ver)
+  r4_set32(gf, 4, slo)
+  r4_set32(gf, 5, shi)
+  r4_set32(gf, 8, 32)
+  let mk = vec_new()
+  let mt = vec_new()
+  let mi = vec_new()
+  let mf = vec_new()
+  let ms = vec_new()
+  let ma = vec_new()
+  let tv = vec_new()
+  r4_set32(gf, 9, mk)
+  r4_set32(gf, 10, mt)
+  r4_set32(gf, 11, mi)
+  r4_set32(gf, 12, mf)
+  r4_set32(gf, 13, ms)
+  r4_set32(gf, 14, ma)
+  r4_set32(gf, 15, tv)
+
+  let slot = r4_alloc(16)
+  let mut i = 0
+  while i < kvcnt {
+    let key = gc_read_str(cur, ok_b)
+    if r4_get32(ok_b, 0) == 0 {
+      r4_free(slot); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("truncated or invalid GGUF metadata key")
+    }
+    let vtype = gc_read_u32(cur, ok_b)
+    if r4_get32(ok_b, 0) == 0 {
+      r4_free(key); r4_free(slot); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("truncated GGUF metadata value type")
+    }
+    r4_set32(slot, 0, 0)
+    r4_set32(slot, 1, 0)
+    r4_set32(slot, 2, 0)
+    r4_set32(slot, 3, 0)
+    let cap = gguf_should_capture_array(key)
+    let rok = gguf_read_value(cur, vtype, 0, cap, slot)
+    if rok == 0 {
+      r4_free(key); r4_free(slot); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("invalid or out-of-bounds GGUF metadata value")
+    }
+    if s_eq_lit(key, "general.alignment") != 0 {
+      let al = r4_get32(slot, 0)
+      if al <= 0 || (al & (al - 1)) != 0 || al > 1048576 {
+        let sh2 = r4_get32(slot, 2)
+        if sh2 > 0 { r4_free(sh2) }
+        let ah2 = r4_get32(slot, 3)
+        if ah2 > 0 { vec_free_owned(ah2) }
+        r4_free(key); r4_free(slot); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+        gguf_close(gf)
+        return gguf_fail("invalid GGUF general.alignment")
+      }
+      r4_set32(gf, 8, al)
+    }
+    vec_push(mk, key)
+    vec_push(mt, vtype)
+    vec_push(mi, r4_get32(slot, 0))
+    vec_push(mf, r4_get32(slot, 1))
+    vec_push(ms, r4_get32(slot, 2))
+    vec_push(ma, r4_get32(slot, 3))
+    i = i + 1
+  }
+  r4_free(slot)
+
+  let names = smap_new()
+  let layout = r4_alloc(12)
+  let mul_out = r4_alloc(8)
+  let mut t = 0
+  while t < tcnt {
+    let tname = gc_read_str(cur, ok_b)
+    if r4_get32(ok_b, 0) == 0 {
+      smap_free(names); r4_free(layout); r4_free(mul_out); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("invalid GGUF tensor name")
+    }
+    if smap_has(names, tname) != 0 {
+      r4_free(tname); smap_free(names); r4_free(layout); r4_free(mul_out); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("duplicate GGUF tensor name")
+    }
+    smap_put(names, tname, t)
+    let nd = gc_read_u32(cur, ok_b)
+    if r4_get32(ok_b, 0) == 0 || nd < 0 || nd > 4 {
+      r4_free(tname); smap_free(names); r4_free(layout); r4_free(mul_out); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("GGUF tensor n_dims > 4 or truncated")
+    }
+    let mut ne0 = 1
+    let mut ne1 = 1
+    let mut numel = 1
+    let mut d_ok = 1
+    let mut d = 0
+    while d < nd {
+      if gc_read_u64(cur, lh) == 0 { d_ok = 0; break }
+      let dlo = r4_get32(lh, 0)
+      let dhi = r4_get32(lh, 1)
+      if dhi != 0 || dlo <= 0 { d_ok = 0; break }
+      if d == 0 { ne0 = dlo }
+      else if d == 1 { ne1 = dlo }
+      if dlo > 0 && numel > 2147483647 / dlo { d_ok = 0; break }
+      numel = numel * dlo
+      d = d + 1
+    }
+    if nd == 0 { numel = 0 }
+    if d_ok == 0 {
+      r4_free(tname); smap_free(names); r4_free(layout); r4_free(mul_out); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("GGUF tensor dimension overflow")
+    }
+    let gtype = gc_read_u32(cur, ok_b)
+    if r4_get32(ok_b, 0) == 0 || gc_read_u64(cur, lh) == 0 {
+      r4_free(tname); smap_free(names); r4_free(layout); r4_free(mul_out); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("truncated GGUF tensor descriptor")
+    }
+    let off_lo = r4_get32(lh, 0)
+    let off_hi = r4_get32(lh, 1)
+    let bs = ggml_type_info(gtype, layout)
+    let tb = r4_get32(layout, 1)
+    let ae_fmt = r4_get32(layout, 2)
+    let mut bsz = 0
+    if bs > 0 {
+      if (numel % bs) != 0 {
+        r4_free(tname); smap_free(names); r4_free(layout); r4_free(mul_out); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+        gguf_close(gf)
+        return gguf_fail("GGUF tensor element count not divisible by block size")
+      }
+      let blks = numel / bs
+      if u64_mul_u32(blks, 0, tb, mul_out) == 0 {
+        r4_free(tname); smap_free(names); r4_free(layout); r4_free(mul_out); r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+        gguf_close(gf)
+        return gguf_fail("GGUF tensor byte size overflow")
+      }
+      bsz = r4_get32(mul_out, 0)
+    }
+    let ti = r4_alloc(40)
+    r4_set32(ti, 0, tname)
+    r4_set32(ti, 1, nd)
+    r4_set32(ti, 2, ne0)
+    r4_set32(ti, 3, ne1)
+    r4_set32(ti, 4, gtype)
+    r4_set32(ti, 5, ae_fmt)
+    r4_set32(ti, 6, off_lo)
+    r4_set32(ti, 7, off_hi)
+    r4_set32(ti, 8, bsz)
+    r4_set32(ti, 9, 0)
+    vec_push(tv, ti)
+    t = t + 1
+  }
+  smap_free(names)
+  r4_free(layout)
+  r4_free(mul_out)
+
+  // Compute aligned data section start
+  let al = r4_get32(gf, 8)
+  let mask = al - 1
+  let plo = r4_get32(cur, 1)
+  let phi = r4_get32(cur, 2)
+  u64_add(plo, phi, mask, 0, lh)
+  let dlo = r4_get32(lh, 0) & (~mask)
+  let dhi = r4_get32(lh, 1)
+  if u64_cmp(dlo, dhi, slo, shi) > 0 {
+    r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+    gguf_close(gf)
+    return gguf_fail("GGUF tensor data section starts past EOF")
+  }
+  r4_set32(gf, 6, dlo)
+  r4_set32(gf, 7, dhi)
+
+  // Validate all tensor byte ranges against EOF
+  let mut k = 0
+  while k < tcnt {
+    let ti = vec_get(tv, k)
+    u64_add(dlo, dhi, r4_get32(ti, 6), r4_get32(ti, 7), lh)
+    let alo = r4_get32(lh, 0)
+    let ahi = r4_get32(lh, 1)
+    if u64_cmp(alo, ahi, dlo, dhi) < 0 || u64_cmp(alo, ahi, slo, shi) > 0 {
+      r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("GGUF tensor offset exceeds file size")
+    }
+    u64_add(alo, ahi, r4_get32(ti, 8), r4_get32(ti, 9), lh)
+    let elo = r4_get32(lh, 0)
+    let ehi = r4_get32(lh, 1)
+    if u64_cmp(elo, ehi, alo, ahi) < 0 || u64_cmp(elo, ehi, slo, shi) > 0 {
+      r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
+      gguf_close(gf)
+      return gguf_fail("GGUF tensor data exceeds file size")
+    }
+    k = k + 1
+  }
+  r4_free(lh)
+  r4_free(ok_b)
+  r4_free(tmp8)
+  r4_free(cur)
+
+  if gguf_verify_no_overlap(tv) == 0 {
+    gguf_close(gf)
+    return gguf_fail("overlapping GGUF tensors detected")
+  }
+  return gf
+}
+
+//@needs heap
+export fn gguf_is_ok(gf: Int) -> Int {
+  if gf <= 0 { return 0 }
+  return r4_get32(gf, 0)
+}
+
+//@needs heap
+export fn gguf_err_msg(gf: Int) -> Int {
+  if gf <= 0 { return 0 }
+  return r4_get32(gf, 1)
+}
+
+//@needs heap
+export fn gguf_tensor_count(gf: Int) -> Int {
+  if gguf_is_ok(gf) == 0 { return 0 }
+  return vec_len(r4_get32(gf, 15))
+}
+
+//@needs heap
+export fn gguf_tensor_at(gf: Int, idx: Int) -> Int {
+  return vec_get(r4_get32(gf, 15), idx)
+}
+
+//@needs heap
+export fn gguf_find_meta_idx(gf: Int, key: Int) -> Int {
+  if gguf_is_ok(gf) == 0 { return -1 }
+  let mk = r4_get32(gf, 9)
+  let n = vec_len(mk)
+  let mut i = n - 1
+  while i >= 0 {
+    if str_eq(vec_get(mk, i), key) != 0 { return i }
+    i = i - 1
+  }
+  return -1
+}
+
+//@needs heap
+export fn gguf_meta_i32_lit(gf: Int, key_lit: Int, def_val: Int) -> Int {
+  let idx = gguf_find_meta_idx(gf, key_lit)
+  r4_free(key_lit)
+  if idx < 0 { return def_val }
+  return vec_get(r4_get32(gf, 11), idx)
+}
+
+//@needs heap
+export fn gguf_meta_f32_lit(gf: Int, key_lit: Int, def_bits: Int) -> Int {
+  let idx = gguf_find_meta_idx(gf, key_lit)
+  r4_free(key_lit)
+  if idx < 0 { return def_bits }
+  let vt = vec_get(r4_get32(gf, 10), idx)
+  if vt == GT_F32 { return vec_get(r4_get32(gf, 12), idx) }
+  return def_bits
+}
+
+//@needs heap
+export fn gguf_meta_str_lit(gf: Int, key_lit: Int) -> Int {
+  let idx = gguf_find_meta_idx(gf, key_lit)
+  r4_free(key_lit)
+  if idx < 0 { return 0 }
+  return vec_get(r4_get32(gf, 13), idx)
+}
+
+//@needs heap
+export fn gguf_meta_sarr_lit(gf: Int, key_lit: Int) -> Int {
+  let idx = gguf_find_meta_idx(gf, key_lit)
+  r4_free(key_lit)
+  if idx < 0 { return 0 }
+  return vec_get(r4_get32(gf, 14), idx)
+}
+
+//@needs heap
+export fn gguf_find_tensor(gf: Int, name: Int) -> Int {
+  if gguf_is_ok(gf) == 0 { return 0 }
+  let tv = r4_get32(gf, 15)
+  let n = vec_len(tv)
+  let mut i = 0
+  while i < n {
+    let ti = vec_get(tv, i)
+    if str_eq(r4_get32(ti, 0), name) != 0 { return ti }
+    i = i + 1
+  }
+  return 0
+}
+
+//@needs heap
+export fn gguf_find_tensor_lit(gf: Int, name_lit: Int) -> Int {
+  let ti = gguf_find_tensor(gf, name_lit)
+  r4_free(name_lit)
+  return ti
+}
+
+//@needs heap
+export fn gguf_tensor_abs_off(gf: Int, ti: Int, out_lh: Int) -> Int {
+  return u64_add(r4_get32(gf, 6), r4_get32(gf, 7), r4_get32(ti, 6), r4_get32(ti, 7), out_lh)
+}
+
+//@needs heap
+export fn gguf_read_tensor_bytes(gf: Int, ti: Int) -> Int {
+  if gguf_is_ok(gf) == 0 || ti <= 0 { return -1 }
+  let lh = r4_alloc(8)
+  gguf_tensor_abs_off(gf, ti, lh)
+  let h = aether_mmap_read(r4_get32(gf, 2), r4_get32(lh, 0), r4_get32(lh, 1), r4_get32(ti, 8))
+  r4_free(lh)
+  return h
+}
+
+//@needs heap
+export fn gguf_sha256_hex(gf: Int) -> Int {
+  if gguf_is_ok(gf) == 0 { return s_empty() }
+  return aether_mmap_sha256_hex(r4_get32(gf, 2))
+}
+
+//@needs heap
+export fn gguf_inspect_json(gf: Int, path: Int, include_sha: Int) -> Int {
+  let b = buf_new()
+  if gguf_is_ok(gf) == 0 {
+    bp_lit(b, "{\"format\":\"gguf\",\"ok\":false,\"error\":")
+    bp_json_escaped(b, gguf_err_msg(gf))
+    bp_lit(b, "}")
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  bp_lit(b, "{\"format\":\"gguf\",\"ok\":true,\"path\":")
+  bp_json_escaped(b, path)
+  bp_lit(b, ",\"version\":")
+  buf_push_i32(b, r4_get32(gf, 3))
+  bp_lit(b, ",\"alignment\":")
+  buf_push_i32(b, r4_get32(gf, 8))
+  bp_lit(b, ",\"file_size\":")
+  buf_push_i32(b, r4_get32(gf, 4))
+  bp_lit(b, ",\"kv_count\":")
+  buf_push_i32(b, vec_len(r4_get32(gf, 9)))
+  bp_lit(b, ",\"tensor_count\":")
+  let tc = gguf_tensor_count(gf)
+  buf_push_i32(b, tc)
+  let arch = gguf_meta_str_lit(gf, "general.architecture")
+  bp_lit(b, ",\"architecture\":")
+  if arch > 0 { bp_json_escaped(b, arch) } else { bp_lit(b, "\"unknown\"") }
+  if include_sha != 0 {
+    bp_lit(b, ",\"sha256\":")
+    bp_json_str_owned(b, gguf_sha256_hex(gf))
+  }
+  bp_lit(b, ",\"tensors\":[")
+  let mut i = 0
+  while i < tc {
+    if i > 0 { buf_push_byte(b, 44) }
+    let ti = gguf_tensor_at(gf, i)
+    bp_lit(b, "{\"name\":")
+    bp_json_escaped(b, r4_get32(ti, 0))
+    bp_lit(b, ",\"dtype\":")
+    bp_json_str_owned(b, ggml_type_name(r4_get32(ti, 4)))
+    bp_lit(b, ",\"shape\":[")
+    let nd = r4_get32(ti, 1)
+    if nd >= 2 {
+      buf_push_i32(b, r4_get32(ti, 3))
+      buf_push_byte(b, 44)
+      buf_push_i32(b, r4_get32(ti, 2))
+    } else if nd == 1 {
+      buf_push_i32(b, r4_get32(ti, 2))
+    }
+    bp_lit(b, "],\"bytes\":")
+    buf_push_i32(b, r4_get32(ti, 8))
+    buf_push_byte(b, 125)
+    i = i + 1
+  }
+  bp_lit(b, "]}")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

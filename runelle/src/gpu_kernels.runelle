@@ -1,0 +1,68 @@
+program
+// Aether Runelle 1.1.0 standalone GPU kernel module
+// Compiles cleanly with runellec-ptx (--arch sm_80 | sm_120) and runellec-spirv (SPIR-V 1.0)
+// Built-in library compute kernels (native PTX 8.0 / SPIR-V 1.0 backends)
+kernel fn q8_matvec_f32(rows: u32, cols: u32, w_q8: *const i8, row_scales: *const u32, x_f32: *const u32, out: *mut LaneF32) -> i32 {
+  return 0
+}
+kernel fn rmsnorm_f32(rows: u32, cols: u32, x: *const u32, weight: *const u32, eps_bits: u32, out: *mut LaneF32) -> i32 {
+  return 0
+}
+kernel fn fwht256_f32(rows: u32, x: *const u32, out: *mut LaneF32) -> i32 {
+  return 0
+}
+// Custom @gpu kernels compiled directly to PTX and SPIR-V compute shaders
+@gpu kernel fn aether_matvec_f32(w: *const i32, x: *const i32, rows: Int, cols: Int) -> Int {
+  let row = tid()
+  geis cols > 0
+  geis rows >= 0
+  if row >= rows {
+    return 0
+  }
+  let base = row * cols
+  let total = rows * cols
+  let mut acc = 0
+  let mut c = 0
+  while c < cols {
+    let wv = load_i32(w, base + c, total)
+    let xv = load_i32(x, c, cols)
+    acc = acc + (wv * xv)
+    c = c + 1
+  }
+  return acc
+}
+@gpu kernel fn aether_rmsnorm_f32(x: *const i32, weight: *const i32, cols: Int, eps_scale: Int) -> Int {
+  let id = tid()
+  geis cols > 0
+  geis eps_scale > 0
+  if id >= cols {
+    return 0
+  }
+  let mut sq = 0
+  let mut i = 0
+  while i < cols {
+    let v = load_i32(x, i, cols)
+    sq = sq + (v * v)
+    i = i + 1
+  }
+  let denom = (sq / cols) + eps_scale
+  let cur = load_i32(x, id, cols)
+  let wt = load_i32(weight, id, cols)
+  return (cur * wt) / denom
+}
+@gpu kernel fn aether_silu_mul_f32(gate: *const i32, up: *const i32, n: Int, scale: Int) -> Int {
+  let id = tid()
+  geis n >= 0
+  geis scale > 0
+  if id >= n {
+    return 0
+  }
+  let g = load_i32(gate, id, n)
+  let u = load_i32(up, id, n)
+  let mut sig = scale
+  if g < 0 {
+    let ag = -g
+    sig = scale / (1 + (ag / scale))
+  }
+  return ((g * sig) / scale) * u
+}
