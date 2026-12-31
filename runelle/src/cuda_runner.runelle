@@ -1,0 +1,233 @@
+// Aether Runelle 1.1.0 / 1.2: CudaModelRunner wrapping stdlib/stage4/gpu.runelle
+// Wires r4_cuda_init, r4_cuda_load_ptx, r4_cuda_launch_q8_matvec, r4_cuda_launch_rmsnorm,
+// r4_cuda_launch_softmax, CUDA graphs, and r4_cuda_ipc_export with graceful CPU fallback.
+module cuda_runner
+
+export const DEV_AUTO: Int = 0
+export const DEV_CPU: Int = 1
+export const DEV_CUDA: Int = 2
+
+// CudaModelRunner layout (48 bytes = 12 i32 words):
+//   [0]=requested_mode (DEV_AUTO | DEV_CPU | DEV_CUDA)
+//   [1]=active_cuda (1 if CUDA context initialized, 0 if CPU fallback)
+//   [2]=device_idx
+//   [3]=compute_cap (-1 if unavailable)
+//   [4]=ptx_mod_h (-1 if not loaded)
+//   [5]=stream_h (-1 if not created)
+//   [6]=graph_h (-1 if not captured)
+//   [7]=ipc_buf_h (-1 if none)
+//   [8]=err_msg_h (owned string or 0)
+//   [9]=device_name_h (owned string or 0)
+//   [10]=graph_captured (0|1)
+//   [11]=ipc_exported (0|1)
+
+//@needs heap
+export fn cuda_parse_device(s: Int) -> Int {
+  if s <= 0 || r4_len(s) == 0 { return DEV_AUTO }
+  if s_eq_ci_lit(s, "auto") != 0 { return DEV_AUTO }
+  if s_eq_ci_lit(s, "cpu") != 0 { return DEV_CPU }
+  if s_eq_ci_lit(s, "cuda") != 0 || s_eq_ci_lit(s, "gpu") != 0 { return DEV_CUDA }
+  return -1
+}
+
+//@needs heap
+export fn cuda_mode_name(mode: Int) -> Int {
+  if mode == DEV_CPU { return "cpu" }
+  if mode == DEV_CUDA { return "cuda" }
+  return "auto"
+}
+
+//@needs heap
+export fn cuda_runner_free(cr: Int) -> Int {
+  if cr <= 0 { return 0 }
+  let active = r4_get32(cr, 1)
+  let graph_h = r4_get32(cr, 6)
+  if active != 0 && graph_h > 0 { gpu_graph_free(graph_h) }
+  let ipc_buf = r4_get32(cr, 7)
+  if active != 0 && ipc_buf > 0 { gpu_free(ipc_buf) }
+  let mod_h = r4_get32(cr, 4)
+  if active != 0 && mod_h > 0 { gpu_unload_mod(mod_h) }
+  let stream_h = r4_get32(cr, 5)
+  if active != 0 && stream_h > 0 { gpu_stream_destroy(stream_h) }
+  if active != 0 { gpu_shutdown() }
+  let err_h = r4_get32(cr, 8)
+  if err_h > 0 { r4_free(err_h) }
+  let dn = r4_get32(cr, 9)
+  if dn > 0 { r4_free(dn) }
+  r4_free(cr)
+  return 0
+}
+
+//@needs heap
+export fn cuda_runner_new(mode: Int, device_idx: Int) -> Int {
+  let cr = r4_alloc(48)
+  let mut i = 0
+  while i < 12 { r4_set32(cr, i, 0); i = i + 1 }
+  r4_set32(cr, 0, mode)
+  r4_set32(cr, 2, device_idx)
+  r4_set32(cr, 3, -1)
+  r4_set32(cr, 4, -1)
+  r4_set32(cr, 5, -1)
+  r4_set32(cr, 6, -1)
+  r4_set32(cr, 7, -1)
+
+  if mode == DEV_CPU {
+    r4_set32(cr, 9, "cpu")
+    return cr
+  }
+  if mode < 0 {
+    r4_set32(cr, 8, "error: invalid --device (expected auto|cpu|cuda)")
+    r4_set32(cr, 9, "none")
+    return cr
+  }
+
+  let avail = gpu_available()
+  if avail == 0 {
+    if mode == DEV_CUDA {
+      r4_set32(cr, 8, "error: --device cuda requested but no CUDA device/driver is available")
+      r4_set32(cr, 9, "none")
+      return cr
+    }
+    // DEV_AUTO: graceful fallback to multi-threaded CPU
+    r4_set32(cr, 9, "cpu")
+    return cr
+  }
+
+  let ok = gpu_try_init(device_idx)
+  if ok == 0 {
+    if mode == DEV_CUDA {
+      r4_set32(cr, 8, "error: --device cuda requested but CUDA context initialization failed")
+      r4_set32(cr, 9, "none")
+      return cr
+    }
+    r4_set32(cr, 9, "cpu")
+    return cr
+  }
+
+  r4_set32(cr, 1, 1)
+  r4_set32(cr, 3, gpu_compute_cap(device_idx))
+  r4_set32(cr, 5, gpu_stream_create())
+  r4_set32(cr, 9, gpu_device_name_str())
+  return cr
+}
+
+//@needs heap
+export fn cuda_runner_ok(cr: Int) -> Int {
+  if cr <= 0 { return 0 }
+  if r4_get32(cr, 8) > 0 { return 0 }
+  return 1
+}
+
+//@needs heap
+export fn cuda_runner_is_cuda(cr: Int) -> Int {
+  if cr <= 0 { return 0 }
+  return r4_get32(cr, 1)
+}
+
+//@needs heap
+export fn cuda_runner_err(cr: Int) -> Int {
+  if cr <= 0 { return 0 }
+  return r4_get32(cr, 8)
+}
+
+//@needs heap
+export fn cuda_runner_backend_name(cr: Int) -> Int {
+  if cr > 0 && r4_get32(cr, 1) != 0 { return "cuda" }
+  return "cpu"
+}
+
+//@needs heap
+export fn cuda_runner_load_ptx(cr: Int, ptx_src_h: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 || ptx_src_h <= 0 { return -1 }
+  let old = r4_get32(cr, 4)
+  if old > 0 { gpu_unload_mod(old) }
+  let mh = gpu_load_ptx(ptx_src_h)
+  r4_set32(cr, 4, mh)
+  return mh
+}
+
+//@needs heap
+export fn cuda_runner_q8_matvec(cr: Int, rows: Int, cols: Int, w_buf: Int, scales_buf: Int, x_buf: Int, out_buf: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 { return -1 }
+  let mh = r4_get32(cr, 4)
+  if mh <= 0 { return -1 }
+  return gpu_launch_q8_matvec(mh, rows, cols, w_buf, scales_buf, x_buf, out_buf)
+}
+
+//@needs heap
+export fn cuda_runner_rmsnorm(cr: Int, rows: Int, cols: Int, x_buf: Int, w_buf: Int, eps_bits: Int, out_buf: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 { return -1 }
+  let mh = r4_get32(cr, 4)
+  if mh <= 0 { return -1 }
+  return gpu_launch_rmsnorm(mh, rows, cols, x_buf, w_buf, eps_bits, out_buf)
+}
+
+//@needs heap
+export fn cuda_runner_softmax(cr: Int, rows: Int, cols: Int, x_buf: Int, out_buf: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 { return -1 }
+  let mh = r4_get32(cr, 4)
+  if mh <= 0 { return -1 }
+  return gpu_launch_softmax(mh, rows, cols, x_buf, out_buf)
+}
+
+//@needs heap
+export fn cuda_runner_graph_begin(cr: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 { return -1 }
+  let sh = r4_get32(cr, 5)
+  if sh <= 0 { return -1 }
+  return gpu_graph_begin_capture(sh)
+}
+
+//@needs heap
+export fn cuda_runner_graph_end_launch(cr: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 { return -1 }
+  let sh = r4_get32(cr, 5)
+  if sh <= 0 { return -1 }
+  let gh = gpu_graph_end_launch(sh)
+  if gh > 0 {
+    let old = r4_get32(cr, 6)
+    if old > 0 { gpu_graph_free(old) }
+    r4_set32(cr, 6, gh)
+    r4_set32(cr, 10, 1)
+  }
+  return gh
+}
+
+//@needs heap
+export fn cuda_runner_ipc_export(cr: Int, buf_h: Int, out64_h: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 || buf_h <= 0 || out64_h <= 0 { return -1 }
+  let rc = gpu_ipc_export(buf_h, out64_h)
+  if rc == 0 { r4_set32(cr, 11, 1) }
+  return rc
+}
+
+//@needs heap
+export fn cuda_runner_sync(cr: Int) -> Int {
+  if cr <= 0 || r4_get32(cr, 1) == 0 { return 0 }
+  return gpu_sync()
+}
+
+//@needs heap
+export fn cuda_runner_status_json(cr: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"requested_device\":")
+  bp_json_str_owned(b, cuda_mode_name(if cr > 0 { r4_get32(cr, 0) } else { DEV_AUTO }))
+  bp_lit(b, ",\"active_backend\":")
+  bp_json_str_owned(b, cuda_runner_backend_name(cr))
+  bp_lit(b, ",\"cuda_available\":")
+  if gpu_available() != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"device_name\":")
+  if cr > 0 && r4_get32(cr, 9) > 0 { bp_json_escaped(b, r4_get32(cr, 9)) } else { bp_lit(b, "\"none\"") }
+  bp_lit(b, ",\"compute_cap\":")
+  buf_push_i32(b, if cr > 0 { r4_get32(cr, 3) } else { -1 })
+  bp_lit(b, ",\"ptx_loaded\":")
+  if cr > 0 && r4_get32(cr, 4) > 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"graph_captured\":")
+  if cr > 0 && r4_get32(cr, 10) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"ipc_exported\":")
+  if cr > 0 && r4_get32(cr, 11) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  buf_push_byte(b, 125)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

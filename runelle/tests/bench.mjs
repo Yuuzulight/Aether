@@ -82,6 +82,8 @@ try {
   makeTinyGguf(modelPath);
 
   const binSizeBytes = fs.statSync(BIN).size;
+  const devInfo = JSON.parse(execFileSync(BIN, ['devices', '--json'], { encoding: 'utf8' }));
+  const mtThreads = Math.max(1, devInfo.cpu.cores);
 
   // 1. Cold devices --json latency
   const devicesMs = [];
@@ -91,19 +93,34 @@ try {
     devicesMs.push(performance.now() - t0);
   }
 
-  // 2. Matvec kernel throughput & accuracy (F32 vs AQ8_0 vs AQ4_0 vs AQ2_0)
-  const kF32 = [], kQ8 = [], kQ4 = [], kQ2 = [];
+  // 2. Paired 7-trial 1-thread vs multi-thread matvec throughput (1024x1024x10)
+  // Includes F32, AQ8_0, AQ4_0, AQ2_0, Q4_K, and Q6_K.
+  const fmts = ['f32', 'aq8_0', 'aq4_0', 'aq2_0', 'q4_k', 'q6_k'];
+  const k1 = Object.fromEntries(fmts.map((f) => [f, []]));
+  const km = Object.fromEntries(fmts.map((f) => [f, []]));
   let lastKern = null;
   for (let i = 0; i < TRIALS; i++) {
-    const out = JSON.parse(execFileSync(BIN, ['bench-kernels', '--rows', '512', '--cols', '512', '--iters', '25', '--json'], { encoding: 'utf8' }));
-    lastKern = out;
-    kF32.push(out.f32.gflops);
-    kQ8.push(out.aq8_0.gflops);
-    kQ4.push(out.aq4_0.gflops);
-    kQ2.push(out.aq2_0.gflops);
+    const o1 = JSON.parse(execFileSync(BIN, ['bench-kernels', '--rows', '1024', '--cols', '1024', '--iters', '10', '--threads', '1', '--json'], { encoding: 'utf8' }));
+    const om = JSON.parse(execFileSync(BIN, ['bench-kernels', '--rows', '1024', '--cols', '1024', '--iters', '10', '--threads', '0', '--json'], { encoding: 'utf8' }));
+    lastKern = om;
+    for (const f of fmts) {
+      k1[f].push(o1[f].gflops);
+      km[f].push(om[f].gflops);
+    }
   }
 
-  // 3. Tiny-model prefill (8 tokens) + decode (16 tokens)
+  const matvecCompare = {};
+  for (const f of fmts) {
+    const s1 = stats(k1[f]);
+    const sm = stats(km[f]);
+    matvecCompare[f] = {
+      t1_gflops: s1,
+      mt_gflops: sm,
+      median_speedup: s1.median > 0 ? Number((sm.median / s1.median).toFixed(3)) : 0,
+    };
+  }
+
+  // 3. Tiny-model prefill (8 tokens, batched GEMM) + decode (16 tokens)
   const prefillMs = [];
   const decodeTps = [];
   for (let i = 0; i < TRIALS; i++) {
@@ -140,18 +157,17 @@ try {
     engine: 'aether-runelle',
     version: '1.1.0',
     trials: TRIALS,
+    cpu_cores: devInfo.cpu.cores,
+    mt_threads: mtThreads,
     binary_size_bytes: binSizeBytes,
     cold_devices_ms: stats(devicesMs),
-    matvec_512x512x25: {
-      f32_gflops: stats(kF32),
-      aq8_0_gflops: stats(kQ8),
-      aq4_0_gflops: stats(kQ4),
-      aq2_0_gflops: stats(kQ2),
-      accuracy_vs_f32: {
-        aq8_0: { max_abs: lastKern.aq8_0.max_abs, rmse: lastKern.aq8_0.rmse },
-        aq4_0: { max_abs: lastKern.aq4_0.max_abs, rmse: lastKern.aq4_0.rmse },
-        aq2_0: { max_abs: lastKern.aq2_0.max_abs, rmse: lastKern.aq2_0.rmse },
-      },
+    matvec_1024x1024x10_1t_vs_mt: matvecCompare,
+    accuracy_vs_f32: {
+      aq8_0: { max_abs: lastKern.aq8_0.max_abs, rmse: lastKern.aq8_0.rmse },
+      aq4_0: { max_abs: lastKern.aq4_0.max_abs, rmse: lastKern.aq4_0.rmse },
+      aq2_0: { max_abs: lastKern.aq2_0.max_abs, rmse: lastKern.aq2_0.rmse },
+      q4_k: { max_abs: lastKern.q4_k.max_abs, rmse: lastKern.q4_k.rmse },
+      q6_k: { max_abs: lastKern.q6_k.max_abs, rmse: lastKern.q6_k.rmse },
     },
     tiny_model_2L_64d: {
       prefill_8tok_cold_ms: stats(prefillMs),

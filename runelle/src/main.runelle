@@ -1,4 +1,4 @@
-// Aether Runelle 1.1.0: CLI Entrypoint
+// Aether Runelle 1.1.0 / 1.2: CLI Entrypoint
 module main
 
 //@needs heap
@@ -6,15 +6,16 @@ fn print_help() -> Int {
   println_lit("Aether CLI 1.1.0 (Runelle native)")
   println_lit("Usage:")
   println_lit("  aether --help | -h | --version")
-  println_lit("  aether devices [--json]")
+  println_lit("  aether devices [--device auto|cpu|cuda] [--threads N] [--json]")
   println_lit("  aether eval-schedulers [--json]")
   println_lit("  aether inspect <model_file_or_dir> [--json]")
   println_lit("  aether verify <model_file_or_dir> [--json]")
-  println_lit("  aether quantize --model <path> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|trellis2] [--json]")
-  println_lit("  aether forward --model <path> --tokens <csv> [--top-k 5] [--kv-quant none|aq8_0] [--scheduler predictive|lru|lfu|cost_aware|static] [--ctx 512] [--json]")
-  println_lit("  aether generate --model <path> [--prompt <text> | --tokens <csv>] [--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] [--repeat-penalty 1.0] [--seed 42] [--kv-quant none|aq8_0] [--scheduler ...] [--speculative] [--speculative-draft 4] [--json-mode] [--ctx 512] [--json]")
-  println_lit("  aether bench-kernels [--rows 256] [--cols 256] [--iters 40] [--json]")
-  println_lit("  aether serve [--model <path>] [--model-id <id>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--ctx 2048] [--vram-budget-mb 512] [--ram-budget-mb 2048] [--nvme-budget-mb 8192] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0] [--speculative] [--speculative-draft 4]")
+  println_lit("  aether quantize --model <path> --out <dir> [--format aq8_0|aq6_0|aq5_0|aq4_0|aq4_1|aq3_0|aq2_0|trellis2|q4_k|q6_k] [--json]")
+  println_lit("  aether forward --model <path> --tokens <csv> [--top-k 5] [--kv-quant none|aq8_0] [--scheduler predictive|lru|lfu|cost_aware|static] [--ctx 512] [--threads 0] [--device auto|cpu|cuda] [--lora <adapter.gguf>] [--vision-model <path>] [--image <path>] [--logits-out <file.f32>] [--vision-out <file.f32>] [--json]")
+  println_lit("  aether generate --model <path> [--prompt <text> | --tokens <csv>] [--max-tokens 32] [--temp 0.0] [--top-k 40] [--top-p 0.9] [--min-p 0.0] [--repeat-penalty 1.0] [--seed 42] [--kv-quant none|aq8_0] [--scheduler ...] [--threads 0] [--device auto|cpu|cuda] [--lora <adapter.gguf>] [--vision-model <path>] [--image <path>] [--speculative] [--speculative-draft 4] [--json-mode] [--ctx 512] [--json]")
+  println_lit("  aether vision [--vision-model <path>] --image <path> [--vision-out <file.f32>] [--json]")
+  println_lit("  aether bench-kernels [--rows 512] [--cols 512] [--iters 25] [--threads 0] [--json]")
+  println_lit("  aether serve [--model <path>] [--model-id <id>] [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--ctx 2048] [--threads 0] [--device auto|cpu|cuda] [--lora <adapter.gguf>] [--vision-model <path>] [--vram-budget-mb 512] [--ram-budget-mb 2048] [--nvme-budget-mb 8192] [--scheduler predictive|lru|lfu|cost_aware|static] [--kv-quant none|aq8_0] [--speculative] [--speculative-draft 4]")
   return 0
 }
 
@@ -105,6 +106,14 @@ fn cmd_inspect(path: Int, include_sha: Int) -> Int {
 }
 
 //@needs heap
+fn cli_open_vision(vis_p: Int) -> Int {
+  if r4_len(vis_p) > 0 {
+    return vision_load(vis_p)
+  }
+  return vision_create_default()
+}
+
+//@needs heap
 fn main() -> Int {
   let argc = io_argc()
   if argc < 2 {
@@ -124,6 +133,18 @@ fn main() -> Int {
   }
   if s_eq_lit(cmd, "devices") != 0 {
     r4_free(cmd)
+    let threads = cli_flag_i32(argc, "--threads", 0)
+    let dev_s = cli_flag_val_lit(argc, "--device", "auto")
+    let dev_m = cuda_parse_device(dev_s)
+    r4_free(dev_s)
+    aether_set_threads(threads)
+    let cr = cuda_runner_new(dev_m, 0)
+    if cuda_runner_ok(cr) == 0 {
+      eprintln_owned(s_clone(cuda_runner_err(cr)))
+      cuda_runner_free(cr)
+      return 1
+    }
+    cuda_runner_free(cr)
     println_owned(aether_devices_json())
     return 0
   }
@@ -134,10 +155,11 @@ fn main() -> Int {
   }
   if s_eq_lit(cmd, "bench-kernels") != 0 {
     r4_free(cmd)
-    let rows = cli_flag_i32(argc, "--rows", 256)
-    let cols = cli_flag_i32(argc, "--cols", 256)
-    let iters = cli_flag_i32(argc, "--iters", 40)
-    println_owned(aether_bench_matvec_json(rows, cols, iters))
+    let rows = cli_flag_i32(argc, "--rows", 512)
+    let cols = cli_flag_i32(argc, "--cols", 512)
+    let iters = cli_flag_i32(argc, "--iters", 25)
+    let threads = cli_flag_i32(argc, "--threads", 0)
+    println_owned(aether_bench_matvec_mt_json(rows, cols, iters, threads))
     return 0
   }
   if s_eq_lit(cmd, "inspect") != 0 {
@@ -162,6 +184,38 @@ fn main() -> Int {
     r4_free(path)
     return rc
   }
+  if s_eq_lit(cmd, "vision") != 0 {
+    r4_free(cmd)
+    let vis_p = cli_flag_val_lit(argc, "--vision-model", "")
+    let img_p = cli_flag_val_lit(argc, "--image", "")
+    let vis_out = cli_flag_val_lit(argc, "--vision-out", "")
+    let threads = cli_flag_i32(argc, "--threads", 0)
+    aether_set_threads(threads)
+    if r4_len(img_p) == 0 {
+      r4_free(vis_p); r4_free(img_p); r4_free(vis_out)
+      eprintln_lit("error: vision requires --image <path>")
+      return 1
+    }
+    let ve = cli_open_vision(vis_p)
+    r4_free(vis_p)
+    if vision_is_ok(ve) == 0 {
+      eprintln_owned(s_clone(vision_err_msg(ve)))
+      vision_free(ve); r4_free(img_p); r4_free(vis_out)
+      return 1
+    }
+    let vf = vision_encode_file(ve, img_p)
+    r4_free(img_p)
+    let ok = if vf > 0 && r4_get32(vf, 0) != 0 { 1 } else { 0 }
+    if ok != 0 && r4_len(vis_out) > 0 {
+      aether_file_write(vis_out, r4_get32(vf, 6))
+    }
+    r4_free(vis_out)
+    println_owned(vision_feats_json(vf))
+    vision_feats_free(vf)
+    vision_free(ve)
+    if ok != 0 { return 0 }
+    return 1
+  }
   if s_eq_lit(cmd, "quantize") != 0 {
     r4_free(cmd)
     let model_p = cli_flag_val_lit(argc, "--model", "")
@@ -184,13 +238,32 @@ fn main() -> Int {
     let toks_s = cli_flag_val_lit(argc, "--tokens", "1")
     let top_k = cli_flag_i32(argc, "--top-k", 5)
     let ctx = cli_flag_i32(argc, "--ctx", 512)
+    let threads = cli_flag_i32(argc, "--threads", 0)
+    let dev_s = cli_flag_val_lit(argc, "--device", "auto")
+    let lora_p = cli_flag_val_lit(argc, "--lora", "")
+    let vis_p = cli_flag_val_lit(argc, "--vision-model", "")
+    let img_p = cli_flag_val_lit(argc, "--image", "")
+    let logits_out = cli_flag_val_lit(argc, "--logits-out", "")
+    let vis_out = cli_flag_val_lit(argc, "--vision-out", "")
     let kv_s = cli_flag_val_lit(argc, "--kv-quant", "none")
     let sch_s = cli_flag_val_lit(argc, "--scheduler", "predictive")
     let kv_q = if s_eq_ci_lit(kv_s, "aq8_0") != 0 || s_eq_ci_lit(kv_s, "q8_0") != 0 { 1 } else { 0 }
     let sch_p = sched_parse_policy(sch_s)
-    r4_free(kv_s); r4_free(sch_s)
+    let dev_m = cuda_parse_device(dev_s)
+    r4_free(kv_s); r4_free(sch_s); r4_free(dev_s)
+
+    let cr = cuda_runner_new(dev_m, 0)
+    if cuda_runner_ok(cr) == 0 {
+      eprintln_owned(s_clone(cuda_runner_err(cr)))
+      cuda_runner_free(cr)
+      r4_free(model_p); r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p); r4_free(logits_out); r4_free(vis_out)
+      return 1
+    }
+    let eff_t = aether_set_threads(threads)
+
     if r4_len(model_p) == 0 {
-      r4_free(model_p); r4_free(toks_s)
+      cuda_runner_free(cr)
+      r4_free(model_p); r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p); r4_free(logits_out); r4_free(vis_out)
       eprintln_lit("error: forward requires --model <path>")
       return 1
     }
@@ -198,16 +271,69 @@ fn main() -> Int {
     r4_free(model_p)
     if model_is_ok(m) == 0 {
       eprintln_owned(s_clone(model_err_msg(m)))
-      model_free(m)
-      r4_free(toks_s)
+      model_free(m); cuda_runner_free(cr)
+      r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p); r4_free(logits_out); r4_free(vis_out)
       return 1
     }
+    model_set_cuda(m, cr)
+    model_set_threads(m, eff_t)
+
+    let mut la = 0
+    if r4_len(lora_p) > 0 {
+      let lcfg = r4_alloc(24)
+      model_fill_lora_cfg(m, lcfg)
+      la = lora_load(lora_p, lcfg)
+      r4_free(lcfg)
+      if lora_is_ok(la) == 0 {
+        eprintln_owned(s_clone(lora_err_msg(la)))
+        lora_free(la); model_free(m); cuda_runner_free(cr)
+        r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p); r4_free(logits_out); r4_free(vis_out)
+        return 1
+      }
+      model_set_lora(m, la)
+    }
+    r4_free(lora_p)
+
+    if r4_len(img_p) > 0 {
+      let ve = cli_open_vision(vis_p)
+      if vision_is_ok(ve) == 0 {
+        eprintln_owned(s_clone(vision_err_msg(ve)))
+        vision_free(ve); if la > 0 { lora_free(la) }; model_free(m); cuda_runner_free(cr)
+        r4_free(toks_s); r4_free(vis_p); r4_free(img_p); r4_free(logits_out); r4_free(vis_out)
+        return 1
+      }
+      let vf = vision_encode_file(ve, img_p)
+      if vf <= 0 || r4_get32(vf, 0) == 0 {
+        eprintln_owned(if vf > 0 && r4_get32(vf, 1) > 0 { s_clone(r4_get32(vf, 1)) } else { "vision encode failed" })
+        vision_feats_free(vf); vision_free(ve); if la > 0 { lora_free(la) }; model_free(m); cuda_runner_free(cr)
+        r4_free(toks_s); r4_free(vis_p); r4_free(img_p); r4_free(logits_out); r4_free(vis_out)
+        return 1
+      }
+      if r4_len(vis_out) > 0 { aether_file_write(vis_out, r4_get32(vf, 6)) }
+      vision_feats_free(vf)
+      vision_free(ve)
+    }
+    r4_free(vis_p); r4_free(img_p); r4_free(vis_out)
+
     let tv = s_parse_csv_ints(toks_s)
     r4_free(toks_s)
     if vec_len(tv) == 0 { vec_push(tv, 1) }
-    println_owned(model_forward_json(m, tv, top_k))
+    let out_j = model_forward_json(m, tv, top_k)
+    if r4_len(logits_out) > 0 {
+      let logits = vec_get(r4_get32(m, 29), 8)
+      if aether_file_write(logits_out, logits) < 0 {
+        eprintln_lit("error: failed to write --logits-out file")
+        r4_free(out_j); r4_free(logits_out); vec_free(tv)
+        if la > 0 { lora_free(la) }; model_free(m); cuda_runner_free(cr)
+        return 1
+      }
+    }
+    r4_free(logits_out)
+    println_owned(out_j)
     vec_free(tv)
+    if la > 0 { lora_free(la) }
     model_free(m)
+    cuda_runner_free(cr)
     return 0
   }
   if s_eq_lit(cmd, "generate") != 0 {
@@ -223,6 +349,11 @@ fn main() -> Int {
     let rep_b = cli_flag_f32(argc, "--repeat-penalty", aether_f32_from_i32(1))
     let seed = cli_flag_i32(argc, "--seed", 42)
     let ctx = cli_flag_i32(argc, "--ctx", 512)
+    let threads = cli_flag_i32(argc, "--threads", 0)
+    let dev_s = cli_flag_val_lit(argc, "--device", "auto")
+    let lora_p = cli_flag_val_lit(argc, "--lora", "")
+    let vis_p = cli_flag_val_lit(argc, "--vision-model", "")
+    let img_p = cli_flag_val_lit(argc, "--image", "")
     let json_mode = cli_has_flag(argc, "--json-mode")
     let spec = cli_has_flag(argc, "--speculative")
     let draft_k = cli_flag_i32(argc, "--speculative-draft", 4)
@@ -230,9 +361,21 @@ fn main() -> Int {
     let sch_s = cli_flag_val_lit(argc, "--scheduler", "predictive")
     let kv_q = if s_eq_ci_lit(kv_s, "aq8_0") != 0 || s_eq_ci_lit(kv_s, "q8_0") != 0 { 1 } else { 0 }
     let sch_p = sched_parse_policy(sch_s)
-    r4_free(kv_s); r4_free(sch_s)
+    let dev_m = cuda_parse_device(dev_s)
+    r4_free(kv_s); r4_free(sch_s); r4_free(dev_s)
+
+    let cr = cuda_runner_new(dev_m, 0)
+    if cuda_runner_ok(cr) == 0 {
+      eprintln_owned(s_clone(cuda_runner_err(cr)))
+      cuda_runner_free(cr)
+      r4_free(model_p); r4_free(prompt_s); r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p)
+      return 1
+    }
+    let eff_t = aether_set_threads(threads)
+
     if r4_len(model_p) == 0 {
-      r4_free(model_p); r4_free(prompt_s); r4_free(toks_s)
+      cuda_runner_free(cr)
+      r4_free(model_p); r4_free(prompt_s); r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p)
       eprintln_lit("error: generate requires --model <path>")
       return 1
     }
@@ -240,12 +383,57 @@ fn main() -> Int {
     r4_free(model_p)
     if model_is_ok(m) == 0 {
       eprintln_owned(s_clone(model_err_msg(m)))
-      model_free(m)
-      r4_free(prompt_s); r4_free(toks_s)
+      model_free(m); cuda_runner_free(cr)
+      r4_free(prompt_s); r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p)
       return 1
     }
-    let prompt_ids = if r4_len(toks_s) > 0 { s_parse_csv_ints(toks_s) } else { tok_encode(r4_get32(m, 5), prompt_s, 1) }
-    r4_free(prompt_s); r4_free(toks_s)
+    model_set_cuda(m, cr)
+    model_set_threads(m, eff_t)
+
+    let mut la = 0
+    if r4_len(lora_p) > 0 {
+      let lcfg = r4_alloc(24)
+      model_fill_lora_cfg(m, lcfg)
+      la = lora_load(lora_p, lcfg)
+      r4_free(lcfg)
+      if lora_is_ok(la) == 0 {
+        eprintln_owned(s_clone(lora_err_msg(la)))
+        lora_free(la); model_free(m); cuda_runner_free(cr)
+        r4_free(prompt_s); r4_free(toks_s); r4_free(lora_p); r4_free(vis_p); r4_free(img_p)
+        return 1
+      }
+      model_set_lora(m, la)
+    }
+    r4_free(lora_p)
+
+    let mut eff_prompt = s_clone(prompt_s)
+    r4_free(prompt_s)
+    if r4_len(img_p) > 0 {
+      let ve = cli_open_vision(vis_p)
+      if vision_is_ok(ve) == 0 {
+        eprintln_owned(s_clone(vision_err_msg(ve)))
+        vision_free(ve); if la > 0 { lora_free(la) }; model_free(m); cuda_runner_free(cr)
+        r4_free(eff_prompt); r4_free(toks_s); r4_free(vis_p); r4_free(img_p)
+        return 1
+      }
+      let vf = vision_encode_file(ve, img_p)
+      if vf <= 0 || r4_get32(vf, 0) == 0 {
+        eprintln_owned(if vf > 0 && r4_get32(vf, 1) > 0 { s_clone(r4_get32(vf, 1)) } else { "vision encode failed" })
+        vision_feats_free(vf); vision_free(ve); if la > 0 { lora_free(la) }; model_free(m); cuda_runner_free(cr)
+        r4_free(eff_prompt); r4_free(toks_s); r4_free(vis_p); r4_free(img_p)
+        return 1
+      }
+      let nl_s = "\n"
+      let tagged = str_concat(r4_get32(vf, 9), nl_s)
+      r4_free(nl_s)
+      eff_prompt = s_cat_free_both(tagged, eff_prompt)
+      vision_feats_free(vf)
+      vision_free(ve)
+    }
+    r4_free(vis_p); r4_free(img_p)
+
+    let prompt_ids = if r4_len(toks_s) > 0 { s_parse_csv_ints(toks_s) } else { tok_encode(r4_get32(m, 5), eff_prompt, 1) }
+    r4_free(eff_prompt); r4_free(toks_s)
     if vec_len(prompt_ids) == 0 { vec_push(prompt_ids, 1) }
     let params = r4_alloc(20)
     r4_set32(params, 0, temp_b)
@@ -257,7 +445,9 @@ fn main() -> Int {
     println_owned(generate_json(m, prompt_ids, max_tok, params, seed, spec_cfg))
     r4_free(params)
     vec_free(prompt_ids)
+    if la > 0 { lora_free(la) }
     model_free(m)
+    cuda_runner_free(cr)
     return 0
   }
   if s_eq_lit(cmd, "serve") != 0 {
@@ -268,6 +458,10 @@ fn main() -> Int {
     let port = cli_flag_i32(argc, "--port", 8080)
     let api_key = cli_flag_val_lit(argc, "--api-key", "")
     let ctx = cli_flag_i32(argc, "--ctx", 2048)
+    let threads = cli_flag_i32(argc, "--threads", 0)
+    let dev_s = cli_flag_val_lit(argc, "--device", "auto")
+    let lora_p = cli_flag_val_lit(argc, "--lora", "")
+    let vis_p = cli_flag_val_lit(argc, "--vision-model", "")
     let vmb = cli_flag_i32(argc, "--vram-budget-mb", 512)
     let rmb = cli_flag_i32(argc, "--ram-budget-mb", 2048)
     let nmb = cli_flag_i32(argc, "--nvme-budget-mb", 8192)
@@ -277,21 +471,80 @@ fn main() -> Int {
     let sch_s = cli_flag_val_lit(argc, "--scheduler", "predictive")
     let kv_q = if s_eq_ci_lit(kv_s, "aq8_0") != 0 || s_eq_ci_lit(kv_s, "q8_0") != 0 { 1 } else { 0 }
     let sch_p = sched_parse_policy(sch_s)
-    r4_free(kv_s); r4_free(sch_s)
+    let dev_m = cuda_parse_device(dev_s)
+    r4_free(kv_s); r4_free(sch_s); r4_free(dev_s)
+
+    let cr = cuda_runner_new(dev_m, 0)
+    if cuda_runner_ok(cr) == 0 {
+      eprintln_owned(s_clone(cuda_runner_err(cr)))
+      cuda_runner_free(cr)
+      r4_free(model_p); r4_free(model_id); r4_free(host); r4_free(api_key); r4_free(lora_p); r4_free(vis_p)
+      return 1
+    }
+    let eff_t = aether_set_threads(threads)
 
     let mut m = 0
     if r4_len(model_p) > 0 {
       m = model_load(model_p, ctx, kv_q, sch_p, vmb, rmb, nmb)
       if model_is_ok(m) == 0 {
         eprintln_owned(s_clone(model_err_msg(m)))
-        model_free(m)
-        r4_free(model_p); r4_free(model_id); r4_free(host); r4_free(api_key)
+        model_free(m); cuda_runner_free(cr)
+        r4_free(model_p); r4_free(model_id); r4_free(host); r4_free(api_key); r4_free(lora_p); r4_free(vis_p)
+        return 1
+      }
+      model_set_cuda(m, cr)
+      model_set_threads(m, eff_t)
+    }
+    r4_free(model_p)
+
+    let mut la = 0
+    if r4_len(lora_p) > 0 {
+      if m <= 0 {
+        eprintln_lit("error: --lora requires --model when starting serve")
+        cuda_runner_free(cr)
+        r4_free(model_id); r4_free(host); r4_free(api_key); r4_free(lora_p); r4_free(vis_p)
+        return 1
+      }
+      let lcfg = r4_alloc(24)
+      model_fill_lora_cfg(m, lcfg)
+      la = lora_load(lora_p, lcfg)
+      r4_free(lcfg)
+      if lora_is_ok(la) == 0 {
+        eprintln_owned(s_clone(lora_err_msg(la)))
+        lora_free(la); model_free(m); cuda_runner_free(cr)
+        r4_free(model_id); r4_free(host); r4_free(api_key); r4_free(lora_p); r4_free(vis_p)
+        return 1
+      }
+      model_set_lora(m, la)
+    }
+    r4_free(lora_p)
+
+    let mut ve = 0
+    if r4_len(vis_p) > 0 {
+      ve = vision_load(vis_p)
+      if vision_is_ok(ve) == 0 {
+        eprintln_owned(s_clone(vision_err_msg(ve)))
+        vision_free(ve); if la > 0 { lora_free(la) }; if m > 0 { model_free(m) }; cuda_runner_free(cr)
+        r4_free(model_id); r4_free(host); r4_free(api_key); r4_free(vis_p)
         return 1
       }
     }
-    r4_free(model_p)
-    let rc = server_run(m, model_id, host, port, api_key, spec, draft_k)
-    if m > 0 { model_free(m) }
+    r4_free(vis_p)
+
+    let scfg = r4_alloc(44)
+    r4_set32(scfg, 0, ve)
+    r4_set32(scfg, 1, la)
+    r4_set32(scfg, 2, cr)
+    r4_set32(scfg, 3, ctx)
+    r4_set32(scfg, 4, kv_q)
+    r4_set32(scfg, 5, sch_p)
+    r4_set32(scfg, 6, vmb)
+    r4_set32(scfg, 7, rmb)
+    r4_set32(scfg, 8, nmb)
+    r4_set32(scfg, 9, eff_t)
+    r4_set32(scfg, 10, dev_m)
+    let rc = server_run_ex(m, model_id, host, port, api_key, spec, draft_k, scfg)
+    r4_free(scfg)
     r4_free(model_id); r4_free(host); r4_free(api_key)
     return rc
   }

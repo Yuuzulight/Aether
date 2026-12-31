@@ -37,9 +37,9 @@ export fn ggml_type_info(tid: Int, out_h: Int) -> Int {
   else if tid == 9 { bs = 32; tb = 36; fm = -1 } // Q8_1
   else if tid == 10 { bs = 256; tb = 84; fm = -1 } // Q2_K
   else if tid == 11 { bs = 256; tb = 110; fm = -1 } // Q3_K
-  else if tid == 12 { bs = 256; tb = 144; fm = -1 } // Q4_K
+  else if tid == 12 { bs = 256; tb = 144; fm = AE_FMT_Q4_K } // Q4_K
   else if tid == 13 { bs = 256; tb = 176; fm = -1 } // Q5_K
-  else if tid == 14 { bs = 256; tb = 210; fm = -1 } // Q6_K
+  else if tid == 14 { bs = 256; tb = 210; fm = AE_FMT_Q6_K } // Q6_K
   else if tid == 15 { bs = 256; tb = 292; fm = -1 } // Q8_K
   else if tid == 24 { bs = 1; tb = 1; fm = -1 } // I8
   else if tid == 25 { bs = 1; tb = 2; fm = -1 } // I16
@@ -97,13 +97,13 @@ fn gc_has(cur: Int, n: Int) -> Int {
   let phi = r4_get32(cur, 2)
   let slo = r4_get32(cur, 3)
   let shi = r4_get32(cur, 4)
-  if u64_cmp(plo, phi, slo, shi) > 0 { return 0 }
+  if u64_cmp_pair(plo, phi, slo, shi) > 0 { return 0 }
   let tmp = r4_get32(cur, 5)
   u64_add(plo, phi, n, 0, tmp)
   let nlo = r4_get32(tmp, 0)
   let nhi = r4_get32(tmp, 1)
-  if u64_cmp(nlo, nhi, plo, phi) < 0 { return 0 } // overflow
-  if u64_cmp(nlo, nhi, slo, shi) > 0 { return 0 }
+  if u64_cmp_pair(nlo, nhi, plo, phi) < 0 { return 0 } // overflow
+  if u64_cmp_pair(nlo, nhi, slo, shi) > 0 { return 0 }
   return 1
 }
 
@@ -217,8 +217,12 @@ fn gguf_read_value(cur: Int, vtype: Int, depth: Int, capture_sarr: Int, out_slot
   } else if vtype == GT_U64 || vtype == GT_I64 || vtype == GT_F64 {
     let lh = r4_alloc(8)
     ok = gc_read_u64(cur, lh)
-    if ok != 0 && out_slot > 0 && vtype != GT_F64 {
-      r4_set32(out_slot, 0, r4_get32(lh, 0))
+    if ok != 0 && out_slot > 0 {
+      if vtype == GT_F64 {
+        r4_set32(out_slot, 1, aether_f64_bits_to_f32_bits(r4_get32(lh, 0), r4_get32(lh, 1)))
+      } else {
+        r4_set32(out_slot, 0, r4_get32(lh, 0))
+      }
     }
     r4_free(lh)
   } else if vtype == GT_STR {
@@ -240,6 +244,8 @@ fn gguf_read_value(cur: Int, vtype: Int, depth: Int, capture_sarr: Int, out_slot
     let mut sarr = 0
     if capture_sarr != 0 && et == GT_STR && lo <= 65536 {
       sarr = vec_with_cap(if lo < 8 { 8 } else { lo })
+    } else if capture_sarr != 0 && (et == GT_F32 || et == GT_F64) && lo <= 64 {
+      sarr = vec_with_cap(if lo < 4 { 4 } else { lo })
     }
     let elem_slot = r4_alloc(16)
     let mut i = 0
@@ -253,8 +259,12 @@ fn gguf_read_value(cur: Int, vtype: Int, depth: Int, capture_sarr: Int, out_slot
       if eok == 0 { ok = 0; break }
       let es = r4_get32(elem_slot, 2)
       let ea = r4_get32(elem_slot, 3)
-      if sarr > 0 && es > 0 {
+      if sarr > 0 && et == GT_STR && es > 0 {
         vec_push(sarr, es)
+      } else if sarr > 0 && (et == GT_F32 || et == GT_F64) {
+        let fb = r4_alloc(4)
+        r4_set32(fb, 0, r4_get32(elem_slot, 1))
+        vec_push(sarr, fb)
       } else if es > 0 {
         r4_free(es)
       }
@@ -337,6 +347,8 @@ fn gguf_fail(msg_lit: Int) -> Int {
 fn gguf_should_capture_array(key: Int) -> Int {
   if s_eq_lit(key, "tokenizer.ggml.tokens") != 0 { return 1 }
   if s_eq_lit(key, "tokenizer.ggml.merges") != 0 { return 1 }
+  if s_eq_lit(key, "clip.vision.image_mean") != 0 { return 1 }
+  if s_eq_lit(key, "clip.vision.image_std") != 0 { return 1 }
   return 0
 }
 
@@ -382,7 +394,7 @@ fn gguf_verify_no_overlap(tensors: Int) -> Int {
           u64_add(b_alo, b_ahi, b_sz, b_shi, tmp)
           let b_elo = r4_get32(tmp, 0)
           let b_ehi = r4_get32(tmp, 1)
-          if u64_cmp(a_alo, a_ahi, b_elo, b_ehi) < 0 && u64_cmp(b_alo, b_ahi, a_elo, a_ehi) < 0 {
+          if u64_cmp_pair(a_alo, a_ahi, b_elo, b_ehi) < 0 && u64_cmp_pair(b_alo, b_ahi, a_elo, a_ehi) < 0 {
             r4_free(tmp)
             return 0
           }
@@ -610,7 +622,7 @@ export fn gguf_open(path: Int) -> Int {
   u64_add(plo, phi, mask, 0, lh)
   let dlo = r4_get32(lh, 0) & (~mask)
   let dhi = r4_get32(lh, 1)
-  if u64_cmp(dlo, dhi, slo, shi) > 0 {
+  if u64_cmp_pair(dlo, dhi, slo, shi) > 0 {
     r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
     gguf_close(gf)
     return gguf_fail("GGUF tensor data section starts past EOF")
@@ -625,7 +637,7 @@ export fn gguf_open(path: Int) -> Int {
     u64_add(dlo, dhi, r4_get32(ti, 6), r4_get32(ti, 7), lh)
     let alo = r4_get32(lh, 0)
     let ahi = r4_get32(lh, 1)
-    if u64_cmp(alo, ahi, dlo, dhi) < 0 || u64_cmp(alo, ahi, slo, shi) > 0 {
+    if u64_cmp_pair(alo, ahi, dlo, dhi) < 0 || u64_cmp_pair(alo, ahi, slo, shi) > 0 {
       r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
       gguf_close(gf)
       return gguf_fail("GGUF tensor offset exceeds file size")
@@ -633,7 +645,7 @@ export fn gguf_open(path: Int) -> Int {
     u64_add(alo, ahi, r4_get32(ti, 8), r4_get32(ti, 9), lh)
     let elo = r4_get32(lh, 0)
     let ehi = r4_get32(lh, 1)
-    if u64_cmp(elo, ehi, alo, ahi) < 0 || u64_cmp(elo, ehi, slo, shi) > 0 {
+    if u64_cmp_pair(elo, ehi, alo, ahi) < 0 || u64_cmp_pair(elo, ehi, slo, shi) > 0 {
       r4_free(lh); r4_free(ok_b); r4_free(tmp8); r4_free(cur)
       gguf_close(gf)
       return gguf_fail("GGUF tensor data exceeds file size")
@@ -689,6 +701,14 @@ export fn gguf_find_meta_idx(gf: Int, key: Int) -> Int {
 }
 
 //@needs heap
+export fn gguf_meta_has_lit(gf: Int, key_lit: Int) -> Int {
+  let idx = gguf_find_meta_idx(gf, key_lit)
+  r4_free(key_lit)
+  if idx >= 0 { return 1 }
+  return 0
+}
+
+//@needs heap
 export fn gguf_meta_i32_lit(gf: Int, key_lit: Int, def_val: Int) -> Int {
   let idx = gguf_find_meta_idx(gf, key_lit)
   r4_free(key_lit)
@@ -702,7 +722,10 @@ export fn gguf_meta_f32_lit(gf: Int, key_lit: Int, def_bits: Int) -> Int {
   r4_free(key_lit)
   if idx < 0 { return def_bits }
   let vt = vec_get(r4_get32(gf, 10), idx)
-  if vt == GT_F32 { return vec_get(r4_get32(gf, 12), idx) }
+  if vt == GT_F32 || vt == GT_F64 { return vec_get(r4_get32(gf, 12), idx) }
+  if vt == GT_U32 || vt == GT_I32 || vt == GT_U64 || vt == GT_I64 {
+    return aether_f32_from_i32(vec_get(r4_get32(gf, 11), idx))
+  }
   return def_bits
 }
 

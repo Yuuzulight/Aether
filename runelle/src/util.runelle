@@ -30,7 +30,10 @@ extern fn aether_f16_to_f32_bits(u16: Int) -> Int
 extern fn aether_f32_to_f16_bits(b: Int) -> Int
 extern fn aether_bf16_to_f32_bits(u16: Int) -> Int
 extern fn aether_f32_to_bf16_bits(b: Int) -> Int
+extern fn aether_f64_bits_to_f32_bits(lo: Int, hi: Int) -> Int
 extern fn aether_f32_fmt(bits: Int, prec: Int) -> Int
+extern fn aether_vec_all_finite(f32_h: Int, count: Int) -> Int
+extern fn aether_vec_l2_norm(f32_h: Int, count: Int) -> Int
 
 extern fn aether_quant_row_bytes(fmt: Int, cols: Int) -> Int
 extern fn aether_quantize_row(fmt: Int, f32_src_h: Int, dst_h: Int, dst_off: Int, cols: Int) -> Int
@@ -51,8 +54,13 @@ extern fn aether_mmap_get_u32_le(mh: Int, off_lo: Int, off_hi: Int) -> Int
 extern fn aether_mmap_sha256_hex(mh: Int) -> Int
 extern fn aether_sha256_hex(data_h: Int) -> Int
 
+extern fn aether_set_threads(n: Int) -> Int
+extern fn aether_get_threads() -> Int
 extern fn aether_matvec(fmt: Int, w_h: Int, rows: Int, cols: Int, x_h: Int, out_h: Int) -> Int
 extern fn aether_matvec_mmap(fmt: Int, mh: Int, off_lo: Int, off_hi: Int, rows: Int, cols: Int, x_h: Int, out_h: Int) -> Int
+extern fn aether_gemm_mmap(fmt: Int, mh: Int, off_lo: Int, off_hi: Int, rows: Int, cols: Int, x_batch_h: Int, out_h: Int) -> Int
+extern fn aether_linear_batch_f32(w_h: Int, x_h: Int, b_h: Int, out_h: Int, m_rows: Int, in_dim: Int, out_dim: Int) -> Int
+extern fn aether_lora_apply(x_h: Int, a_h: Int, b_h: Int, out_h: Int, in_dim: Int, out_dim: Int, rank: Int, scale_bits: Int) -> Int
 extern fn aether_embed_lookup_mmap(fmt: Int, mh: Int, off_lo: Int, off_hi: Int, token_id: Int, dim: Int, out_h: Int) -> Int
 
 extern fn aether_rmsnorm(x_h: Int, w_h: Int, count: Int, eps_bits: Int, out_h: Int) -> Int
@@ -68,6 +76,19 @@ extern fn aether_argmax(x_h: Int, count: Int) -> Int
 extern fn aether_topk_indices(x_h: Int, count: Int, k: Int, out_idx_h: Int, out_val_h: Int) -> Int
 extern fn aether_sample_token(logits_h: Int, vocab: Int, params_h: Int, hist_h: Int, hist_len: Int, mask_h: Int, rng_h: Int) -> Int
 
+extern fn aether_b64_decode(src_h: Int, max_bytes: Int) -> Int
+extern fn aether_decode_raster_rgb(bytes_h: Int, max_dim: Int, out_wh_h: Int) -> Int
+extern fn aether_rgba_to_rgb_f32(rgba_h: Int, width: Int, height: Int, out_h: Int) -> Int
+extern fn aether_vision_resize_norm(rgb_h: Int, src_w: Int, src_h: Int, dst_w: Int, dst_h: Int, mean_h: Int, std_h: Int, out_h: Int) -> Int
+extern fn aether_vision_extract_patches_hwc(rgb_h: Int, w: Int, h: Int, patch: Int, out_h: Int) -> Int
+extern fn aether_vision_extract_patches_chw(rgb_h: Int, grid_hw: Int, patch_merge: Int, out_h: Int) -> Int
+extern fn aether_vision_pool_mean(patches_h: Int, num_patches: Int, dim: Int, out_pooled_h: Int) -> Int
+extern fn aether_vision_pos_interp(hidden_h: Int, pos_h: Int, pos_side: Int, grid_hw: Int, merge: Int, embed_dim: Int) -> Int
+extern fn aether_layernorm_rows(src_h: Int, w_h: Int, b_h: Int, dst_h: Int, rows: Int, dim: Int, eps_bits: Int) -> Int
+extern fn aether_gelu_inplace(buf_h: Int, count: Int, use_tanh: Int) -> Int
+extern fn aether_vision_rope2d(qkv_h: Int, grid_hw: Int, merge: Int, num_heads: Int, head_dim: Int) -> Int
+extern fn aether_vision_attn(qkv_h: Int, attn_out_h: Int, n_tokens: Int, num_heads: Int, head_dim: Int) -> Int
+
 extern fn aether_clock_ns_lo() -> Int
 extern fn aether_clock_ns_hi() -> Int
 extern fn aether_clock_ms() -> Int
@@ -77,6 +98,7 @@ extern fn aether_ram_avail_mb() -> Int
 extern fn aether_peak_rss_kb() -> Int
 extern fn aether_devices_json() -> Int
 extern fn aether_bench_matvec_json(rows: Int, cols: Int, iters: Int) -> Int
+extern fn aether_bench_matvec_mt_json(rows: Int, cols: Int, iters: Int, threads: Int) -> Int
 
 extern fn aether_file_exists(path_h: Int) -> Int
 extern fn aether_is_dir(path_h: Int) -> Int
@@ -109,6 +131,8 @@ export const AE_FMT_AQ6_0: Int = 7
 export const AE_FMT_AQ5_0: Int = 8
 export const AE_FMT_AQ3_0: Int = 9
 export const AE_FMT_TRELLIS2: Int = 10
+export const AE_FMT_Q4_K: Int = 11
+export const AE_FMT_Q6_K: Int = 12
 
 // --- Pure Integer Helpers ---
 
@@ -161,7 +185,7 @@ fn u64_add(alo: Int, ahi: Int, blo: Int, bhi: Int, out_h: Int) -> Int {
 
 // Unsigned 64-bit compare: -1 if a < b, 0 if eq, 1 if a > b
 //@pure
-fn u64_cmp(alo: Int, ahi: Int, blo: Int, bhi: Int) -> Int {
+fn u64_cmp_pair(alo: Int, ahi: Int, blo: Int, bhi: Int) -> Int {
   if ahi != bhi {
     if u_u32_lt(ahi, bhi) != 0 { return -1 }
     return 1

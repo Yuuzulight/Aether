@@ -1,5 +1,5 @@
 program
-// Aether Runelle 1.1.0 standalone GPU kernel module
+// Aether Runelle 1.1.0 / 1.2 standalone GPU kernel module
 // Compiles cleanly with runellec-ptx (--arch sm_80 | sm_120) and runellec-spirv (SPIR-V 1.0)
 // Built-in library compute kernels (native PTX 8.0 / SPIR-V 1.0 backends)
 kernel fn q8_matvec_f32(rows: u32, cols: u32, w_q8: *const i8, row_scales: *const u32, x_f32: *const u32, out: *mut LaneF32) -> i32 {
@@ -30,6 +30,26 @@ kernel fn fwht256_f32(rows: u32, x: *const u32, out: *mut LaneF32) -> i32 {
     c = c + 1
   }
   return acc
+}
+@gpu kernel fn aether_q8_matvec_f32(w_q8: *const i32, scales: *const i32, x: *const i32, rows: Int, cols: Int) -> Int {
+  let row = tid()
+  geis cols > 0
+  geis rows >= 0
+  if row >= rows {
+    return 0
+  }
+  let base = row * cols
+  let total = rows * cols
+  let mut acc = 0
+  let mut c = 0
+  while c < cols {
+    let qv = load_i32(w_q8, base + c, total)
+    let xv = load_i32(x, c, cols)
+    acc = acc + (qv * xv)
+    c = c + 1
+  }
+  let sc = load_i32(scales, row, rows)
+  return (acc * sc) / 127
 }
 @gpu kernel fn aether_rmsnorm_f32(x: *const i32, weight: *const i32, cols: Int, eps_scale: Int) -> Int {
   let id = tid()
@@ -65,4 +85,58 @@ kernel fn fwht256_f32(rows: u32, x: *const u32, out: *mut LaneF32) -> i32 {
     sig = scale / (1 + (ag / scale))
   }
   return ((g * sig) / scale) * u
+}
+@gpu kernel fn aether_rope_f32(x: *const i32, cos_tab: *const i32, sin_tab: *const i32, total: Int, half_dim: Int) -> Int {
+  let id = tid()
+  geis total >= 0
+  geis half_dim > 0
+  if id >= total {
+    return 0
+  }
+  let head_dim = half_dim * 2
+  let idx_in_head = id % head_dim
+  let mut pair_idx = idx_in_head
+  if idx_in_head >= half_dim {
+    pair_idx = idx_in_head - half_dim
+  }
+  let c = load_i32(cos_tab, pair_idx, half_dim)
+  let s = load_i32(sin_tab, pair_idx, half_dim)
+  let cur = load_i32(x, id, total)
+  if idx_in_head < half_dim {
+    let partner = load_i32(x, id + half_dim, total)
+    return ((cur * c) - (partner * s)) / 10000
+  }
+  let partner2 = load_i32(x, id - half_dim, total)
+  return ((partner2 * s) + (cur * c)) / 10000
+}
+@gpu kernel fn aether_softmax_f32(x: *const i32, cols: Int, scale: Int) -> Int {
+  let id = tid()
+  geis cols > 0
+  geis scale > 0
+  if id >= cols {
+    return 0
+  }
+  let mut mx = load_i32(x, 0, cols)
+  let mut i = 1
+  while i < cols {
+    let v = load_i32(x, i, cols)
+    if v > mx {
+      mx = v
+    }
+    i = i + 1
+  }
+  let mut denom = 0
+  let mut j = 0
+  while j < cols {
+    let d = mx - load_i32(x, j, cols)
+    let wt = (scale * scale) / (scale + d)
+    denom = denom + wt
+    j = j + 1
+  }
+  if denom <= 0 {
+    return 0
+  }
+  let my_d = mx - load_i32(x, id, cols)
+  let my_w = (scale * scale) / (scale + my_d)
+  return (my_w * scale) / denom
 }

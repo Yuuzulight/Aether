@@ -1,0 +1,737 @@
+// Aether Runelle 1.1.0 / 1.2: Vision Encoder & Multimodal Pipeline
+// Matches src/vision/vision_encoder.cpp:
+//   - Base64 & data:image/...;base64,... offline URI decoder (rejects remote URLs)
+//   - PPM (P6), PGM (P5), uncompressed 24/32-bit BMP, and PNG (via stdlib/stage4/png.runelle)
+//   - Bilinear resize + patch extraction + linear projector OR full ViT encoder (2D pos interp, 2D RoPE, GELU, spatial merge)
+module vision
+
+const VIS_MAX_BYTES: Int = 25165824  // 24 MiB
+const VIS_MAX_DIM: Int = 4096
+
+// VitBlock (48 bytes = 12 i32 words):
+//   [0]=ln1_w, [1]=ln1_b, [2]=ln2_w, [3]=ln2_b,
+//   [4]=qkv_w, [5]=qkv_b, [6]=out_w, [7]=out_b,
+//   [8]=ffn_up_w, [9]=ffn_up_b, [10]=ffn_down_w, [11]=ffn_down_b
+
+// VitWeights (80 bytes = 20 i32 words):
+//   [0]=loaded, [1]=patch_size, [2]=embed_dim, [3]=ffn_dim, [4]=num_blocks,
+//   [5]=num_heads, [6]=head_dim, [7]=spatial_merge, [8]=projection_dim,
+//   [9]=ln_eps_bits, [10]=use_gelu_tanh, [11]=mean_h (12B), [12]=std_h (12B),
+//   [13]=patch_w, [14]=patch_b, [15]=pos_embd, [16]=pos_grid_side,
+//   [17]=blocks_v, [18]=post_ln_w, [19]=post_ln_b,
+// Wait: we also need mm0_w, mm0_b, mm2_w, mm2_b! Make VitWeights 96 bytes (24 words):
+//   [20]=mm0_w, [21]=mm0_b, [22]=mm2_w, [23]=mm2_b
+
+// VisionEncoder (48 bytes = 12 i32 words):
+//   [0]=ok, [1]=err_msg_h, [2]=has_projector_file (0 if default),
+//   [3]=image_size, [4]=patch_size, [5]=projection_dim, [6]=max_pixels,
+//   [7]=proj_in_dim, [8]=proj_out_dim, [9]=proj_w_f32, [10]=proj_b_f32, [11]=vit_h
+
+// VisionFeatures (32 bytes = 8 i32 words):
+//   [0]=ok, [1]=err_msg_h, [2]=orig_w, [3]=orig_h,
+//   [4]=num_patches, [5]=embed_dim, [6]=pooled_f32, [7]=flags_and_tag (wait -> make 40B: [7]=has_proj, [8]=is_vit, [9]=prompt_tag_h)
+
+//@needs heap
+fn vis_free_if(h: Int) -> Int {
+  if h > 0 { r4_free(h) }
+  return 0
+}
+
+//@needs heap
+fn vis_vit_free(v: Int) -> Int {
+  if v <= 0 { return 0 }
+  vis_free_if(r4_get32(v, 11))
+  vis_free_if(r4_get32(v, 12))
+  vis_free_if(r4_get32(v, 13))
+  vis_free_if(r4_get32(v, 14))
+  vis_free_if(r4_get32(v, 15))
+  let bv = r4_get32(v, 17)
+  if bv > 0 {
+    let n = vec_len(bv)
+    let mut i = 0
+    while i < n {
+      let blk = vec_get(bv, i)
+      if blk > 0 {
+        let mut j = 0
+        while j < 12 { vis_free_if(r4_get32(blk, j)); j = j + 1 }
+        r4_free(blk)
+      }
+      i = i + 1
+    }
+    vec_free(bv)
+  }
+  vis_free_if(r4_get32(v, 18))
+  vis_free_if(r4_get32(v, 19))
+  vis_free_if(r4_get32(v, 20))
+  vis_free_if(r4_get32(v, 21))
+  vis_free_if(r4_get32(v, 22))
+  vis_free_if(r4_get32(v, 23))
+  r4_free(v)
+  return 0
+}
+
+//@needs heap
+export fn vision_free(ve: Int) -> Int {
+  if ve <= 0 { return 0 }
+  vis_free_if(r4_get32(ve, 1))
+  vis_free_if(r4_get32(ve, 9))
+  vis_free_if(r4_get32(ve, 10))
+  vis_vit_free(r4_get32(ve, 11))
+  r4_free(ve)
+  return 0
+}
+
+//@needs heap
+export fn vision_feats_free(vf: Int) -> Int {
+  if vf <= 0 { return 0 }
+  vis_free_if(r4_get32(vf, 1))
+  vis_free_if(r4_get32(vf, 6))
+  vis_free_if(r4_get32(vf, 9))
+  r4_free(vf)
+  return 0
+}
+
+//@needs heap
+fn vis_fail(msg_lit: Int) -> Int {
+  let ve = r4_alloc(48)
+  let mut i = 0
+  while i < 12 { r4_set32(ve, i, 0); i = i + 1 }
+  r4_set32(ve, 1, msg_lit)
+  return ve
+}
+
+//@needs heap
+fn vis_feats_fail(msg_lit: Int) -> Int {
+  let vf = r4_alloc(40)
+  let mut i = 0
+  while i < 10 { r4_set32(vf, i, 0); i = i + 1 }
+  r4_set32(vf, 1, msg_lit)
+  return vf
+}
+
+//@needs heap
+export fn vision_create_default() -> Int {
+  let ve = r4_alloc(48)
+  let mut i = 0
+  while i < 12 { r4_set32(ve, i, 0); i = i + 1 }
+  r4_set32(ve, 0, 1)
+  r4_set32(ve, 2, 0)
+  r4_set32(ve, 3, 16)       // default image_size
+  r4_set32(ve, 4, 8)        // default patch_size
+  r4_set32(ve, 5, 192)      // default projection_dim
+  r4_set32(ve, 6, 262144)   // default max_pixels (512x512)
+  return ve
+}
+
+//@needs heap
+fn vis_load_gguf_f32(gf: Int, name: Int, out_len_h: Int) -> Int {
+  let ti = gguf_find_tensor(gf, name)
+  if ti <= 0 { return 0 }
+  let fmt = r4_get32(ti, 5)
+  if fmt != AE_FMT_F32 && fmt != AE_FMT_F16 && fmt != AE_FMT_BF16 { return 0 }
+  let nd = r4_get32(ti, 1)
+  let cols = r4_get32(ti, 2)
+  let rows = if nd >= 2 { r4_get32(ti, 3) } else { 1 }
+  if cols <= 0 || rows <= 0 { return 0 }
+  if cols > 2147483647 / rows { return 0 }
+  let numel = cols * rows
+  let raw = gguf_read_tensor_bytes(gf, ti)
+  if raw <= 0 { return 0 }
+  let dst = r4_alloc(numel * 4)
+  let rc = aether_dequantize_matrix(fmt, raw, rows, cols, dst)
+  r4_free(raw)
+  if rc != 0 {
+    r4_free(dst)
+    return 0
+  }
+  if out_len_h > 0 { r4_set32(out_len_h, 0, numel) }
+  return dst
+}
+
+//@needs heap
+fn vis_load_gguf_f32_lit(gf: Int, lit: Int, out_len_h: Int) -> Int {
+  let h = vis_load_gguf_f32(gf, lit, out_len_h)
+  r4_free(lit)
+  return h
+}
+
+//@needs heap
+fn vis_load_blk_tensor(gf: Int, blk_idx: Int, sfx_lit: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "v.blk.")
+  buf_push_i32(b, blk_idx)
+  buf_push_byte(b, 46)
+  bp_lit(b, sfx_lit)
+  let name = buf_to_str(b)
+  buf_free(b)
+  let h = vis_load_gguf_f32(gf, name, 0)
+  r4_free(name)
+  return h
+}
+
+//@needs heap
+fn vis_isqrt_exact(n: Int) -> Int {
+  if n <= 0 { return 0 }
+  let mut s = 1
+  while s * s < n && s < 4096 { s = s + 1 }
+  if s * s == n { return s }
+  return 0
+}
+
+//@needs heap
+fn vis_load_st_f32(sf: Int, ti: Int) -> Int {
+  let fmt = r4_get32(ti, 5)
+  if fmt != AE_FMT_F32 && fmt != AE_FMT_F16 && fmt != AE_FMT_BF16 { return 0 }
+  let rows = r4_get32(ti, 3)
+  let cols = r4_get32(ti, 4)
+  if rows <= 0 || cols <= 0 { return 0 }
+  let raw = st_read_tensor_bytes(sf, ti)
+  if raw <= 0 { return 0 }
+  let dst = r4_alloc(rows * cols * 4)
+  let rc = aether_dequantize_matrix(fmt, raw, rows, cols, dst)
+  r4_free(raw)
+  if rc != 0 { r4_free(dst); return 0 }
+  return dst
+}
+
+//@needs heap
+fn vis_find_st_tensor_lit(sf: Int, name_lit: Int) -> Int {
+  let tc = st_tensor_count(sf)
+  let mut i = 0
+  let mut found = 0
+  while i < tc {
+    let ti = st_tensor_at(sf, i)
+    if str_eq(r4_get32(ti, 0), name_lit) != 0 {
+      found = ti
+      break
+    }
+    i = i + 1
+  }
+  r4_free(name_lit)
+  return found
+}
+
+//@needs heap
+export fn vision_load(path: Int) -> Int {
+  if aether_file_exists(path) == 0 {
+    return vis_fail("vision model/projector path does not exist")
+  }
+  let ve = vision_create_default()
+  r4_set32(ve, 2, 1) // has_projector_file
+
+  if s_ends_lit(path, ".gguf") != 0 || s_ends_lit(path, ".GGUF") != 0 {
+    let gf = gguf_open(path)
+    if gguf_is_ok(gf) == 0 {
+      let msg = s_clone(gguf_err_msg(gf))
+      gguf_close(gf)
+      vision_free(ve)
+      return vis_fail(msg)
+    }
+    let isz = gguf_meta_i32_lit(gf, "clip.vision.image_size", 0)
+    if isz > 0 { r4_set32(ve, 3, isz) }
+    let ps = gguf_meta_i32_lit(gf, "clip.vision.patch_size", 0)
+    if ps > 0 { r4_set32(ve, 4, ps) }
+    let pd = gguf_meta_i32_lit(gf, "clip.vision.projection_dim", 0)
+    if pd > 0 { r4_set32(ve, 5, pd) }
+
+    let t_pe = gguf_find_tensor_lit(gf, "v.patch_embd.weight")
+    let t_qkv = gguf_find_tensor_lit(gf, "v.blk.0.attn_qkv.weight")
+    let t_mm0 = gguf_find_tensor_lit(gf, "mm.0.weight")
+    if t_pe > 0 && t_qkv > 0 && t_mm0 > 0 {
+      let v = r4_alloc(96)
+      let mut zi = 0
+      while zi < 24 { r4_set32(v, zi, 0); zi = zi + 1 }
+      r4_set32(v, 1, r4_get32(ve, 4))
+      let ed = gguf_meta_i32_lit(gf, "clip.vision.embedding_length", 0)
+      let fd = gguf_meta_i32_lit(gf, "clip.vision.feed_forward_length", 0)
+      let nb = gguf_meta_i32_lit(gf, "clip.vision.block_count", 0)
+      let nh = gguf_meta_i32_lit(gf, "clip.vision.attention.head_count", 0)
+      let sm = gguf_meta_i32_lit(gf, "clip.vision.spatial_merge_size", 1)
+      let vpd = gguf_meta_i32_lit(gf, "clip.vision.projection_dim", r4_get32(ve, 5))
+      let eps = gguf_meta_f32_lit(gf, "clip.vision.attention.layer_norm_epsilon", aether_f32_from_micro(1))
+      if ed <= 0 || fd <= 0 || nb <= 0 || nh <= 0 || (ed % nh) != 0 || vpd <= 0 {
+        vis_vit_free(v); gguf_close(gf); vision_free(ve)
+        return vis_fail("invalid mmproj CLIP/ViT dimensions")
+      }
+      r4_set32(v, 2, ed)
+      r4_set32(v, 3, fd)
+      r4_set32(v, 4, nb)
+      r4_set32(v, 5, nh)
+      r4_set32(v, 6, ed / nh)
+      r4_set32(v, 7, if sm > 0 { sm } else { 1 })
+      r4_set32(v, 8, vpd)
+      r4_set32(v, 9, eps)
+      let ptype = gguf_meta_str_lit(gf, "clip.projector_type")
+      if ptype > 0 && s_eq_lit(ptype, "qwen3vl_merger") != 0 {
+        r4_set32(v, 10, 1)
+      }
+      let mean_h = r4_alloc(12)
+      let std_h = r4_alloc(12)
+      let half = aether_f32_from_milli(500)
+      let mut ci = 0
+      while ci < 3 { r4_set32(mean_h, ci, half); r4_set32(std_h, ci, half); ci = ci + 1 }
+      let marr = gguf_meta_sarr_lit(gf, "clip.vision.image_mean")
+      if marr > 0 && vec_len(marr) >= 3 {
+        let mut mc = 0
+        while mc < 3 { r4_set32(mean_h, mc, r4_get32(vec_get(marr, mc), 0)); mc = mc + 1 }
+      }
+      let sarr = gguf_meta_sarr_lit(gf, "clip.vision.image_std")
+      if sarr > 0 && vec_len(sarr) >= 3 {
+        let mut sc = 0
+        while sc < 3 { r4_set32(std_h, sc, r4_get32(vec_get(sarr, sc), 0)); sc = sc + 1 }
+      }
+      r4_set32(v, 11, mean_h)
+      r4_set32(v, 12, std_h)
+
+      let len_b = r4_alloc(4)
+      r4_set32(len_b, 0, 0)
+      let pw = vis_load_gguf_f32_lit(gf, "v.patch_embd.weight", len_b)
+      let pw_len = r4_get32(len_b, 0)
+      let pw1 = vis_load_gguf_f32_lit(gf, "v.patch_embd.weight.1", 0)
+      if pw > 0 && pw1 > 0 {
+        aether_vec_add_inplace(pw, pw1, pw_len)
+        r4_free(pw1)
+      } else if pw1 > 0 {
+        r4_free(pw1)
+      }
+      let pb = vis_load_gguf_f32_lit(gf, "v.patch_embd.bias", 0)
+      let pe = vis_load_gguf_f32_lit(gf, "v.position_embd.weight", len_b)
+      let pe_len = r4_get32(len_b, 0)
+      r4_free(len_b)
+      let side = vis_isqrt_exact(pe_len / ed)
+      if pw <= 0 || pe <= 0 || side <= 0 {
+        vis_free_if(pw); vis_free_if(pb); vis_free_if(pe)
+        vis_vit_free(v); gguf_close(gf); vision_free(ve)
+        return vis_fail("missing or invalid ViT patch/position embedding weights")
+      }
+      r4_set32(v, 13, pw)
+      r4_set32(v, 14, pb)
+      r4_set32(v, 15, pe)
+      r4_set32(v, 16, side)
+
+      let bv = vec_with_cap(nb)
+      r4_set32(v, 17, bv)
+      let mut b = 0
+      let mut ok = 1
+      while b < nb && ok != 0 {
+        let blk = r4_alloc(48)
+        r4_set32(blk, 0, vis_load_blk_tensor(gf, b, "ln1.weight"))
+        r4_set32(blk, 1, vis_load_blk_tensor(gf, b, "ln1.bias"))
+        r4_set32(blk, 2, vis_load_blk_tensor(gf, b, "ln2.weight"))
+        r4_set32(blk, 3, vis_load_blk_tensor(gf, b, "ln2.bias"))
+        r4_set32(blk, 4, vis_load_blk_tensor(gf, b, "attn_qkv.weight"))
+        r4_set32(blk, 5, vis_load_blk_tensor(gf, b, "attn_qkv.bias"))
+        r4_set32(blk, 6, vis_load_blk_tensor(gf, b, "attn_out.weight"))
+        r4_set32(blk, 7, vis_load_blk_tensor(gf, b, "attn_out.bias"))
+        r4_set32(blk, 8, vis_load_blk_tensor(gf, b, "ffn_up.weight"))
+        r4_set32(blk, 9, vis_load_blk_tensor(gf, b, "ffn_up.bias"))
+        r4_set32(blk, 10, vis_load_blk_tensor(gf, b, "ffn_down.weight"))
+        r4_set32(blk, 11, vis_load_blk_tensor(gf, b, "ffn_down.bias"))
+        let mut chk = 0
+        while chk < 12 {
+          if r4_get32(blk, chk) <= 0 { ok = 0 }
+          chk = chk + 1
+        }
+        vec_push(bv, blk)
+        b = b + 1
+      }
+      r4_set32(v, 18, vis_load_gguf_f32_lit(gf, "v.post_ln.weight", 0))
+      r4_set32(v, 19, vis_load_gguf_f32_lit(gf, "v.post_ln.bias", 0))
+      r4_set32(v, 20, vis_load_gguf_f32_lit(gf, "mm.0.weight", 0))
+      r4_set32(v, 21, vis_load_gguf_f32_lit(gf, "mm.0.bias", 0))
+      r4_set32(v, 22, vis_load_gguf_f32_lit(gf, "mm.2.weight", 0))
+      r4_set32(v, 23, vis_load_gguf_f32_lit(gf, "mm.2.bias", 0))
+      if ok == 0 || r4_get32(v, 18) <= 0 || r4_get32(v, 19) <= 0 || r4_get32(v, 20) <= 0 ||
+         r4_get32(v, 21) <= 0 || r4_get32(v, 22) <= 0 || r4_get32(v, 23) <= 0 {
+        vis_vit_free(v); gguf_close(gf); vision_free(ve)
+        return vis_fail("incomplete ViT block or merger tensors")
+      }
+      r4_set32(v, 0, 1)
+      r4_set32(ve, 11, v)
+      gguf_close(gf)
+      return ve
+    }
+
+    // Linear projector GGUF path: check mm.0.weight, vision_proj.weight, mm.2.weight
+    let mut ti = gguf_find_tensor_lit(gf, "mm.0.weight")
+    if ti <= 0 { ti = gguf_find_tensor_lit(gf, "vision_proj.weight") }
+    if ti <= 0 { ti = gguf_find_tensor_lit(gf, "mm.2.weight") }
+    if ti > 0 && r4_get32(ti, 1) == 2 {
+      let w = vis_load_gguf_f32(gf, r4_get32(ti, 0), 0)
+      if w > 0 {
+        r4_set32(ve, 7, r4_get32(ti, 2)) // proj_in_dim = ne0
+        r4_set32(ve, 8, r4_get32(ti, 3)) // proj_out_dim = ne1
+        r4_set32(ve, 9, w)
+        let mut bi = gguf_find_tensor_lit(gf, "mm.0.bias")
+        if bi <= 0 { bi = gguf_find_tensor_lit(gf, "vision_proj.bias") }
+        if bi <= 0 { bi = gguf_find_tensor_lit(gf, "mm.2.bias") }
+        if bi > 0 {
+          r4_set32(ve, 10, vis_load_gguf_f32(gf, r4_get32(bi, 0), 0))
+        }
+      }
+    }
+    gguf_close(gf)
+    return ve
+  }
+
+  // Safetensors linear projector
+  let sf = st_open(path)
+  if st_is_ok(sf) == 0 {
+    let msg = s_clone(st_err_msg(sf))
+    st_close(sf)
+    vision_free(ve)
+    return vis_fail(msg)
+  }
+  let mut ti = vis_find_st_tensor_lit(sf, "vision_proj.weight")
+  if ti <= 0 { ti = vis_find_st_tensor_lit(sf, "mm_projector.weight") }
+  if ti <= 0 { ti = vis_find_st_tensor_lit(sf, "visual.merger.mlp.0.weight") }
+  if ti > 0 && r4_get32(ti, 2) == 2 {
+    let w = vis_load_st_f32(sf, ti)
+    if w > 0 {
+      r4_set32(ve, 8, r4_get32(ti, 3)) // out_dim = shape[0]
+      r4_set32(ve, 7, r4_get32(ti, 4)) // in_dim = shape[1]
+      r4_set32(ve, 9, w)
+    }
+  }
+  let mut bi = vis_find_st_tensor_lit(sf, "vision_proj.bias")
+  if bi <= 0 { bi = vis_find_st_tensor_lit(sf, "mm_projector.bias") }
+  if bi > 0 && r4_get32(bi, 2) == 1 && r4_get32(bi, 4) == r4_get32(ve, 8) {
+    r4_set32(ve, 10, vis_load_st_f32(sf, bi))
+  }
+  st_close(sf)
+  return ve
+}
+
+//@needs heap
+export fn vision_is_ok(ve: Int) -> Int {
+  if ve <= 0 { return 0 }
+  return r4_get32(ve, 0)
+}
+
+//@needs heap
+export fn vision_is_loaded(ve: Int) -> Int {
+  if vision_is_ok(ve) == 0 { return 0 }
+  return r4_get32(ve, 2)
+}
+
+//@needs heap
+export fn vision_err_msg(ve: Int) -> Int {
+  if ve <= 0 { return 0 }
+  return r4_get32(ve, 1)
+}
+
+// Decode raw image bytes (BMP 24/32, PPM P6, PGM P5, or PNG via stdlib png.runelle)
+// Returns owned rgb_hwc f32 buffer and writes [width, height] into out_wh (8B); or -1 on failure.
+//@needs heap
+export fn vision_decode_bytes(raw_h: Int, out_wh: Int) -> Int {
+  if raw_h <= 0 || r4_len(raw_h) < 4 { return -1 }
+  // PNG magic: 89 50 4E 47
+  if (r4_get8(raw_h, 0) & 255) == 137 && (r4_get8(raw_h, 1) & 255) == 80 &&
+     (r4_get8(raw_h, 2) & 255) == 78 && (r4_get8(raw_h, 3) & 255) == 71 {
+    let img = png_decode(raw_h)
+    if png_is_err(img) != 0 {
+      png_free(img)
+      return -1
+    }
+    let w = png_width(img)
+    let h = png_height(img)
+    if w <= 0 || h <= 0 || w > VIS_MAX_DIM || h > VIS_MAX_DIM {
+      png_free(img)
+      return -1
+    }
+    let rgb = r4_alloc(w * h * 12)
+    let rc = aether_rgba_to_rgb_f32(png_pixels(img), w, h, rgb)
+    png_free(img)
+    if rc != 0 { r4_free(rgb); return -1 }
+    r4_set32(out_wh, 0, w)
+    r4_set32(out_wh, 1, h)
+    return rgb
+  }
+  return aether_decode_raster_rgb(raw_h, VIS_MAX_DIM, out_wh)
+}
+
+//@needs heap
+export fn vision_decode_data_uri(url: Int, out_wh: Int) -> Int {
+  if url <= 0 || r4_len(url) == 0 { return -1 }
+  let mut b64_slice = 0
+  if s_starts_lit(url, "data:") != 0 {
+    let comma = s_find_byte(url, 44, 0)
+    if comma < 0 { return -1 }
+    let meta = str_slice(url, 0, comma)
+    let has_b64 = s_find_lit(meta, ";base64")
+    r4_free(meta)
+    if has_b64 < 0 { return -1 }
+    b64_slice = str_slice(url, comma + 1, r4_len(url))
+  } else if s_find_lit(url, "://") >= 0 {
+    return -1 // Remote URLs disabled in offline mode
+  } else {
+    b64_slice = s_clone(url)
+  }
+  let raw = aether_b64_decode(b64_slice, VIS_MAX_BYTES)
+  r4_free(b64_slice)
+  if raw <= 0 { return -1 }
+  let rgb = vision_decode_bytes(raw, out_wh)
+  r4_free(raw)
+  return rgb
+}
+
+//@needs heap
+fn vis_encode_vit(ve: Int, rgb_h: Int, img_w: Int, img_h: Int) -> Int {
+  let v = r4_get32(ve, 11)
+  let P = u_max(1, r4_get32(v, 1))
+  let M = u_max(1, r4_get32(v, 7))
+  let factor = P * M
+  let mut new_h = (img_h / factor) * factor
+  let mut new_w = (img_w / factor) * factor
+  if new_h < factor { new_h = factor }
+  if new_w < factor { new_w = factor }
+  let norm_hwc = r4_alloc(new_h * new_w * 12)
+  aether_vision_resize_norm(rgb_h, img_w, img_h, new_w, new_h, r4_get32(v, 11), r4_get32(v, 12), norm_hwc)
+
+  let gh = new_h / P
+  let gw = new_w / P
+  let mh = gh / M
+  let mw = gw / M
+  let N = gh * gw
+  let merged_N = mh * mw
+  let D = r4_get32(v, 2)
+  let ffn_d = r4_get32(v, 3)
+  let nb = r4_get32(v, 4)
+  let nh = r4_get32(v, 5)
+  let hd = r4_get32(v, 6)
+  let proj_d = r4_get32(v, 8)
+  let eps = r4_get32(v, 9)
+  let use_tanh = r4_get32(v, 10)
+  let grid_hw = (gh << 16) | gw
+  let pm = (P << 16) | M
+  let plen = 3 * P * P
+
+  let patch_in = r4_alloc(N * plen * 4)
+  aether_vision_extract_patches_chw(norm_hwc, grid_hw, pm, patch_in)
+  r4_free(norm_hwc)
+
+  let hidden = r4_alloc(N * D * 4)
+  aether_linear_batch_f32(r4_get32(v, 13), patch_in, r4_get32(v, 14), hidden, N, plen, D)
+  r4_free(patch_in)
+
+  aether_vision_pos_interp(hidden, r4_get32(v, 15), r4_get32(v, 16), grid_hw, M, D)
+
+  let norm_buf = r4_alloc(N * D * 4)
+  let qkv_buf = r4_alloc(N * 3 * D * 4)
+  let attn_out = r4_alloc(N * D * 4)
+  let proj_buf = r4_alloc(N * D * 4)
+  let ffn_mid = r4_alloc(N * ffn_d * 4)
+  let bv = r4_get32(v, 17)
+  let mut bi = 0
+  while bi < nb {
+    let blk = vec_get(bv, bi)
+    aether_layernorm_rows(hidden, r4_get32(blk, 0), r4_get32(blk, 1), norm_buf, N, D, eps)
+    aether_linear_batch_f32(r4_get32(blk, 4), norm_buf, r4_get32(blk, 5), qkv_buf, N, D, 3 * D)
+    aether_vision_rope2d(qkv_buf, grid_hw, M, nh, hd)
+    aether_vision_attn(qkv_buf, attn_out, N, nh, hd)
+    aether_linear_batch_f32(r4_get32(blk, 6), attn_out, r4_get32(blk, 7), proj_buf, N, D, D)
+    aether_vec_add_inplace(hidden, proj_buf, N * D)
+
+    aether_layernorm_rows(hidden, r4_get32(blk, 2), r4_get32(blk, 3), norm_buf, N, D, eps)
+    aether_linear_batch_f32(r4_get32(blk, 8), norm_buf, r4_get32(blk, 9), ffn_mid, N, D, ffn_d)
+    aether_gelu_inplace(ffn_mid, N * ffn_d, use_tanh)
+    aether_linear_batch_f32(r4_get32(blk, 10), ffn_mid, r4_get32(blk, 11), proj_buf, N, ffn_d, D)
+    aether_vec_add_inplace(hidden, proj_buf, N * D)
+    bi = bi + 1
+  }
+  r4_free(qkv_buf); r4_free(attn_out); r4_free(proj_buf); r4_free(ffn_mid)
+
+  aether_layernorm_rows(hidden, r4_get32(v, 18), r4_get32(v, 19), norm_buf, N, D, eps)
+  r4_free(hidden)
+  let mdim = D * M * M
+  let merge_h = r4_alloc(merged_N * mdim * 4)
+  aether_linear_batch_f32(r4_get32(v, 20), norm_buf, r4_get32(v, 21), merge_h, merged_N, mdim, mdim)
+  r4_free(norm_buf)
+  aether_gelu_inplace(merge_h, merged_N * mdim, 0)
+
+  let patch_emb = r4_alloc(merged_N * proj_d * 4)
+  aether_linear_batch_f32(r4_get32(v, 22), merge_h, r4_get32(v, 23), patch_emb, merged_N, mdim, proj_d)
+  r4_free(merge_h)
+
+  let pooled = r4_alloc(proj_d * 4)
+  aether_vision_pool_mean(patch_emb, merged_N, proj_d, pooled)
+  r4_free(patch_emb)
+
+  let l2 = aether_vec_l2_norm(pooled, proj_d)
+  let tb = buf_new()
+  bp_lit(tb, "[vision: ")
+  buf_push_i32(tb, img_w)
+  buf_push_byte(tb, 120)
+  buf_push_i32(tb, img_h)
+  bp_lit(tb, " tokens=")
+  buf_push_i32(tb, merged_N)
+  bp_lit(tb, " grid=")
+  buf_push_i32(tb, mh)
+  buf_push_byte(tb, 120)
+  buf_push_i32(tb, mw)
+  bp_lit(tb, " dim=")
+  buf_push_i32(tb, proj_d)
+  bp_lit(tb, " l2=")
+  bp_f32(tb, l2, 3)
+  buf_push_byte(tb, 93)
+  let tag = buf_to_str(tb)
+  buf_free(tb)
+
+  let vf = r4_alloc(40)
+  r4_set32(vf, 0, 1)
+  r4_set32(vf, 1, 0)
+  r4_set32(vf, 2, img_w)
+  r4_set32(vf, 3, img_h)
+  r4_set32(vf, 4, merged_N)
+  r4_set32(vf, 5, proj_d)
+  r4_set32(vf, 6, pooled)
+  r4_set32(vf, 7, 1)
+  r4_set32(vf, 8, 1)
+  r4_set32(vf, 9, tag)
+  return vf
+}
+
+//@needs heap
+export fn vision_encode_rgb(ve: Int, rgb_h: Int, img_w: Int, img_h: Int) -> Int {
+  if vision_is_ok(ve) == 0 || rgb_h <= 0 || img_w <= 0 || img_h <= 0 {
+    return vis_feats_fail("invalid vision encoder or image geometry")
+  }
+  let vit = r4_get32(ve, 11)
+  if vit > 0 && r4_get32(vit, 0) != 0 {
+    return vis_encode_vit(ve, rgb_h, img_w, img_h)
+  }
+
+  let patch = u_max(1, r4_get32(ve, 4))
+  let grid = u_max(1, r4_get32(ve, 3) / patch)
+  let target_dim = grid * patch
+  let resized = r4_alloc(target_dim * target_dim * 12)
+  aether_vision_resize_norm(rgb_h, img_w, img_h, target_dim, target_dim, 0, 0, resized)
+
+  let pflat = patch * patch * 3
+  let num_patches = grid * grid
+  let patches = r4_alloc(num_patches * pflat * 4)
+  aether_vision_extract_patches_hwc(resized, target_dim, target_dim, patch, patches)
+  r4_free(resized)
+
+  let proj_w = r4_get32(ve, 9)
+  let proj_in = r4_get32(ve, 7)
+  let proj_out = r4_get32(ve, 8)
+  let use_proj = if proj_w > 0 && proj_in == pflat && proj_out > 0 { 1 } else { 0 }
+  let out_dim = if use_proj != 0 { proj_out } else { pflat }
+
+  let pooled = r4_alloc(out_dim * 4)
+  if use_proj != 0 {
+    let emb = r4_alloc(num_patches * out_dim * 4)
+    aether_linear_batch_f32(proj_w, patches, r4_get32(ve, 10), emb, num_patches, pflat, out_dim)
+    aether_vision_pool_mean(emb, num_patches, out_dim, pooled)
+    r4_free(emb)
+  } else {
+    aether_vision_pool_mean(patches, num_patches, pflat, pooled)
+  }
+  r4_free(patches)
+
+  let l2 = aether_vec_l2_norm(pooled, out_dim)
+  let tb = buf_new()
+  bp_lit(tb, "[vision: ")
+  buf_push_i32(tb, img_w)
+  buf_push_byte(tb, 120)
+  buf_push_i32(tb, img_h)
+  bp_lit(tb, " patches=")
+  buf_push_i32(tb, num_patches)
+  bp_lit(tb, " dim=")
+  buf_push_i32(tb, out_dim)
+  bp_lit(tb, " l2=")
+  bp_f32(tb, l2, 3)
+  buf_push_byte(tb, 93)
+  let tag = buf_to_str(tb)
+  buf_free(tb)
+
+  let vf = r4_alloc(40)
+  r4_set32(vf, 0, 1)
+  r4_set32(vf, 1, 0)
+  r4_set32(vf, 2, img_w)
+  r4_set32(vf, 3, img_h)
+  r4_set32(vf, 4, num_patches)
+  r4_set32(vf, 5, out_dim)
+  r4_set32(vf, 6, pooled)
+  r4_set32(vf, 7, use_proj)
+  r4_set32(vf, 8, 0)
+  r4_set32(vf, 9, tag)
+  return vf
+}
+
+//@needs heap
+export fn vision_encode_file(ve: Int, path: Int) -> Int {
+  let raw = aether_file_read_max(path, VIS_MAX_BYTES)
+  if raw <= 0 { return vis_feats_fail("failed to read image file") }
+  let wh = r4_alloc(8)
+  let rgb = vision_decode_bytes(raw, wh)
+  r4_free(raw)
+  if rgb <= 0 {
+    r4_free(wh)
+    return vis_feats_fail("unsupported or malformed image file (supported: PPM P6, PGM P5, BMP, PNG)")
+  }
+  let vf = vision_encode_rgb(ve, rgb, r4_get32(wh, 0), r4_get32(wh, 1))
+  r4_free(rgb)
+  r4_free(wh)
+  return vf
+}
+
+//@needs heap
+export fn vision_encode_url(ve: Int, url: Int) -> Int {
+  let wh = r4_alloc(8)
+  let rgb = vision_decode_data_uri(url, wh)
+  if rgb <= 0 {
+    r4_free(wh)
+    return vis_feats_fail("invalid data URI, Base64 payload, or image format (remote URLs disabled)")
+  }
+  let vf = vision_encode_rgb(ve, rgb, r4_get32(wh, 0), r4_get32(wh, 1))
+  r4_free(rgb)
+  r4_free(wh)
+  return vf
+}
+
+//@needs heap
+export fn vision_feats_json(vf: Int) -> Int {
+  let b = buf_new()
+  if vf <= 0 || r4_get32(vf, 0) == 0 {
+    bp_lit(b, "{\"ok\":false,\"error\":")
+    if vf > 0 && r4_get32(vf, 1) > 0 { bp_json_escaped(b, r4_get32(vf, 1)) }
+    else { bp_lit(b, "\"vision encode failed\"") }
+    buf_push_byte(b, 125)
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  let dim = r4_get32(vf, 5)
+  let pooled = r4_get32(vf, 6)
+  let l2 = aether_vec_l2_norm(pooled, dim)
+  bp_lit(b, "{\"ok\":true,\"width\":")
+  buf_push_i32(b, r4_get32(vf, 2))
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, r4_get32(vf, 3))
+  bp_lit(b, ",\"num_patches\":")
+  buf_push_i32(b, r4_get32(vf, 4))
+  bp_lit(b, ",\"embed_dim\":")
+  buf_push_i32(b, dim)
+  bp_lit(b, ",\"has_loaded_projector\":")
+  if r4_get32(vf, 7) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"vit\":")
+  if r4_get32(vf, 8) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"l2_norm\":")
+  bp_f32(b, l2, 6)
+  bp_lit(b, ",\"prompt_tag\":")
+  bp_json_escaped(b, r4_get32(vf, 9))
+  bp_lit(b, ",\"pooled_embedding\":[")
+  let show = u_min(dim, 256)
+  let mut i = 0
+  while i < show {
+    if i > 0 { buf_push_byte(b, 44) }
+    bp_f32(b, r4_get32(pooled, i), 6)
+    i = i + 1
+  }
+  bp_lit(b, "]}")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

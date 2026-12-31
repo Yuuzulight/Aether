@@ -422,6 +422,195 @@ test('live serve OpenAI HTTP/1.1 + SSE + telemetry + budget resize + auth', asyn
     })).json();
     assert.equal(bRes.memory_tiers.invariant_ok, true);
     assert.equal(bRes.memory_tiers.vram_budget, 2048);
+
+    // /lora-adapters empty when no adapter loaded
+    const loraEmpty = await (await fetch(`${base}/lora-adapters`, { headers: auth })).json();
+    assert.equal(loraEmpty.ok, true);
+    assert.equal(loraEmpty.count, 0);
+
+    // /aether/vision with data URI PPM + reject remote URL
+    const ppm = Buffer.concat([Buffer.from('P6\n4 4\n255\n'), Buffer.alloc(4 * 4 * 3, 128)]);
+    const ppmUri = `data:image/x-portable-pixmap;base64,${ppm.toString('base64')}`;
+    const vRes = await (await fetch(`${base}/aether/vision`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_url: ppmUri }),
+    })).json();
+    assert.equal(vRes.ok, true);
+    assert.equal(vRes.width, 4);
+    assert.equal(vRes.height, 4);
+
+    const vRemote = await fetch(`${base}/aether/vision`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_url: 'https://example.com/pic.png' }),
+    });
+    assert.equal(vRemote.status, 400);
+
+    // Multimodal image_url inside /v1/chat/completions
+    const mmChat = await (await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'tiny-moe',
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'hello' },
+            { type: 'image_url', image_url: { url: ppmUri } },
+          ],
+        }],
+        max_tokens: 4,
+        temperature: 0.0,
+      }),
+    })).json();
+    assert.equal(mmChat.object, 'chat.completion');
+    assert.ok(Array.isArray(mmChat.vision_tags) && mmChat.vision_tags.length === 1);
+    assert.match(mmChat.vision_tags[0], /^\[vision: 4x4/);
+
+    // /aether/unload -> /props loaded=false -> /aether/load -> /props loaded=true
+    const ul = await (await fetch(`${base}/aether/unload`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: '{}',
+    })).json();
+    assert.equal(ul.ok, true);
+    assert.equal(ul.loaded, false);
+    const propsOff = await (await fetch(`${base}/props`, { headers: auth })).json();
+    assert.equal(propsOff.loaded, false);
+
+    const ld = await (await fetch(`${base}/aether/load`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: ggufPath, model_id: 'reloaded-moe', threads: 2, device: 'auto' }),
+    })).json();
+    assert.equal(ld.ok, true);
+    assert.equal(ld.loaded, true);
+    assert.equal(ld.model_id, 'reloaded-moe');
+    assert.equal(ld.threads, 2);
+  } finally {
+    await stopServer(proc);
+  }
+});
+
+test('device flags, LoRA + Vision serve props, and Q4_K/Q6_K quantize', async () => {
+  // --device auto falls back cleanly
+  const devAuto = JSON.parse(runCli(['devices', '--device', 'auto', '--threads', '2', '--json']));
+  assert.equal(devAuto.cpu.threads, 2);
+
+  // --device cuda fails cleanly on no-GPU hosts
+  if (!devAuto.cuda.available) {
+    const devCuda = spawnSync(BIN, ['forward', '--model', ggufPath, '--tokens', '1', '--device', 'cuda'], { encoding: 'utf8' });
+    assert.notEqual(devCuda.status, 0);
+    assert.match(devCuda.stderr, /cuda/i);
+  }
+
+  // Build 256-dim GGUF for Q4_K & Q6_K quantize + LoRA + Vision projector
+  const kModelPath = path.join(tmpDir, 'k_model.gguf');
+  const kLoraPath = path.join(tmpDir, 'k_lora.gguf');
+  const kVisPath = path.join(tmpDir, 'k_vis.gguf');
+  const dim = 256, nHeads = 4, nKv = 2, ffn = 256, vocab = 16;
+  const mw = new BinWriter();
+  const tensors = [];
+  const data = [];
+  let off = 0;
+  const addT = (name, shape, seed) => {
+    const n = shape.reduce((a, b) => a * b, 1);
+    const fl = makeDetFloats(n, seed);
+    const b = Buffer.from(fl.buffer, fl.byteOffset, fl.byteLength);
+    tensors.push({ name, dims: [...shape].reverse(), off });
+    data.push(b);
+    off += b.length;
+  };
+  addT('token_embd.weight', [vocab, dim], 1);
+  addT('output_norm.weight', [dim], 2);
+  addT('blk.0.attn_norm.weight', [dim], 3);
+  addT('blk.0.ffn_norm.weight', [dim], 4);
+  addT('blk.0.attn_q.weight', [dim, dim], 5);
+  addT('blk.0.attn_k.weight', [128, dim], 6);
+  addT('blk.0.attn_v.weight', [128, dim], 7);
+  addT('blk.0.attn_output.weight', [dim, dim], 8);
+  addT('blk.0.ffn_gate.weight', [ffn, dim], 9);
+  addT('blk.0.ffn_up.weight', [ffn, dim], 10);
+  addT('blk.0.ffn_down.weight', [dim, ffn], 11);
+  mw.u32(0x46554747); mw.u32(3); mw.u64(tensors.length); mw.u64(8);
+  mw.str('general.architecture'); mw.u32(8); mw.str('llama');
+  mw.str('general.alignment'); mw.u32(4); mw.u32(32);
+  mw.str('llama.block_count'); mw.u32(4); mw.u32(1);
+  mw.str('llama.embedding_length'); mw.u32(4); mw.u32(dim);
+  mw.str('llama.attention.head_count'); mw.u32(4); mw.u32(nHeads);
+  mw.str('llama.attention.head_count_kv'); mw.u32(4); mw.u32(nKv);
+  mw.str('llama.feed_forward_length'); mw.u32(4); mw.u32(ffn);
+  mw.str('llama.context_length'); mw.u32(4); mw.u32(64);
+  for (const t of tensors) {
+    mw.str(t.name); mw.u32(t.dims.length); for (const d of t.dims) mw.u64(d); mw.u32(0); mw.u64(t.off);
+  }
+  mw.align(32);
+  for (const d of data) mw.raw(d);
+  fs.writeFileSync(kModelPath, mw.toBuffer());
+
+  for (const fmt of ['q4_k', 'q6_k']) {
+    const outDir = path.join(tmpDir, `quant_${fmt}`);
+    const qr = JSON.parse(runCli(['quantize', '--model', kModelPath, '--out', outDir, '--format', fmt, '--json']));
+    assert.equal(qr.ok, true);
+    assert.equal(qr.format, fmt);
+    assert.ok(qr.quantized_tensors > 0);
+    assert.ok(qr.compression_ratio > 1.2);
+  }
+
+  // LoRA adapter GGUF
+  const lw = new BinWriter();
+  const aFl = makeDetFloats(2 * dim, 55);
+  const bFl = makeDetFloats(dim * 2, 56);
+  const aBuf = Buffer.from(aFl.buffer, aFl.byteOffset, aFl.byteLength);
+  const bBuf = Buffer.from(bFl.buffer, bFl.byteOffset, bFl.byteLength);
+  lw.u32(0x46554747); lw.u32(3); lw.u64(2); lw.u64(2);
+  lw.str('adapter.type'); lw.u32(8); lw.str('lora');
+  lw.str('adapter.lora.alpha'); lw.u32(6); lw.f32(4.0);
+  lw.str('blk.0.attn_q.weight.lora_a'); lw.u32(2); lw.u64(dim); lw.u64(2); lw.u32(0); lw.u64(0);
+  lw.str('blk.0.attn_q.weight.lora_b'); lw.u32(2); lw.u64(2); lw.u64(dim); lw.u32(0); lw.u64(aBuf.length);
+  lw.align(32); lw.raw(aBuf); lw.raw(bBuf);
+  fs.writeFileSync(kLoraPath, lw.toBuffer());
+
+  // Linear vision projector GGUF
+  const vw = new BinWriter();
+  const pflat = 4 * 4 * 3;
+  const vFl = makeDetFloats(8 * pflat, 77);
+  const vBuf = Buffer.from(vFl.buffer, vFl.byteOffset, vFl.byteLength);
+  vw.u32(0x46554747); vw.u32(3); vw.u64(1); vw.u64(3);
+  vw.str('clip.vision.image_size'); vw.u32(4); vw.u32(8);
+  vw.str('clip.vision.patch_size'); vw.u32(4); vw.u32(4);
+  vw.str('clip.vision.projection_dim'); vw.u32(4); vw.u32(8);
+  vw.str('vision_proj.weight'); vw.u32(2); vw.u64(pflat); vw.u64(8); vw.u32(0); vw.u64(0);
+  vw.align(32); vw.raw(vBuf);
+  fs.writeFileSync(kVisPath, vw.toBuffer());
+
+  const { proc, info } = await startServer([
+    'serve', '--model', kModelPath, '--lora', kLoraPath, '--vision-model', kVisPath,
+    '--host', '127.0.0.1', '--port', '0', '--threads', '2', '--device', 'auto',
+  ]);
+  const base = `http://127.0.0.1:${info.port}`;
+  try {
+    const props = await (await fetch(`${base}/props`)).json();
+    assert.equal(props.loaded, true);
+    assert.equal(props.vision_loaded, true);
+    assert.equal(props.lora_loaded, true);
+    assert.equal(props.threads, 2);
+
+    const la = await (await fetch(`${base}/lora-adapters`)).json();
+    assert.equal(la.ok, true);
+    assert.equal(la.count, 1);
+    assert.equal(la.adapters[0].pair_count, 1);
+
+    const ppm = Buffer.concat([Buffer.from('P6\n8 8\n255\n'), Buffer.alloc(8 * 8 * 3, 99)]);
+    const vr = await (await fetch(`${base}/aether/vision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_url: `data:image/x-portable-pixmap;base64,${ppm.toString('base64')}` }),
+    })).json();
+    assert.equal(vr.ok, true);
+    assert.equal(vr.has_loaded_projector, true);
+    assert.equal(vr.embed_dim, 8);
   } finally {
     await stopServer(proc);
   }

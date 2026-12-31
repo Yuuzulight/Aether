@@ -32,6 +32,9 @@ STDLIB_MODS=(
   "$STDLIB/hashmap.runelle"
   "$STDLIB/path.runelle"
   "$STDLIB/io.runelle"
+  "$STDLIB/sys64.runelle"
+  "$STDLIB/gpu.runelle"
+  "$STDLIB/png.runelle"
 )
 
 APP_LIBS=(
@@ -43,6 +46,9 @@ APP_LIBS=(
   "$ROOT/src/memory_tiers.runelle"
   "$ROOT/src/schedulers.runelle"
   "$ROOT/src/tokenizer.runelle"
+  "$ROOT/src/cuda_runner.runelle"
+  "$ROOT/src/lora.runelle"
+  "$ROOT/src/vision.runelle"
   "$ROOT/src/transformer.runelle"
   "$ROOT/src/sampler.runelle"
   "$ROOT/src/server.runelle"
@@ -129,16 +135,20 @@ build_binary() {
   combine_sources "$entry" "$comb"
   echo "[build] compiling Runelle sources ($(wc -l < "$comb") lines, $(wc -c < "$comb") bytes) with rc4opt_3..."
   "$BIN_DIR/rc4opt_3" < "$comb" > "$TMP_DIR/app.o"
-  echo "[build] compiling portable C11 runtime + aether_host_bridge.c..."
+  echo "[build] compiling Runelle 1.2 C11 runtimes (portable + sys64 + cuda) + aether_host_bridge.c..."
   compile_rt "$RT/runtime-stage4-portable.c" "$TMP_DIR/rt_base.o"
+  compile_rt "$RT/runtime-stage4-sys64.c" "$TMP_DIR/rt_sys64.o"
+  compile_rt "$RT/runtime-stage4-cuda.c" "$TMP_DIR/rt_cuda.o"
   compile_rt "$ROOT/runtime/aether_host_bridge.c" "$TMP_DIR/rt_bridge.o"
   echo "[build] linking $out_bin..."
   "$CC" -O2 \
     "$TMP_DIR/rt_base.o" \
+    "$TMP_DIR/rt_sys64.o" \
+    "$TMP_DIR/rt_cuda.o" \
     "$TMP_DIR/rt_bridge.o" \
     "$TMP_DIR/app.o" \
     -Wl,-z,noexecstack \
-    -ldl -lm \
+    -pthread -ldl -lm \
     -o "$out_bin"
   chmod +x "$out_bin"
   echo "[build] OK: $out_bin ($(wc -c < "$out_bin") bytes)"

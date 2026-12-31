@@ -1,12 +1,17 @@
-// Aether Runelle 1.1.0: Fail-Closed OpenAI-Compatible HTTP/1.1 + SSE Server
+// Aether Runelle 1.1.0 / 1.2: Fail-Closed OpenAI-Compatible HTTP/1.1 + SSE Server
+// Supports LoRA (/lora-adapters), Vision (/aether/vision & multimodal image_url),
+// live model lifecycle (/aether/load, /aether/unload), telemetry, and budget resize.
 module server
 
 const HTTP_MAX_HEADER: Int = 65536      // 64 KiB
 const HTTP_MAX_BODY: Int = 33554432     // 32 MiB
 
-// ServerState (40 bytes = 10 i32 words):
-//   [0]=model_h, [1]=model_id_h, [2]=api_key_h, [3]=host_h, [4]=port,
-//   [5]=requests_total, [6]=tokens_generated, [7]=speculative, [8]=draft_k, [9]=0
+// ServerState (80 bytes = 20 i32 words):
+//   [0]=model_h (owned by st), [1]=model_id_h (owned), [2]=api_key_h (owned),
+//   [3]=host_h (owned), [4]=port, [5]=requests_total, [6]=tokens_generated,
+//   [7]=speculative, [8]=draft_k, [9]=vision_h (owned), [10]=lora_h (owned),
+//   [11]=cuda_h (owned), [12]=ctx_len, [13]=kv_quant, [14]=sched_policy,
+//   [15]=vram_mb, [16]=ram_mb, [17]=nvme_mb, [18]=threads, [19]=device_mode
 
 //@needs heap
 fn http_send_resp(cs: Int, code: Int, reason_lit: Int, ctype_lit: Int, body: Int) -> Int {
@@ -43,7 +48,6 @@ fn http_send_json_err(cs: Int, code: Int, reason_lit: Int, msg_lit: Int) -> Int 
 
 //@needs heap
 fn http_find_header_value(hdrs: Int, name_lit: Int) -> Int {
-  let nl = r4_len(name_lit)
   let hn = r4_len(hdrs)
   let mut i = 0
   while i < hn {
@@ -98,11 +102,20 @@ fn http_check_auth(st: Int, hdrs: Int) -> Int {
 //@needs heap
 fn srv_telemetry_json(st: Int) -> Int {
   let m = r4_get32(st, 0)
+  let cr = r4_get32(st, 11)
   let b = buf_new()
   bp_lit(b, "{\"ok\":true,\"engine\":\"aether-runelle\",\"version\":\"1.1.0\",\"requests_total\":")
   buf_push_i32(b, r4_get32(st, 5))
   bp_lit(b, ",\"tokens_generated\":")
   buf_push_i32(b, r4_get32(st, 6))
+  bp_lit(b, ",\"threads\":")
+  buf_push_i32(b, aether_get_threads())
+  bp_lit(b, ",\"device\":")
+  bp_json_str_owned(b, cuda_runner_backend_name(cr))
+  bp_lit(b, ",\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"lora_loaded\":")
+  if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
   bp_lit(b, ",\"peak_rss_kb\":")
   buf_push_i32(b, aether_peak_rss_kb())
   if m > 0 {
@@ -117,29 +130,300 @@ fn srv_telemetry_json(st: Int) -> Int {
   return out
 }
 
+// Extract text prompt and encode any multimodal image_url parts from OpenAI chat messages.
+// Returns 1 on success, 0 on invalid/remote image_url error (writing message into err_out[0]).
 //@needs heap
-fn srv_extract_prompt_from_chat(dom: Int) -> Int {
+fn srv_extract_chat_multimodal(st: Int, dom: Int, out_prompt_h: Int, out_tags_v: Int, err_out_h: Int) -> Int {
   let msgs = jr_obj_get_lit(dom, "messages")
   if msgs <= 0 || jr_kind(msgs) != JR_ARR {
     let p = jr_as_str_ref(jr_obj_get_lit(dom, "prompt"))
-    if p > 0 { return s_clone(p) }
-    return s_clone("hello")
+    r4_set32(out_prompt_h, 0, if p > 0 { s_clone(p) } else { "hello" })
+    return 1
   }
   let b = buf_new()
   let n = jr_arr_len(msgs)
+  let loaded_ve = r4_get32(st, 9)
+  let mut tmp_ve = 0
   let mut i = 0
   while i < n {
     let msg = jr_arr_get(msgs, i)
-    let content = jr_as_str_ref(jr_obj_get_lit(msg, "content"))
-    if content > 0 {
-      if buf_len(b) > 0 { buf_push_byte(b, 10) }
-      buf_push_str(b, content)
+    let cnode = jr_obj_get_lit(msg, "content")
+    if cnode > 0 && jr_kind(cnode) == JR_STR {
+      let content = jr_as_str_ref(cnode)
+      if content > 0 {
+        if buf_len(b) > 0 { buf_push_byte(b, 10) }
+        buf_push_str(b, content)
+      }
+    } else if cnode > 0 && jr_kind(cnode) == JR_ARR {
+      let pn = jr_arr_len(cnode)
+      let mut j = 0
+      while j < pn {
+        let part = jr_arr_get(cnode, j)
+        if part > 0 && jr_kind(part) == JR_OBJ {
+          let ptype = jr_as_str_ref(jr_obj_get_lit(part, "type"))
+          if ptype > 0 && s_eq_lit(ptype, "text") != 0 {
+            let txt = jr_as_str_ref(jr_obj_get_lit(part, "text"))
+            if txt > 0 {
+              if buf_len(b) > 0 { buf_push_byte(b, 10) }
+              buf_push_str(b, txt)
+            }
+          } else if ptype > 0 && s_eq_lit(ptype, "image_url") != 0 {
+            let iu_node = jr_obj_get_lit(part, "image_url")
+            let mut url = 0
+            if iu_node > 0 && jr_kind(iu_node) == JR_STR {
+              url = jr_as_str_ref(iu_node)
+            } else if iu_node > 0 && jr_kind(iu_node) == JR_OBJ {
+              url = jr_as_str_ref(jr_obj_get_lit(iu_node, "url"))
+            }
+            if url <= 0 {
+              if tmp_ve > 0 { vision_free(tmp_ve) }
+              buf_free(b)
+              r4_set32(err_out_h, 0, "image_url part missing url string")
+              return 0
+            }
+            let mut ve = loaded_ve
+            if vision_is_ok(ve) == 0 {
+              if tmp_ve <= 0 { tmp_ve = vision_create_default() }
+              ve = tmp_ve
+            }
+            let vf = vision_encode_url(ve, url)
+            if vf <= 0 || r4_get32(vf, 0) == 0 {
+              let emsg = if vf > 0 && r4_get32(vf, 1) > 0 { s_clone(r4_get32(vf, 1)) } else { "failed to decode image_url" }
+              vision_feats_free(vf)
+              if tmp_ve > 0 { vision_free(tmp_ve) }
+              buf_free(b)
+              r4_set32(err_out_h, 0, emsg)
+              return 0
+            }
+            let tag = r4_get32(vf, 9)
+            if buf_len(b) > 0 { buf_push_byte(b, 10) }
+            buf_push_str(b, tag)
+            vec_push(out_tags_v, s_clone(tag))
+            vision_feats_free(vf)
+          }
+        }
+        j = j + 1
+      }
     }
     i = i + 1
   }
+  if tmp_ve > 0 { vision_free(tmp_ve) }
   let out = buf_to_str(b)
   buf_free(b)
-  return out
+  r4_set32(out_prompt_h, 0, out)
+  return 1
+}
+
+//@needs heap
+fn srv_handle_vision(st: Int, cs: Int, body: Int) -> Int {
+  let dom = jr_parse(body)
+  if jr_is_err(dom) != 0 || jr_kind(dom) != JR_OBJ {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "invalid vision JSON request body")
+  }
+  let mut src = jr_as_str_ref(jr_obj_get_lit(dom, "image_url"))
+  if src <= 0 { src = jr_as_str_ref(jr_obj_get_lit(dom, "url")) }
+  if src <= 0 { src = jr_as_str_ref(jr_obj_get_lit(dom, "image_base64")) }
+  if src <= 0 { src = jr_as_str_ref(jr_obj_get_lit(dom, "data")) }
+  if src <= 0 || r4_len(src) == 0 {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "missing image_url or image_base64")
+  }
+  let owned_src = s_clone(src)
+  jr_free(dom)
+
+  let loaded_ve = r4_get32(st, 9)
+  let mut tmp_ve = 0
+  let mut ve = loaded_ve
+  if vision_is_ok(ve) == 0 {
+    tmp_ve = vision_create_default()
+    ve = tmp_ve
+  }
+  let vf = vision_encode_url(ve, owned_src)
+  r4_free(owned_src)
+  if tmp_ve > 0 { vision_free(tmp_ve) }
+  let out = vision_feats_json(vf)
+  let ok = if vf > 0 && r4_get32(vf, 0) != 0 { 1 } else { 0 }
+  vision_feats_free(vf)
+  if ok != 0 {
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+  } else {
+    http_send_resp(cs, 400, "Bad Request", "application/json; charset=utf-8", out)
+  }
+  r4_free(out)
+  return 0
+}
+
+//@needs heap
+fn srv_handle_load(st: Int, cs: Int, body: Int) -> Int {
+  let dom = jr_parse(body)
+  if jr_is_err(dom) != 0 || jr_kind(dom) != JR_OBJ {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "invalid load JSON request body")
+  }
+  let mp_ref = jr_as_str_ref(jr_obj_get_lit(dom, "model"))
+  if mp_ref <= 0 || r4_len(mp_ref) == 0 {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "missing model path")
+  }
+  let model_p = s_clone(mp_ref)
+  let mid_ref = jr_as_str_ref(jr_obj_get_lit(dom, "model_id"))
+  let new_mid = if mid_ref > 0 && r4_len(mid_ref) > 0 { s_clone(mid_ref) } else { 0 }
+  let lp_ref = jr_as_str_ref(jr_obj_get_lit(dom, "lora"))
+  let lora_p = if lp_ref > 0 && r4_len(lp_ref) > 0 { s_clone(lp_ref) } else { 0 }
+  let vp_ref = jr_as_str_ref(jr_obj_get_lit(dom, "vision_model"))
+  let vis_p = if vp_ref > 0 && r4_len(vp_ref) > 0 { s_clone(vp_ref) } else { 0 }
+  let ctx = jr_as_i32(jr_obj_get_lit(dom, "ctx"), r4_get32(st, 12))
+  let mut kv_q = r4_get32(st, 13)
+  let kvs = jr_as_str_ref(jr_obj_get_lit(dom, "kv_quant"))
+  if kvs > 0 { kv_q = if s_eq_ci_lit(kvs, "aq8_0") != 0 || s_eq_ci_lit(kvs, "q8_0") != 0 { 1 } else { 0 } }
+  let mut sch_p = r4_get32(st, 14)
+  let schs = jr_as_str_ref(jr_obj_get_lit(dom, "scheduler"))
+  if schs > 0 { sch_p = sched_parse_policy(schs) }
+  let vmb = jr_as_i32(jr_obj_get_lit(dom, "vram_mb"), r4_get32(st, 15))
+  let rmb = jr_as_i32(jr_obj_get_lit(dom, "ram_mb"), r4_get32(st, 16))
+  let nmb = jr_as_i32(jr_obj_get_lit(dom, "nvme_mb"), r4_get32(st, 17))
+  let threads = jr_as_i32(jr_obj_get_lit(dom, "threads"), r4_get32(st, 18))
+  let mut dev_mode = r4_get32(st, 19)
+  let devs = jr_as_str_ref(jr_obj_get_lit(dom, "device"))
+  if devs > 0 { dev_mode = cuda_parse_device(devs) }
+  jr_free(dom)
+
+  let new_cr = cuda_runner_new(dev_mode, 0)
+  if cuda_runner_ok(new_cr) == 0 {
+    let msg = s_clone(cuda_runner_err(new_cr))
+    cuda_runner_free(new_cr)
+    if new_mid > 0 { r4_free(new_mid) }
+    if lora_p > 0 { r4_free(lora_p) }
+    if vis_p > 0 { r4_free(vis_p) }
+    r4_free(model_p)
+    return http_send_json_err(cs, 400, "Bad Request", msg)
+  }
+
+  let eff_t = aether_set_threads(threads)
+  let nm = model_load(model_p, ctx, kv_q, sch_p, vmb, rmb, nmb)
+  r4_free(model_p)
+  if model_is_ok(nm) == 0 {
+    let msg = s_clone(model_err_msg(nm))
+    model_free(nm)
+    cuda_runner_free(new_cr)
+    if new_mid > 0 { r4_free(new_mid) }
+    if lora_p > 0 { r4_free(lora_p) }
+    if vis_p > 0 { r4_free(vis_p) }
+    return http_send_json_err(cs, 400, "Bad Request", msg)
+  }
+
+  let mut new_la = 0
+  if lora_p > 0 {
+    let lcfg = r4_alloc(24)
+    model_fill_lora_cfg(nm, lcfg)
+    new_la = lora_load(lora_p, lcfg)
+    r4_free(lcfg)
+    r4_free(lora_p)
+    if lora_is_ok(new_la) == 0 {
+      let msg = s_clone(lora_err_msg(new_la))
+      lora_free(new_la)
+      model_free(nm)
+      cuda_runner_free(new_cr)
+      if new_mid > 0 { r4_free(new_mid) }
+      if vis_p > 0 { r4_free(vis_p) }
+      return http_send_json_err(cs, 400, "Bad Request", msg)
+    }
+  }
+
+  let mut new_ve = 0
+  if vis_p > 0 {
+    new_ve = vision_load(vis_p)
+    r4_free(vis_p)
+    if vision_is_ok(new_ve) == 0 {
+      let msg = s_clone(vision_err_msg(new_ve))
+      vision_free(new_ve)
+      if new_la > 0 { lora_free(new_la) }
+      model_free(nm)
+      cuda_runner_free(new_cr)
+      if new_mid > 0 { r4_free(new_mid) }
+      return http_send_json_err(cs, 400, "Bad Request", msg)
+    }
+  }
+
+  // Commit swap cleanly (fail-closed: old state untouched on any failure above)
+  let old_m = r4_get32(st, 0)
+  if old_m > 0 { model_free(old_m) }
+  let old_la = r4_get32(st, 10)
+  if old_la > 0 { lora_free(old_la) }
+  let old_cr = r4_get32(st, 11)
+  if old_cr > 0 { cuda_runner_free(old_cr) }
+  if new_ve > 0 {
+    let old_ve = r4_get32(st, 9)
+    if old_ve > 0 { vision_free(old_ve) }
+    r4_set32(st, 9, new_ve)
+  }
+  if new_mid > 0 {
+    r4_free(r4_get32(st, 1))
+    r4_set32(st, 1, new_mid)
+  }
+  model_set_lora(nm, new_la)
+  model_set_cuda(nm, new_cr)
+  model_set_threads(nm, eff_t)
+  r4_set32(st, 0, nm)
+  r4_set32(st, 10, new_la)
+  r4_set32(st, 11, new_cr)
+  r4_set32(st, 12, ctx)
+  r4_set32(st, 13, kv_q)
+  r4_set32(st, 14, sch_p)
+  r4_set32(st, 18, eff_t)
+  r4_set32(st, 19, dev_mode)
+
+  let b = buf_new()
+  bp_lit(b, "{\"ok\":true,\"loaded\":true,\"model_id\":")
+  bp_json_escaped(b, r4_get32(st, 1))
+  bp_lit(b, ",\"n_ctx\":")
+  buf_push_i32(b, r4_get32(nm, 14))
+  bp_lit(b, ",\"vocab_size\":")
+  buf_push_i32(b, r4_get32(nm, 13))
+  bp_lit(b, ",\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"lora_loaded\":")
+  if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"device\":")
+  bp_json_str_owned(b, cuda_runner_backend_name(new_cr))
+  bp_lit(b, ",\"threads\":")
+  buf_push_i32(b, eff_t)
+  buf_push_byte(b, 125)
+  let out = buf_to_str(b)
+  buf_free(b)
+  http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+  r4_free(out)
+  return 0
+}
+
+//@needs heap
+fn srv_handle_unload(st: Int, cs: Int, body: Int) -> Int {
+  let mut unload_vis = 0
+  if r4_len(body) > 0 {
+    let dom = jr_parse(body)
+    if jr_is_err(dom) == 0 && jr_kind(dom) == JR_OBJ {
+      unload_vis = jr_as_bool(jr_obj_get_lit(dom, "unload_vision"), 0)
+    }
+    jr_free(dom)
+  }
+  let old_m = r4_get32(st, 0)
+  if old_m > 0 { model_free(old_m); r4_set32(st, 0, 0) }
+  let old_la = r4_get32(st, 10)
+  if old_la > 0 { lora_free(old_la); r4_set32(st, 10, 0) }
+  if unload_vis != 0 {
+    let old_ve = r4_get32(st, 9)
+    if old_ve > 0 { vision_free(old_ve); r4_set32(st, 9, 0) }
+  }
+  let b = buf_new()
+  bp_lit(b, "{\"ok\":true,\"loaded\":false,\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"lora_loaded\":false}")
+  let out = buf_to_str(b)
+  buf_free(b)
+  http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+  r4_free(out)
+  return 0
 }
 
 //@needs heap
@@ -167,8 +451,23 @@ fn srv_handle_chat(st: Int, cs: Int, body: Int) -> Int {
     let rt = jr_as_str_ref(jr_obj_get_lit(rf, "type"))
     if rt > 0 && s_eq_lit(rt, "json_object") != 0 { json_mode = 1 }
   }
-  let prompt_s = srv_extract_prompt_from_chat(dom)
+  let prompt_slot = r4_alloc(4)
+  let err_slot = r4_alloc(4)
+  r4_set32(prompt_slot, 0, 0)
+  r4_set32(err_slot, 0, 0)
+  let tags_v = vec_new()
+  let ex_ok = srv_extract_chat_multimodal(st, dom, prompt_slot, tags_v, err_slot)
   jr_free(dom)
+  if ex_ok == 0 {
+    let emsg = r4_get32(err_slot, 0)
+    r4_free(prompt_slot)
+    r4_free(err_slot)
+    vec_free_owned(tags_v)
+    return http_send_json_err(cs, 400, "Bad Request", emsg)
+  }
+  let prompt_s = r4_get32(prompt_slot, 0)
+  r4_free(prompt_slot)
+  r4_free(err_slot)
 
   let tok_h = r4_get32(m, 5)
   let prompt_ids = tok_encode(tok_h, prompt_s, 1)
@@ -229,12 +528,24 @@ fn srv_handle_chat(st: Int, cs: Int, body: Int) -> Int {
     buf_push_i32(b, g_cnt)
     bp_lit(b, ",\"total_tokens\":")
     buf_push_i32(b, p_cnt + g_cnt)
-    bp_lit(b, "}}")
+    buf_push_byte(b, 125)
+    if vec_len(tags_v) > 0 {
+      bp_lit(b, ",\"vision_tags\":[")
+      let mut ti = 0
+      while ti < vec_len(tags_v) {
+        if ti > 0 { buf_push_byte(b, 44) }
+        bp_json_escaped(b, vec_get(tags_v, ti))
+        ti = ti + 1
+      }
+      buf_push_byte(b, 93)
+    }
+    buf_push_byte(b, 125)
     let out = buf_to_str(b)
     buf_free(b)
     http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
     r4_free(out)
   }
+  vec_free_owned(tags_v)
   vec_free(gen_v)
   r4_free(meta)
   return 0
@@ -345,6 +656,16 @@ fn srv_handle_conn(st: Int, cs: Int) -> Int {
     bp_json_escaped(b, r4_get32(st, 1))
     bp_lit(b, ",\"loaded\":")
     if m > 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+    bp_lit(b, ",\"vision_loaded\":")
+    if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+    bp_lit(b, ",\"lora_loaded\":")
+    if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+    bp_lit(b, ",\"lora_adapters\":")
+    buf_push_i32(b, if lora_is_ok(r4_get32(st, 10)) != 0 { 1 } else { 0 })
+    bp_lit(b, ",\"device\":")
+    bp_json_str_owned(b, cuda_runner_backend_name(r4_get32(st, 11)))
+    bp_lit(b, ",\"threads\":")
+    buf_push_i32(b, aether_get_threads())
     if m > 0 {
       bp_lit(b, ",\"n_ctx\":")
       buf_push_i32(b, r4_get32(m, 14))
@@ -354,6 +675,10 @@ fn srv_handle_conn(st: Int, cs: Int) -> Int {
     buf_push_byte(b, 125)
     let out = buf_to_str(b)
     buf_free(b)
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  } else if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/lora-adapters") != 0 {
+    let out = lora_adapters_json(r4_get32(st, 10))
     http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
     r4_free(out)
   } else if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/v1/models") != 0 {
@@ -393,6 +718,12 @@ fn srv_handle_conn(st: Int, cs: Int) -> Int {
     r4_free(out)
   } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/v1/chat/completions") != 0 {
     srv_handle_chat(st, cs, body)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/aether/vision") != 0 {
+    srv_handle_vision(st, cs, body)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/aether/load") != 0 {
+    srv_handle_load(st, cs, body)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/aether/unload") != 0 {
+    srv_handle_unload(st, cs, body)
   } else if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/aether/telemetry") != 0 {
     let out = srv_telemetry_json(st)
     http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
@@ -429,9 +760,13 @@ fn srv_handle_conn(st: Int, cs: Int) -> Int {
   return 0
 }
 
-// Run blocking fail-closed HTTP/1.1 + SSE server. Returns exit code (0 clean shutdown, 1 error).
+// Run blocking fail-closed HTTP/1.1 + SSE server.
+// cfg_h (44 bytes = 11 i32 words, or 0 for defaults):
+//   [0]=vision_h, [1]=lora_h, [2]=cuda_h, [3]=ctx_len, [4]=kv_quant, [5]=sched_policy,
+//   [6]=vram_mb, [7]=ram_mb, [8]=nvme_mb, [9]=threads, [10]=device_mode
+// Transfers ownership of model_h, vision_h, lora_h, and cuda_h to ServerState for live load/unload.
 //@needs heap
-export fn server_run(model_h: Int, model_id: Int, host: Int, port: Int, api_key: Int, speculative: Int, draft_k: Int) -> Int {
+export fn server_run_ex(model_h: Int, model_id: Int, host: Int, port: Int, api_key: Int, speculative: Int, draft_k: Int, cfg_h: Int) -> Int {
   let mut eff_key = s_clone(api_key)
   if r4_len(eff_key) == 0 {
     let ek_name = "AETHER_API_KEY"
@@ -446,28 +781,29 @@ export fn server_run(model_h: Int, model_id: Int, host: Int, port: Int, api_key:
   }
   if aether_is_loopback(host) == 0 && r4_len(eff_key) == 0 {
     r4_free(eff_key)
+    if model_h > 0 { model_free(model_h) }
+    if cfg_h > 0 {
+      let ev = r4_get32(cfg_h, 0); if ev > 0 { vision_free(ev) }
+      let el = r4_get32(cfg_h, 1); if el > 0 { lora_free(el) }
+      let ec = r4_get32(cfg_h, 2); if ec > 0 { cuda_runner_free(ec) }
+    }
     eprintln_lit("error: refusing to bind non-loopback host without --api-key or AETHER_API_KEY")
     return 1
   }
   let ls = aether_net_listen(host, port)
   if ls <= 0 {
     r4_free(eff_key)
+    if model_h > 0 { model_free(model_h) }
+    if cfg_h > 0 {
+      let ev = r4_get32(cfg_h, 0); if ev > 0 { vision_free(ev) }
+      let el = r4_get32(cfg_h, 1); if el > 0 { lora_free(el) }
+      let ec = r4_get32(cfg_h, 2); if ec > 0 { cuda_runner_free(ec) }
+    }
     eprintln_lit("error: failed to bind HTTP socket")
     return 1
   }
   let bound_port = aether_net_local_port(ls)
-  let lb = buf_new()
-  bp_lit(lb, "{\"event\":\"listening\",\"host\":")
-  bp_json_escaped(lb, host)
-  bp_lit(lb, ",\"port\":")
-  buf_push_i32(lb, bound_port)
-  bp_lit(lb, ",\"auth_required\":")
-  if r4_len(eff_key) > 0 { bp_lit(lb, "true") } else { bp_lit(lb, "false") }
-  buf_push_byte(lb, 125)
-  println_owned(buf_to_str(lb))
-  buf_free(lb)
-
-  let st = r4_alloc(40)
+  let st = r4_alloc(80)
   r4_set32(st, 0, model_h)
   r4_set32(st, 1, s_clone(model_id))
   r4_set32(st, 2, eff_key)
@@ -477,7 +813,50 @@ export fn server_run(model_h: Int, model_id: Int, host: Int, port: Int, api_key:
   r4_set32(st, 6, 0)
   r4_set32(st, 7, speculative)
   r4_set32(st, 8, draft_k)
-  r4_set32(st, 9, 0)
+  if cfg_h > 0 {
+    r4_set32(st, 9, r4_get32(cfg_h, 0))
+    r4_set32(st, 10, r4_get32(cfg_h, 1))
+    r4_set32(st, 11, r4_get32(cfg_h, 2))
+    r4_set32(st, 12, r4_get32(cfg_h, 3))
+    r4_set32(st, 13, r4_get32(cfg_h, 4))
+    r4_set32(st, 14, r4_get32(cfg_h, 5))
+    r4_set32(st, 15, r4_get32(cfg_h, 6))
+    r4_set32(st, 16, r4_get32(cfg_h, 7))
+    r4_set32(st, 17, r4_get32(cfg_h, 8))
+    r4_set32(st, 18, r4_get32(cfg_h, 9))
+    r4_set32(st, 19, r4_get32(cfg_h, 10))
+  } else {
+    r4_set32(st, 9, 0)
+    r4_set32(st, 10, 0)
+    r4_set32(st, 11, 0)
+    r4_set32(st, 12, 2048)
+    r4_set32(st, 13, 0)
+    r4_set32(st, 14, SCHED_PREDICTIVE)
+    r4_set32(st, 15, 512)
+    r4_set32(st, 16, 2048)
+    r4_set32(st, 17, 8192)
+    r4_set32(st, 18, aether_get_threads())
+    r4_set32(st, 19, DEV_AUTO)
+  }
+
+  let lb = buf_new()
+  bp_lit(lb, "{\"event\":\"listening\",\"host\":")
+  bp_json_escaped(lb, host)
+  bp_lit(lb, ",\"port\":")
+  buf_push_i32(lb, bound_port)
+  bp_lit(lb, ",\"auth_required\":")
+  if r4_len(eff_key) > 0 { bp_lit(lb, "true") } else { bp_lit(lb, "false") }
+  bp_lit(lb, ",\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(lb, "true") } else { bp_lit(lb, "false") }
+  bp_lit(lb, ",\"lora_loaded\":")
+  if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(lb, "true") } else { bp_lit(lb, "false") }
+  bp_lit(lb, ",\"device\":")
+  bp_json_str_owned(lb, cuda_runner_backend_name(r4_get32(st, 11)))
+  bp_lit(lb, ",\"threads\":")
+  buf_push_i32(lb, aether_get_threads())
+  buf_push_byte(lb, 125)
+  println_owned(buf_to_str(lb))
+  buf_free(lb)
 
   while aether_shutdown_requested() == 0 {
     let cs = aether_net_accept(ls, 200)
@@ -490,9 +869,18 @@ export fn server_run(model_h: Int, model_id: Int, host: Int, port: Int, api_key:
   }
 
   aether_net_close(ls)
+  let fm = r4_get32(st, 0); if fm > 0 { model_free(fm) }
+  let fv = r4_get32(st, 9); if fv > 0 { vision_free(fv) }
+  let fl = r4_get32(st, 10); if fl > 0 { lora_free(fl) }
+  let fc = r4_get32(st, 11); if fc > 0 { cuda_runner_free(fc) }
   r4_free(r4_get32(st, 1))
   r4_free(r4_get32(st, 2))
   r4_free(r4_get32(st, 3))
   r4_free(st)
   return 0
+}
+
+//@needs heap
+export fn server_run(model_h: Int, model_id: Int, host: Int, port: Int, api_key: Int, speculative: Int, draft_k: Int) -> Int {
+  return server_run_ex(model_h, model_id, host, port, api_key, speculative, draft_k, 0)
 }
