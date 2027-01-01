@@ -1,0 +1,604 @@
+// Aether Runelle 2.0 Stage-6c Native End-to-End Verification Suite
+// Imports 4 separately compiled .rmi module interfaces:
+//   - aether_quant       (v4f32/v2f64 SIMD, AQ8_0/AQ4_0, RMSNorm, FWHT32, LoRA, sret QuantStats)
+//   - aether_memory_tiers (64-bit u64 VRAM/RAM/NVMe budgets, live resize, FNV-1a 64-bit prefix/KV cache)
+//   - aether_schedulers  (5 MoE policies, exact 272-access parity, lexical service/provide LatencyModel)
+//   - aether_sampler     (64-bit GGUF validator, JSON FSM, lossless N-gram speculative decode, trait/impl)
+program
+
+import aether_quant
+import aether_memory_tiers
+import aether_schedulers
+import aether_sampler
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_setf32(h: Handle, idx: u64, v: f32) -> i64
+extern fn r6_getf32(h: Handle, idx: u64) -> f32
+extern fn r6_setf64(h: Handle, idx: u64, v: f64) -> i64
+extern fn r6_getf64(h: Handle, idx: u64) -> f64
+extern fn r6_print_i64(v: i64) -> i64
+extern fn r6_print_u64(v: u64) -> i64
+extern fn r6_print_str(s: str) -> i64
+extern fn r6_vheap_live_handles() -> u64
+extern fn r6_vheap_live_bytes() -> u64
+extern fn r6_vheap_alloc_count() -> u64
+
+fn abs_f64(x: f64) -> f64 {
+  return if x < 0.0 { -x } else { x }
+}
+
+fn check_ok(cond: Bool, label: str) -> i64 {
+  if cond {
+    r6_free(label)
+    return 1i64
+  }
+  r6_print_str(label)
+  r6_free(label)
+  geis false
+  return 0i64
+}
+
+fn write_u32_le(h: Handle, off: u64, v: u64) -> i64 {
+  tether h as p, n {
+    ptr_set8(p, off, n, i64(v & 255u64))
+    ptr_set8(p, off + 1u64, n, i64((v >> 8u64) & 255u64))
+    ptr_set8(p, off + 2u64, n, i64((v >> 16u64) & 255u64))
+    ptr_set8(p, off + 3u64, n, i64((v >> 24u64) & 255u64))
+  }
+  return 0i64
+}
+
+fn write_u64_le(h: Handle, off: u64, v: u64) -> i64 {
+  write_u32_le(h, off, v & 4294967295u64)
+  write_u32_le(h, off + 4u64, v >> 32u64)
+  return 0i64
+}
+
+fn fill_det_weights(dst_f64: Handle, dst_f32: Handle, count: u64) -> i64 {
+  let mut x: i64 = 1337i64
+  let mut i: u64 = 0u64
+  while i < count {
+    x = (x * 251i64 + 17i64) % 65521i64
+    let m: i64 = (x % 1001i64) - 500i64
+    let v: f64 = f64_from_i64(m) / 1000.0
+    r6_setf64(dst_f64, i, v)
+    r6_setf32(dst_f32, i, f32_from_f64(v))
+    i = i + 1u64
+  }
+  return 0i64
+}
+
+fn apply_logit_closure(logits_h: Handle, n: u64, f: Fn(i64, f64) -> f64) -> i64 {
+  let mut i: u64 = 0u64
+  while i < n {
+    let v: f64 = r6_getf64(logits_h, i)
+    r6_setf64(logits_h, i, f(i64(i), v))
+    i = i + 1u64
+  }
+  return 0i64
+}
+
+// ----------------------------------------------------------------------------
+// Suite 1: Quantization formats, SIMD dot, RMSNorm, AQ8_0/AQ4_0, FWHT32, LoRA
+// ----------------------------------------------------------------------------
+fn test_quant_and_simd() -> i64 {
+  let mut passed: i64 = 0i64
+
+  // 1a. Enum exhaustive match + '?' error propagation + tether unwind
+  passed = passed + check_ok(quant_block_size(QuantFormat::FmtQ4_K) == 256i64, "FAIL: Q4_K block size")
+  passed = passed + check_ok(quant_type_bytes(QuantFormat::FmtQ4_K) == 144i64, "FAIL: Q4_K type bytes")
+  passed = passed + check_ok(quant_type_bytes(QuantFormat::FmtQ6_K) == 210i64, "FAIL: Q6_K type bytes")
+  passed = passed + check_ok(quant_type_bytes(QuantFormat::FmtAQ8_0) == 34i64, "FAIL: AQ8_0 type bytes")
+
+  let ok_bytes: i64 = match quant_matrix_bytes(QuantFormat::FmtQ4_K, 4i64, 512i64) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  passed = passed + check_ok(ok_bytes == 1152i64, "FAIL: Q4_K matrix bytes != 1152")
+
+  let err_align: i64 = match quant_matrix_bytes(QuantFormat::FmtQ4_K, 4i64, 300i64) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  passed = passed + check_ok(err_align == -102i64, "FAIL: unaligned Q4_K must return Err(102)")
+
+  // Verify '?' inside tether unwinds cleanly so r6_free does not trap
+  let tmp_buf: Handle = r6_alloc(64u64)
+  let err_unw: i64 = match quant_checked_tether_size(QuantFormat::FmtAQ8_0, tmp_buf, 2i64, 17i64) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  r6_free(tmp_buf)
+  passed = passed + check_ok(err_unw == -102i64, "FAIL: tether unwind on '?' err")
+
+  // 1b. Native v4f32 SIMD dot product (19 elements: 4 full SIMD chunks + 3 tail)
+  let n_dot: u64 = 19u64
+  let fa: Handle = r6_alloc(n_dot * 4u64)
+  let fb: Handle = r6_alloc(n_dot * 4u64)
+  let mut i: u64 = 0u64
+  while i < n_dot {
+    r6_setf32(fa, i, f32_from_f64(f64_from_u64(i + 1u64)))
+    r6_setf32(fb, i, 0.5f32)
+    i = i + 1u64
+  }
+  // sum(1..19) = 190; 190 * 0.5 = 95.0
+  let d32: f64 = dot_f32_simd(fa, fb, n_dot)
+  passed = passed + check_ok(abs_f64(d32 - 95.0) < 0.000001, "FAIL: v4f32 dot_f32_simd != 95.0")
+  r6_free(fa)
+  r6_free(fb)
+
+  // 1c. Native v2f64 SIMD dot product + RMSNorm exact verification
+  let rx: Handle = r6_alloc(4u64 * 8u64)
+  let rw: Handle = r6_alloc(4u64 * 8u64)
+  let rout: Handle = r6_alloc(4u64 * 8u64)
+  r6_setf64(rx, 0u64, 3.0)
+  r6_setf64(rx, 1u64, 4.0)
+  r6_setf64(rx, 2u64, 0.0)
+  r6_setf64(rx, 3u64, 0.0)
+  r6_setf64(rw, 0u64, 1.0)
+  r6_setf64(rw, 1u64, 2.0)
+  r6_setf64(rw, 2u64, 1.0)
+  r6_setf64(rw, 3u64, 1.0)
+
+  let d64: f64 = dot_f64_simd(rx, rw, 4u64)
+  passed = passed + check_ok(abs_f64(d64 - 11.0) < 0.000000001, "FAIL: v2f64 dot_f64_simd != 11.0")
+
+  let rms_rc: i64 = match rmsnorm_f64_simd(rout, rx, rw, 4u64, 0.0) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  passed = passed + check_ok(rms_rc == 4i64, "FAIL: rmsnorm_f64_simd rc")
+  passed = passed + check_ok(abs_f64(r6_getf64(rout, 0u64) - 1.2) < 0.000000001, "FAIL: rmsnorm[0] != 1.2")
+  passed = passed + check_ok(abs_f64(r6_getf64(rout, 1u64) - 3.2) < 0.000000001, "FAIL: rmsnorm[1] != 3.2")
+  r6_free(rx)
+  r6_free(rw)
+  r6_free(rout)
+
+  // 1d. AQ8_0 & AQ4_0 quantization roundtrip + fused v4f32 SIMD dot + sret QuantStats
+  let n_blk: u64 = 2u64
+  let n_el: u64 = n_blk * 32u64
+  let w_f64: Handle = r6_alloc(n_el * 8u64)
+  let w_f32: Handle = r6_alloc(n_el * 4u64)
+  let act_f64: Handle = r6_alloc(n_el * 8u64)
+  let act_f32: Handle = r6_alloc(n_el * 4u64)
+  let deq_f64: Handle = r6_alloc(n_el * 8u64)
+  let q8_buf: Handle = r6_alloc(n_blk * 40u64)
+  let q4_buf: Handle = r6_alloc(n_blk * 24u64)
+
+  fill_det_weights(w_f64, w_f32, n_el)
+  i = 0u64
+  while i < n_el {
+    let av: f64 = f64_from_i64(i64(i % 7u64) - 3i64) * 0.25
+    r6_setf64(act_f64, i, av)
+    r6_setf32(act_f32, i, f32_from_f64(av))
+    i = i + 1u64
+  }
+  let ref_dot: f64 = dot_f64_simd(w_f64, act_f64, n_el)
+
+  let q8_ok: i64 = match aq8_0_quantize_blocks(w_f64, q8_buf, n_blk) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  let d8_ok: i64 = match aq8_0_dequantize_blocks(q8_buf, deq_f64, n_blk) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  let st8: QuantStats = vec_error_stats(w_f64, deq_f64, n_el)
+  let q8_dot: f64 = aq8_0_dot_f32_simd(q8_buf, act_f32, n_blk)
+  passed = passed + check_ok(q8_ok == 64i64 && d8_ok == 64i64, "FAIL: AQ8_0 quant/dequant count")
+  passed = passed + check_ok(st8.count == 64i64 && st8.rmse < 0.005 && st8.cosine_sim > 0.999, "FAIL: AQ8_0 error bounds")
+  passed = passed + check_ok(abs_f64(q8_dot - ref_dot) < 0.05, "FAIL: AQ8_0 fused SIMD dot error")
+
+  let q4_ok: i64 = match aq4_0_quantize_blocks(w_f64, q4_buf, n_blk) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  let d4_ok: i64 = match aq4_0_dequantize_blocks(q4_buf, deq_f64, n_blk) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  let st4: QuantStats = vec_error_stats(w_f64, deq_f64, n_el)
+  let q4_dot: f64 = aq4_0_dot_f32_simd(q4_buf, act_f32, n_blk)
+  passed = passed + check_ok(q4_ok == 64i64 && d4_ok == 64i64, "FAIL: AQ4_0 quant/dequant count")
+  passed = passed + check_ok(st4.count == 64i64 && st4.rmse < 0.05 && st4.cosine_sim > 0.98, "FAIL: AQ4_0 error bounds")
+  passed = passed + check_ok(abs_f64(q4_dot - ref_dot) < 0.35, "FAIL: AQ4_0 fused SIMD dot error")
+
+  // 1e. FWHT32 orthonormal involution: H(H(x)) == x
+  let fw: Handle = r6_alloc(32u64 * 8u64)
+  i = 0u64
+  while i < 32u64 {
+    r6_setf64(fw, i, r6_getf64(w_f64, i))
+    i = i + 1u64
+  }
+  let fw1: i64 = match fwht32_inplace(fw, 0u64) { QuantRes::Ok(v) => v, QuantRes::Err(e) => -e }
+  let fw2: i64 = match fwht32_inplace(fw, 0u64) { QuantRes::Ok(v) => v, QuantRes::Err(e) => -e }
+  let st_fw: QuantStats = vec_error_stats(w_f64, fw, 32u64)
+  passed = passed + check_ok(fw1 == 32i64 && fw2 == 32i64, "FAIL: FWHT32 rc")
+  passed = passed + check_ok(st_fw.max_abs < 0.000000000001 && st_fw.cosine_sim > 0.999999, "FAIL: FWHT32 involution")
+
+  r6_free(fw)
+  r6_free(w_f64)
+  r6_free(w_f32)
+  r6_free(act_f64)
+  r6_free(act_f32)
+  r6_free(deq_f64)
+  r6_free(q8_buf)
+  r6_free(q4_buf)
+
+  // 1f. LoRA projection y += (alpha/rank) * B(A(x)) using v4f32 SIMD
+  // in_dim=8, out_dim=4, rank=2, alpha=4.0 => scale=2.0
+  // x = [1..1] (8 ones), A row 0 = [0.5..0.5] (dot=4), A row 1 = [0.25..0.25] (dot=2)
+  // mid = scale * [4, 2] = [8, 4]
+  // B row o = [1.0, o+1] => delta[o] = 8 + 4*(o+1) = [12, 16, 20, 24]
+  // base out = [1, 1, 1, 1] => expected out = [13, 17, 21, 25]
+  let lx: Handle = r6_alloc(8u64 * 4u64)
+  let la: Handle = r6_alloc(16u64 * 4u64)
+  let lb: Handle = r6_alloc(8u64 * 4u64)
+  let lout: Handle = r6_alloc(4u64 * 4u64)
+  i = 0u64
+  while i < 8u64 {
+    r6_setf32(lx, i, 1.0f32)
+    r6_setf32(la, i, 0.5f32)
+    r6_setf32(la, 8u64 + i, 0.25f32)
+    i = i + 1u64
+  }
+  i = 0u64
+  while i < 4u64 {
+    r6_setf32(lout, i, 1.0f32)
+    r6_setf32(lb, i * 2u64, 1.0f32)
+    r6_setf32(lb, i * 2u64 + 1u64, f32_from_f64(f64_from_u64(i + 1u64)))
+    i = i + 1u64
+  }
+  let lora_rc: i64 = match lora_apply_f32_simd(lx, la, lb, lout, 8u64, 4u64, 2u64, 4.0) {
+    QuantRes::Ok(v) => v,
+    QuantRes::Err(e) => -e,
+  }
+  passed = passed + check_ok(lora_rc == 4i64, "FAIL: LoRA rc")
+  passed = passed + check_ok(abs_f64(f64_from_f32(r6_getf32(lout, 0u64)) - 13.0) < 0.0001, "FAIL: LoRA out[0] != 13")
+  passed = passed + check_ok(abs_f64(f64_from_f32(r6_getf32(lout, 1u64)) - 17.0) < 0.0001, "FAIL: LoRA out[1] != 17")
+  passed = passed + check_ok(abs_f64(f64_from_f32(r6_getf32(lout, 2u64)) - 21.0) < 0.0001, "FAIL: LoRA out[2] != 21")
+  passed = passed + check_ok(abs_f64(f64_from_f32(r6_getf32(lout, 3u64)) - 25.0) < 0.0001, "FAIL: LoRA out[3] != 25")
+
+  r6_free(lx)
+  r6_free(la)
+  r6_free(lb)
+  r6_free(lout)
+  return passed
+}
+
+// ----------------------------------------------------------------------------
+// Suite 2: Three-Tier Paged Memory (64-bit u64 Multi-GiB Budgets & Prefix/KV)
+// ----------------------------------------------------------------------------
+fn test_memory_tiers() -> i64 {
+  let mut passed: i64 = 0i64
+  let gib2: u64 = 2147483648u64
+  let gib4: u64 = 4294967296u64
+  let gib16: u64 = 17179869184u64
+  let gib64: u64 = 68719476736u64
+
+  // Native 64-bit budgets far exceeding 32-bit INT_MAX!
+  let tbl: Handle = tier_table_new(gib4, gib16, gib64)
+
+  let _a1: i64 = match tier_access(tbl, 100i64, gib2, 1i64) { TierRes::Ok(v) => v, TierRes::Err(e) => -e }
+  let _a2: i64 = match tier_access(tbl, 101i64, gib2, 1i64) { TierRes::Ok(v) => v, TierRes::Err(e) => -e }
+  let _a3: i64 = match tier_access(tbl, 102i64, gib2, 1i64) { TierRes::Ok(v) => v, TierRes::Err(e) => -e }
+
+  let sn1: TierSnapshot = tier_snapshot(tbl)
+  passed = passed + check_ok(tier_verify_invariant(tbl) == 1i64, "FAIL: tier invariant after 64-bit insert")
+  passed = passed + check_ok(sn1.vram_used == gib4 && sn1.ram_used == gib2 && sn1.nvme_used == 0u64, "FAIL: 64-bit tier usage mismatch")
+  passed = passed + check_ok(sn1.evictions == 1u64 && sn1.promotions == 3u64 && sn1.page_count == 3u64, "FAIL: tier counters mismatch")
+  passed = passed + check_ok(tier_to_code(tier_get_residency(tbl, 100i64)) == 1i64, "FAIL: page 100 should be demoted to RAM")
+  passed = passed + check_ok(tier_to_code(tier_get_residency(tbl, 102i64)) == 0i64, "FAIL: page 102 should be in VRAM")
+
+  // Live budget resize: shrink VRAM=2GiB, RAM=2GiB => cascade VRAM->RAM->NVMe
+  let _rs: i64 = match tier_resize_budget(tbl, gib2, gib2, gib64) { TierRes::Ok(v) => v, TierRes::Err(e) => -e }
+  let sn2: TierSnapshot = tier_snapshot(tbl)
+  passed = passed + check_ok(tier_verify_invariant(tbl) == 1i64, "FAIL: tier invariant after live resize")
+  passed = passed + check_ok(sn2.vram_used == gib2 && sn2.ram_used == gib2 && sn2.nvme_used == gib2, "FAIL: post-resize balanced tiers")
+  passed = passed + check_ok(tier_to_code(tier_get_residency(tbl, 100i64)) == 2i64, "FAIL: page 100 should cascade to NVMe")
+
+  // Invalid page_id fails closed
+  let bad_rc: i64 = match tier_access(tbl, -5i64, 4096u64, 1i64) { TierRes::Ok(v) => v, TierRes::Err(e) => -e }
+  passed = passed + check_ok(bad_rc == -202i64, "FAIL: negative page_id must return Err(202)")
+
+  // Native 64-bit FNV-1a prefix cache & 64-bit KV (layer, page_no) mapping
+  let toks: Handle = r6_alloc(4u64 * 8u64)
+  tether toks as p, n {
+    let l: u64 = n / 8u64
+    ptr_set64(p, 0u64, l, 151644i64)
+    ptr_set64(p, 1u64, l, 872i64)
+    ptr_set64(p, 2u64, l, 198i64)
+    ptr_set64(p, 3u64, l, 151645i64)
+  }
+  let phash: u64 = tier_prefix_hash64(toks, 4u64)
+  passed = passed + check_ok(phash != 0u64, "FAIL: prefix hash zero")
+  passed = passed + check_ok(tier_prefix_lookup(tbl, phash) == -1i64, "FAIL: prefix cold miss")
+  tier_prefix_store(tbl, phash, 777i64)
+  passed = passed + check_ok(tier_prefix_lookup(tbl, phash) == 777i64, "FAIL: prefix warm hit")
+  passed = passed + check_ok(tier_prefix_hits(tbl) == 1u64 && tier_prefix_misses(tbl) == 1u64, "FAIL: prefix telemetry")
+
+  tier_kv_bind(tbl, 31u64, 4096u64, 9001i64)
+  passed = passed + check_ok(tier_kv_lookup(tbl, 31u64, 4096u64) == 9001i64, "FAIL: 64-bit KV bind/lookup")
+  passed = passed + check_ok(tier_kv_lookup(tbl, 31u64, 4097u64) == -1i64, "FAIL: 64-bit KV miss")
+
+  r6_free(toks)
+  tier_table_free(tbl)
+  return passed
+}
+
+// Local wrappers delegate to exported aether_schedulers functions so
+// function-pointer materialization is portable across x64 and ARM64 targets.
+fn local_default_latency_us(tier_code: i64) -> i64 {
+  return default_latency_us(tier_code)
+}
+
+fn local_fast_pcie5_latency_us(tier_code: i64) -> i64 {
+  return fast_pcie5_latency_us(tier_code)
+}
+
+// ----------------------------------------------------------------------------
+// Suite 3: 5-Policy MoE Expert Schedulers + Lexical service/provide Parity
+// ----------------------------------------------------------------------------
+fn test_schedulers_and_services() -> i64 {
+  let mut passed: i64 = 0i64
+
+  provide LatencyModel { tier_cost_us: local_default_latency_us } {
+    let m_stat: SchedMetrics = eval_scheduler_trace(SchedPolicy::PolStatic)
+    let m_lfu: SchedMetrics = eval_scheduler_trace(SchedPolicy::PolLfu)
+    let m_lru: SchedMetrics = eval_scheduler_trace(SchedPolicy::PolLru)
+    let m_cost: SchedMetrics = eval_scheduler_trace(SchedPolicy::PolCostAware)
+    let m_pred: SchedMetrics = eval_scheduler_trace(SchedPolicy::PolPredictive)
+
+    // Exact bit-for-bit parity with Aether Stage-4/C++ benchmark table (272-access trace)
+    passed = passed + check_ok(
+      m_stat.vram_hits == 44i64 && m_stat.ram_hits == 126i64 && m_stat.nvme_misses == 102i64 &&
+      m_stat.evictions == 0i64 && m_stat.prefetches == 0i64 && m_stat.eff_latency_us == 38530i64,
+      "FAIL: static scheduler parity mismatch"
+    )
+    passed = passed + check_ok(
+      m_lfu.vram_hits == 146i64 && m_lfu.ram_hits == 114i64 && m_lfu.nvme_misses == 12i64 &&
+      m_lfu.evictions == 138i64 && m_lfu.prefetches == 0i64 && m_lfu.eff_latency_us == 9700i64,
+      "FAIL: lfu scheduler parity mismatch"
+    )
+    passed = passed + check_ok(
+      m_lru.vram_hits == 205i64 && m_lru.ram_hits == 53i64 && m_lru.nvme_misses == 14i64 &&
+      m_lru.evictions == 81i64 && m_lru.prefetches == 0i64 && m_lru.eff_latency_us == 7890i64,
+      "FAIL: lru scheduler parity mismatch"
+    )
+    passed = passed + check_ok(
+      m_cost.vram_hits == 220i64 && m_cost.ram_hits == 39i64 && m_cost.nvme_misses == 13i64 &&
+      m_cost.evictions == 65i64 && m_cost.prefetches == 0i64 && m_cost.eff_latency_us == 7015i64,
+      "FAIL: cost_aware scheduler parity mismatch"
+    )
+    passed = passed + check_ok(
+      m_pred.vram_hits == 219i64 && m_pred.ram_hits == 41i64 && m_pred.nvme_misses == 12i64 &&
+      m_pred.evictions == 123i64 && m_pred.prefetches == 52i64 && m_pred.eff_latency_us == 6780i64,
+      "FAIL: predictive scheduler parity mismatch"
+    )
+
+    // Verify nested lexical 'provide LatencyModel' overrides & restores LIFO
+    let c_outer: i64 = LatencyModel::tier_cost_us(2i64)
+    provide LatencyModel { tier_cost_us: local_fast_pcie5_latency_us } {
+      let c_inner: i64 = LatencyModel::tier_cost_us(2i64)
+      passed = passed + check_ok(c_inner == 140i64, "FAIL: inner LatencyModel override")
+      let m_fast: SchedMetrics = eval_scheduler_trace(SchedPolicy::PolPredictive)
+      // 219*2 + 41*18 + 12*140 = 438 + 738 + 1680 = 2856
+      passed = passed + check_ok(m_fast.eff_latency_us == 2856i64, "FAIL: fast_pcie5 predictive latency != 2856")
+    }
+    let c_restored: i64 = LatencyModel::tier_cost_us(2i64)
+    passed = passed + check_ok(c_outer == 320i64 && c_restored == 320i64, "FAIL: LatencyModel LIFO restore")
+  }
+
+  // Isolate zero-allocation check for lexical provide/dispatch
+  let p_a0: u64 = r6_vheap_alloc_count()
+  let mut c_fast_pure: i64 = 0i64
+  provide LatencyModel { tier_cost_us: local_fast_pcie5_latency_us } {
+    c_fast_pure = LatencyModel::tier_cost_us(2i64)
+  }
+  let p_a1: u64 = r6_vheap_alloc_count()
+  passed = passed + check_ok(c_fast_pure == 140i64 && p_a1 == p_a0, "FAIL: lexical provide must do 0 vheap allocs")
+
+  return passed
+}
+
+// ----------------------------------------------------------------------------
+// Suite 4a: GGUF v3 Validator, JSON FSM & Lossless N-Gram Speculative Decode
+// ----------------------------------------------------------------------------
+fn test_gguf_json_and_spec() -> i64 {
+  let mut passed: i64 = 0i64
+
+  // 4a. Valid GGUF v3 binary header + sret GgufHeader
+  let gh: Handle = r6_alloc(24u64)
+  write_u32_le(gh, 0u64, 1179993927u64) // "GGUF"
+  write_u32_le(gh, 4u64, 3u64)          // version 3
+  write_u64_le(gh, 8u64, 15u64)         // tensor_count
+  write_u64_le(gh, 16u64, 10u64)        // kv_count
+
+  let gv_ok: i64 = match gguf_validate_header(gh, 32u64) { GgufRes::Ok(v) => v, GgufRes::Err(e) => -e }
+  passed = passed + check_ok(gv_ok == 3i64, "FAIL: valid GGUF v3 rejected")
+  let hdr: GgufHeader = gguf_parse_header(gh, 32u64)
+  passed = passed + check_ok(
+    hdr.version == 3u64 && hdr.tensor_count == 15u64 && hdr.kv_count == 10u64 && hdr.alignment == 32u64,
+    "FAIL: GgufHeader sret fields"
+  )
+
+  // Bad alignment (24 is not power-of-2)
+  let gv_al: i64 = match gguf_validate_header(gh, 24u64) { GgufRes::Ok(v) => v, GgufRes::Err(e) => -e }
+  passed = passed + check_ok(gv_al == -304i64, "FAIL: bad alignment must fail Err(304)")
+
+  // Bad version (99)
+  write_u32_le(gh, 4u64, 99u64)
+  let gv_ver: i64 = match gguf_validate_header(gh, 32u64) { GgufRes::Ok(v) => v, GgufRes::Err(e) => -e }
+  passed = passed + check_ok(gv_ver == -303i64, "FAIL: bad GGUF version must fail Err(303)")
+
+  // Bad magic
+  write_u32_le(gh, 0u64, 12345u64)
+  let gv_mag: i64 = match gguf_validate_header(gh, 32u64) { GgufRes::Ok(v) => v, GgufRes::Err(e) => -e }
+  passed = passed + check_ok(gv_mag == -302i64, "FAIL: bad GGUF magic must fail Err(302)")
+  r6_free(gh)
+
+  // Native 64-bit tensor extent bounds & overlap check (>4 GiB offsets!)
+  let offs: Handle = r6_alloc(2u64 * 8u64)
+  let lens: Handle = r6_alloc(2u64 * 8u64)
+  tether offs as po, no {
+    tether lens as pl, nl {
+      let lo: u64 = no / 8u64
+      let ll: u64 = nl / 8u64
+      ptr_set64(po, 0u64, lo, 0i64)
+      ptr_set64(pl, 0u64, ll, 4294967296i64) // 4 GiB
+      ptr_set64(po, 1u64, lo, 4294967296i64) // starts at 4 GiB
+      ptr_set64(pl, 1u64, ll, 2147483648i64) // 2 GiB
+    }
+  }
+  let ext_ok: i64 = match gguf_check_tensor_extents(offs, lens, 2u64, 8589934592u64) {
+    GgufRes::Ok(v) => v,
+    GgufRes::Err(e) => -e,
+  }
+  passed = passed + check_ok(ext_ok == 2i64, "FAIL: valid 64-bit tensor extents rejected")
+
+  // Trigger overlap: shift tensor 1 start backward by 64 bytes
+  tether offs as po, no {
+    ptr_set64(po, 1u64, no / 8u64, 4294967232i64)
+  }
+  let ext_ov: i64 = match gguf_check_tensor_extents(offs, lens, 2u64, 8589934592u64) {
+    GgufRes::Ok(v) => v,
+    GgufRes::Err(e) => -e,
+  }
+  passed = passed + check_ok(ext_ov == -307i64, "FAIL: overlapping GGUF tensors must fail Err(307)")
+  r6_free(offs)
+  r6_free(lens)
+
+  // 4b. JSON Grammar Prefix FSM (first-class strings + escape-to-region stack)
+  let s_ok1: str = "{\"ok\":true,\"n\":42}"
+  let s_ok2: str = "{\"items\":[1,2"
+  let s_ok3: str = "{\"msg\":\"hi\\\"there\"}"
+  let s_bad1: str = "{\"a\":]"
+  let s_bad2: str = "{bad}"
+  passed = passed + check_ok(json_prefix_valid(s_ok1) == 1i64, "FAIL: json valid 1")
+  passed = passed + check_ok(json_prefix_valid(s_ok2) == 1i64, "FAIL: json valid 2")
+  passed = passed + check_ok(json_prefix_valid(s_ok3) == 1i64, "FAIL: json valid 3")
+  passed = passed + check_ok(json_prefix_valid(s_bad1) == 0i64, "FAIL: json bad 1 accepted")
+  passed = passed + check_ok(json_prefix_valid(s_bad2) == 0i64, "FAIL: json bad 2 accepted")
+  r6_free(s_ok1)
+  r6_free(s_ok2)
+  r6_free(s_ok3)
+  r6_free(s_bad1)
+  r6_free(s_bad2)
+
+  // 4c. Lossless N-gram speculative decode verification (sret SpecSummary)
+  // Prompt: [10, 20, 30, 40, 10, 20] -> bigram (10,20) predicts [30, 40, 10]
+  // Target: [30, 40, 99, 10, 20, 30, 40] -> accepts drafts, rolls back on 99, lossless match!
+  let prompt_h: Handle = r6_alloc(6u64 * 8u64)
+  let target_h: Handle = r6_alloc(7u64 * 8u64)
+  let out_h: Handle = r6_alloc(7u64 * 8u64)
+  tether prompt_h as pp, np {
+    let lp: u64 = np / 8u64
+    ptr_set64(pp, 0u64, lp, 10i64)
+    ptr_set64(pp, 1u64, lp, 20i64)
+    ptr_set64(pp, 2u64, lp, 30i64)
+    ptr_set64(pp, 3u64, lp, 40i64)
+    ptr_set64(pp, 4u64, lp, 10i64)
+    ptr_set64(pp, 5u64, lp, 20i64)
+  }
+  tether target_h as pt, nt {
+    let lt: u64 = nt / 8u64
+    ptr_set64(pt, 0u64, lt, 30i64)
+    ptr_set64(pt, 1u64, lt, 40i64)
+    ptr_set64(pt, 2u64, lt, 99i64)
+    ptr_set64(pt, 3u64, lt, 10i64)
+    ptr_set64(pt, 4u64, lt, 20i64)
+    ptr_set64(pt, 5u64, lt, 30i64)
+    ptr_set64(pt, 6u64, lt, 40i64)
+  }
+  let sp: SpecSummary = spec_verify_lossless(prompt_h, 6u64, target_h, 7u64, out_h, 3u64)
+  passed = passed + check_ok(sp.emitted == 7i64 && sp.drafted >= 3i64 && sp.accepted >= 2i64 && sp.rollbacks >= 1i64, "FAIL: speculative stats")
+  let mut exact: Bool = true
+  tether target_h as pt, nt {
+    tether out_h as po, no {
+      let lt: u64 = nt / 8u64
+      let lo: u64 = no / 8u64
+      let mut k: u64 = 0u64
+      while k < 7u64 {
+        if ptr_get64(pt, k, lt) != ptr_get64(po, k, lo) { exact = false }
+        k = k + 1u64
+      }
+    }
+  }
+  passed = passed + check_ok(exact, "FAIL: speculative decode output must be 100% lossless")
+  r6_free(prompt_h)
+  r6_free(target_h)
+  r6_free(out_h)
+
+  return passed
+}
+
+// ----------------------------------------------------------------------------
+// Suite 4b: Sampler, Zero-Alloc Inline Closure, Xorshift64 & Trait/Impl
+// ----------------------------------------------------------------------------
+fn test_sampler_closures_and_traits() -> i64 {
+  let mut passed: i64 = 0i64
+
+  let logits: Handle = r6_alloc(4u64 * 8u64)
+  let hist: Handle = r6_alloc(1u64 * 8u64)
+  r6_setf64(logits, 0u64, 1.0)
+  r6_setf64(logits, 1u64, 4.0)
+  r6_setf64(logits, 2u64, 3.0)
+  r6_setf64(logits, 3u64, 2.0)
+  tether hist as ph, nh { ptr_set64(ph, 0u64, nh / 8u64, 1i64) }
+
+  passed = passed + check_ok(logits_argmax(logits, 4u64) == 1i64, "FAIL: argmax before penalty")
+  logits_apply_repeat_penalty(logits, 4u64, hist, 1u64, 2.0) // token 1 drops from 4.0 to 2.0
+  passed = passed + check_ok(logits_argmax(logits, 4u64) == 2i64, "FAIL: argmax after repeat penalty")
+
+  // Stage-6c 1-capture inline closure (0 vheap allocs!) biasing target_tok by +5.0
+  let cl_a0: u64 = r6_vheap_alloc_count()
+  let target_tok: i64 = 3i64
+  let bias_cl: Fn(i64, f64) -> f64 = |tok: i64, v: f64| -> f64 {
+    if tok == target_tok { v + 5.0 } else { v }
+  }
+  apply_logit_closure(logits, 4u64, bias_cl)
+  let cl_a1: u64 = r6_vheap_alloc_count()
+  passed = passed + check_ok(cl_a1 == cl_a0, "FAIL: 1-capture inline closure must do 0 vheap allocs")
+  passed = passed + check_ok(logits_argmax(logits, 4u64) == 3i64, "FAIL: argmax after closure bias")
+  r6_free(logits)
+  r6_free(hist)
+
+  let r1: u64 = xorshift64(42u64)
+  let r2: u64 = xorshift64(r1)
+  passed = passed + check_ok(r1 != 42u64 && r2 != r1 && r2 != 0u64, "FAIL: xorshift64 sequence")
+
+  // Static-dispatch trait/impl/grant monomorphized kernel score
+  passed = passed + check_ok(sampler_bench_kernel_profiles() == 1187i64, "FAIL: trait/impl kernel profile score")
+
+  return passed
+}
+
+fn main() -> i64 {
+  let live_start: u64 = r6_vheap_live_handles()
+  geis live_start == 0u64
+
+  let p1: i64 = test_quant_and_simd()
+  let p2: i64 = test_memory_tiers()
+  let p3: i64 = test_schedulers_and_services()
+  let p4: i64 = test_gguf_json_and_spec()
+  let p5: i64 = test_sampler_closures_and_traits()
+  let total: i64 = p1 + p2 + p3 + p4 + p5
+
+  let live_end: u64 = r6_vheap_live_handles()
+  let bytes_end: u64 = r6_vheap_live_bytes()
+
+  let hdr_msg: str = "AETHER_STAGE6_OK"
+  r6_print_str(hdr_msg)
+  r6_free(hdr_msg)
+
+  r6_print_i64(total)
+  r6_print_u64(live_end)
+  r6_print_u64(bytes_end)
+
+  // Verify all 69 checks passed and ZERO leaked vheap handles/bytes!
+  geis total == 69i64
+  geis live_end == 0u64
+  geis bytes_end == 0u64
+  return 0i64
+}

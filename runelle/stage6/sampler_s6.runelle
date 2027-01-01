@@ -1,0 +1,448 @@
+// Aether Stage-6c Core Module: Fail-Closed GGUF v2/v3 Native 64-Bit Header Validator,
+// JSON Grammar Prefix FSM, Lossless N-Gram Speculative Decode, Logit Sampler &
+// Static-Dispatch Trait/Impl Kernel Registry.
+// Pure Runelle 2.0 Stage-6c (zero Stage-4 runtime dependencies).
+module aether_sampler
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+
+export enum GgufRes {
+  Ok(i64),
+  Err(i64),
+}
+
+// 4-field hidden-sret GGUF header (native u64 counts & offsets, zero 32-bit emulation)
+export struct GgufHeader {
+  version: u64,
+  tensor_count: u64,
+  kv_count: u64,
+  alignment: u64,
+}
+
+// 4-field hidden-sret speculative decode telemetry summary
+export struct SpecSummary {
+  drafted: i64,
+  accepted: i64,
+  emitted: i64,
+  rollbacks: i64,
+}
+
+// Error codes
+const GERR_TRUNCATED: i64 = 301
+const GERR_BAD_MAGIC: i64 = 302
+const GERR_BAD_VERSION: i64 = 303
+const GERR_BAD_ALIGN: i64 = 304
+const GERR_COUNT_LIMIT: i64 = 305
+const GERR_TENSOR_OOB: i64 = 306
+const GERR_TENSOR_OVERLAP: i64 = 307
+
+// "GGUF" little-endian u32 = 0x46554747
+const GGUF_MAGIC_LE: u64 = 1179993927u64
+const GGUF_MAX_COUNT: u64 = 1000000u64
+
+fn rd_u32_le_ptr(p: u64, off: u64, n: u64) -> u64 {
+  let b0: u64 = u64(ptr_get8(p, off, n))
+  let b1: u64 = u64(ptr_get8(p, off + 1u64, n))
+  let b2: u64 = u64(ptr_get8(p, off + 2u64, n))
+  let b3: u64 = u64(ptr_get8(p, off + 3u64, n))
+  return b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+fn rd_u64_le_ptr(p: u64, off: u64, n: u64) -> u64 {
+  let lo: u64 = rd_u32_le_ptr(p, off, n)
+  let hi: u64 = rd_u32_le_ptr(p, off + 4u64, n)
+  return lo | (hi << 32u64)
+}
+
+fn check_magic_and_version(buf: Handle) -> GgufRes {
+  if r6_len(buf) < 24u64 {
+    return GgufRes::Err(GERR_TRUNCATED)
+  }
+  tether buf as p, n {
+    let magic: u64 = rd_u32_le_ptr(p, 0u64, n)
+    if magic != GGUF_MAGIC_LE {
+      return GgufRes::Err(GERR_BAD_MAGIC)
+    }
+    let ver: u64 = rd_u32_le_ptr(p, 4u64, n)
+    if ver != 2u64 && ver != 3u64 {
+      return GgufRes::Err(GERR_BAD_VERSION)
+    }
+    return GgufRes::Ok(i64(ver))
+  }
+  return GgufRes::Err(GERR_TRUNCATED)
+}
+
+// Fail-closed GGUF v2/v3 header validator using '?' propagation + automatic tether unwind
+export fn gguf_validate_header(buf: Handle, alignment: u64) -> GgufRes {
+  let ver: i64 = check_magic_and_version(buf)?
+  if alignment == 0u64 || (alignment & (alignment - 1u64)) != 0u64 {
+    return GgufRes::Err(GERR_BAD_ALIGN)
+  }
+  tether buf as p, n {
+    let tcnt: u64 = rd_u64_le_ptr(p, 8u64, n)
+    let kvcnt: u64 = rd_u64_le_ptr(p, 16u64, n)
+    if tcnt > GGUF_MAX_COUNT || kvcnt > GGUF_MAX_COUNT {
+      return GgufRes::Err(GERR_COUNT_LIMIT)
+    }
+    return GgufRes::Ok(ver)
+  }
+  return GgufRes::Err(GERR_TRUNCATED)
+}
+
+export fn gguf_parse_header(buf: Handle, alignment: u64) -> GgufHeader {
+  let mut ver: u64 = 0u64
+  let mut tcnt: u64 = 0u64
+  let mut kvcnt: u64 = 0u64
+  tether buf as p, n {
+    geis n >= 24u64
+    ver = rd_u32_le_ptr(p, 4u64, n)
+    tcnt = rd_u64_le_ptr(p, 8u64, n)
+    kvcnt = rd_u64_le_ptr(p, 16u64, n)
+  }
+  return GgufHeader {
+    version: ver,
+    tensor_count: tcnt,
+    kv_count: kvcnt,
+    alignment: alignment,
+  }
+}
+
+// Fail-closed native 64-bit tensor extent bounds & non-overlap checker
+export fn gguf_check_tensor_extents(
+  offs_h: Handle,
+  lens_h: Handle,
+  count: u64,
+  data_bytes: u64
+) -> GgufRes {
+  tether offs_h as po, no {
+    tether lens_h as pl, nl {
+      let lo: u64 = no / 8u64
+      let ll: u64 = nl / 8u64
+      geis count <= lo
+      geis count <= ll
+      let mut i: u64 = 0u64
+      while i < count {
+        let oi: u64 = u64(ptr_get64(po, i, lo))
+        let li: u64 = u64(ptr_get64(pl, i, ll))
+        let end_i: u64 = oi + li
+        if end_i < oi || end_i > data_bytes {
+          return GgufRes::Err(GERR_TENSOR_OOB)
+        }
+        let mut j: u64 = 0u64
+        while j < i {
+          let oj: u64 = u64(ptr_get64(po, j, lo))
+          let lj: u64 = u64(ptr_get64(pl, j, ll))
+          let end_j: u64 = oj + lj
+          if oi < end_j && oj < end_i {
+            return GgufRes::Err(GERR_TENSOR_OVERLAP)
+          }
+          j = j + 1u64
+        }
+        i = i + 1u64
+      }
+    }
+  }
+  return GgufRes::Ok(i64(count))
+}
+
+// ============================================================================
+// JSON Grammar Prefix FSM (RFC 8259 prefix validity for constrained decoding)
+// Uses non-escaping 64-byte stack eligible for Stage-6c escape-to-region!
+// ============================================================================
+
+export fn json_prefix_valid(prefix_s: str) -> i64 {
+  let stack: Handle = r6_alloc(64u64)
+  let mut sp: u64 = 0u64
+  let mut in_str: i64 = 0i64
+  let mut esc: i64 = 0i64
+  let mut ok: i64 = 1i64
+
+  tether prefix_s as p, n {
+    tether stack as ps, ns {
+      let mut i: u64 = 0u64
+      while i < n {
+        let c: i64 = ptr_get8(p, i, n) & 255i64
+        if in_str != 0i64 {
+          if esc != 0i64 {
+            esc = 0i64
+          } else if c == 92i64 {
+            esc = 1i64
+          } else if c == 34i64 {
+            in_str = 0i64
+          } else if c < 32i64 {
+            ok = 0i64
+            break
+          }
+        } else {
+          if c == 34i64 {
+            in_str = 1i64
+          } else if c == 123i64 {
+            if sp >= 64u64 { ok = 0i64 break }
+            ptr_set8(ps, sp, ns, 125i64)
+            sp = sp + 1u64
+          } else if c == 91i64 {
+            if sp >= 64u64 { ok = 0i64 break }
+            ptr_set8(ps, sp, ns, 93i64)
+            sp = sp + 1u64
+          } else if c == 125i64 || c == 93i64 {
+            if sp == 0u64 { ok = 0i64 break }
+            if ptr_get8(ps, sp - 1u64, ns) != c { ok = 0i64 break }
+            sp = sp - 1u64
+          } else if c == 32i64 || c == 9i64 || c == 10i64 || c == 13i64 || c == 58i64 || c == 44i64 ||
+                    c == 45i64 || c == 46i64 || (c >= 48i64 && c <= 57i64) ||
+                    c == 116i64 || c == 114i64 || c == 117i64 || c == 101i64 ||
+                    c == 102i64 || c == 97i64 || c == 108i64 || c == 115i64 ||
+                    c == 110i64 || c == 105i64 {
+            let _allowed: i64 = c
+          } else {
+            ok = 0i64
+            break
+          }
+        }
+        i = i + 1u64
+      }
+    }
+  }
+  r6_free(stack)
+  return ok
+}
+
+// ============================================================================
+// Lossless N-Gram Speculative Drafting & Rollback Verifier
+// Matches Aether's bigram history drafter with exact lossless fallback.
+// ============================================================================
+
+export fn spec_ngram_draft(
+  hist_h: Handle,
+  hist_len: u64,
+  draft_out_h: Handle,
+  draft_k: u64
+) -> u64 {
+  if hist_len < 3u64 || draft_k == 0u64 {
+    return 0u64
+  }
+  let mut written: u64 = 0u64
+  tether hist_h as ph, nh {
+    tether draft_out_h as pd, nd {
+      let lh: u64 = nh / 8u64
+      let ld: u64 = nd / 8u64
+      geis hist_len <= lh
+      geis draft_k <= ld
+      let a: i64 = ptr_get64(ph, hist_len - 2u64, lh)
+      let b: i64 = ptr_get64(ph, hist_len - 1u64, lh)
+      let mut i: u64 = hist_len - 3u64
+      while i >= 1u64 {
+        if ptr_get64(ph, i - 1u64, lh) == a && ptr_get64(ph, i, lh) == b {
+          let mut j: u64 = 0u64
+          while j < draft_k && i + 1u64 + j < hist_len {
+            ptr_set64(pd, j, ld, ptr_get64(ph, i + 1u64 + j, lh))
+            j = j + 1u64
+          }
+          written = j
+          break
+        }
+        i = i - 1u64
+      }
+    }
+  }
+  return written
+}
+
+// Simulate lossless N-gram speculative decode against target greedy token stream:
+// Guarantees out_h[0..target_len] is bit-identical to target_h[0..target_len]!
+export fn spec_verify_lossless(
+  prompt_h: Handle,
+  prompt_len: u64,
+  target_h: Handle,
+  target_len: u64,
+  out_h: Handle,
+  draft_k: u64
+) -> SpecSummary {
+  let hist_cap: u64 = prompt_len + target_len + 4u64
+  let hist_h: Handle = r6_alloc(hist_cap * 8u64)
+  let draft_h: Handle = r6_alloc((if draft_k > 0u64 { draft_k } else { 1u64 }) * 8u64)
+
+  // Copy prompt into rolling history
+  tether prompt_h as pp, np {
+    tether hist_h as ph, nh {
+      let lp: u64 = np / 8u64
+      let lh: u64 = nh / 8u64
+      let mut i: u64 = 0u64
+      while i < prompt_len {
+        ptr_set64(ph, i, lh, ptr_get64(pp, i, lp))
+        i = i + 1u64
+      }
+    }
+  }
+
+  let mut hlen: u64 = prompt_len
+  let mut step: u64 = 0u64
+  let mut drafted: i64 = 0i64
+  let mut accepted: i64 = 0i64
+  let mut rollbacks: i64 = 0i64
+
+  while step < target_len {
+    // Base step emits target[step]
+    let mut tok: i64 = 0i64
+    tether target_h as pt, nt {
+      tok = ptr_get64(pt, step, nt / 8u64)
+    }
+    tether out_h as po, no {
+      ptr_set64(po, step, no / 8u64, tok)
+    }
+    tether hist_h as ph, nh {
+      ptr_set64(ph, hlen, nh / 8u64, tok)
+    }
+    hlen = hlen + 1u64
+    step = step + 1u64
+    if step >= target_len { break }
+
+    // Attempt N-gram speculative draft continuation
+    let dn: u64 = spec_ngram_draft(hist_h, hlen, draft_h, draft_k)
+    if dn > 0u64 {
+      drafted = drafted + i64(dn)
+      let mut d: u64 = 0u64
+      while d < dn && step < target_len {
+        let mut dt: i64 = 0i64
+        let mut tt: i64 = 0i64
+        tether draft_h as pd, nd { dt = ptr_get64(pd, d, nd / 8u64) }
+        tether target_h as pt, nt { tt = ptr_get64(pt, step, nt / 8u64) }
+        if dt == tt {
+          tether out_h as po, no { ptr_set64(po, step, no / 8u64, dt) }
+          tether hist_h as ph, nh { ptr_set64(ph, hlen, nh / 8u64, dt) }
+          hlen = hlen + 1u64
+          step = step + 1u64
+          accepted = accepted + 1i64
+        } else {
+          // Exact lossless rollback: reject draft & emit target token tt
+          rollbacks = rollbacks + 1i64
+          tether out_h as po, no { ptr_set64(po, step, no / 8u64, tt) }
+          tether hist_h as ph, nh { ptr_set64(ph, hlen, nh / 8u64, tt) }
+          hlen = hlen + 1u64
+          step = step + 1u64
+          break
+        }
+        d = d + 1u64
+      }
+    }
+  }
+
+  r6_free(hist_h)
+  r6_free(draft_h)
+  return SpecSummary {
+    drafted: drafted,
+    accepted: accepted,
+    emitted: i64(step),
+    rollbacks: rollbacks,
+  }
+}
+
+// ============================================================================
+// Greedy Argmax & Native 64-bit Xorshift64 RNG + Repeat Penalty
+// ============================================================================
+
+export fn logits_argmax(logits_h: Handle, n: u64) -> i64 {
+  geis n > 0u64
+  let mut best_idx: i64 = 0i64
+  tether logits_h as p, nb {
+    let l: u64 = nb / 8u64
+    geis n <= l
+    let mut best_v: f64 = ptr_getf64(p, 0u64, l)
+    let mut i: u64 = 1u64
+    while i < n {
+      let v: f64 = ptr_getf64(p, i, l)
+      if v > best_v {
+        best_v = v
+        best_idx = i64(i)
+      }
+      i = i + 1u64
+    }
+  }
+  return best_idx
+}
+
+export fn logits_apply_repeat_penalty(
+  logits_h: Handle,
+  vocab: u64,
+  hist_h: Handle,
+  hist_len: u64,
+  penalty: f64
+) -> i64 {
+  if penalty <= 1.0 { return 0i64 }
+  tether logits_h as pl, nl {
+    tether hist_h as ph, nh {
+      let ll: u64 = nl / 8u64
+      let lh: u64 = nh / 8u64
+      geis vocab <= ll
+      geis hist_len <= lh
+      let mut i: u64 = 0u64
+      while i < hist_len {
+        let tid: i64 = ptr_get64(ph, i, lh)
+        if tid >= 0i64 && u64(tid) < vocab {
+          let v: f64 = ptr_getf64(pl, u64(tid), ll)
+          let nv: f64 = if v > 0.0 { v / penalty } else { v * penalty }
+          ptr_setf64(pl, u64(tid), ll, nv)
+        }
+        i = i + 1u64
+      }
+    }
+  }
+  return 0i64
+}
+
+export fn xorshift64(state: u64) -> u64 {
+  let mut x: u64 = if state == 0u64 { 88172645463325252u64 } else { state }
+  x = x ^ (x << 13u64)
+  x = x ^ (x >> 7u64)
+  x = x ^ (x << 17u64)
+  return x
+}
+
+// ============================================================================
+// Static-Dispatch Trait/Impl & Monomorphized Generic Kernel Cost Scorer
+// (Zero vtables: rc6_3 monomorphizes eval_kernel_score<T> to direct calls)
+// ============================================================================
+
+struct KernelF32 { lanes: i64, bytes_per_elem: i64 }
+struct KernelAq8 { lanes: i64, block_bytes: i64 }
+struct KernelAq4 { lanes: i64, block_bytes: i64 }
+
+trait KernelProfile {
+  fn eff_bandwidth_score(self) -> i64
+}
+
+impl KernelProfile for KernelF32 {
+  fn eff_bandwidth_score(self) -> i64 {
+    return (self.lanes * 100i64) / self.bytes_per_elem
+  }
+}
+
+impl KernelProfile for KernelAq8 {
+  fn eff_bandwidth_score(self) -> i64 {
+    return (self.lanes * 3200i64) / self.block_bytes
+  }
+}
+
+grant KernelProfile for KernelAq4 {
+  fn eff_bandwidth_score(self) -> i64 {
+    return (self.lanes * 3200i64) / self.block_bytes
+  }
+}
+
+fn eval_kernel_score<T: KernelProfile>(k: T) -> i64 {
+  return k.eff_bandwidth_score()
+}
+
+// Exported concrete entry verifying all 3 static-dispatch trait specializations
+export fn sampler_bench_kernel_profiles() -> i64 {
+  let s_f32: i64 = eval_kernel_score(KernelF32 { lanes: 4i64, bytes_per_elem: 4i64 })
+  let s_aq8: i64 = eval_kernel_score(KernelAq8 { lanes: 4i64, block_bytes: 34i64 })
+  let s_aq4: i64 = eval_kernel_score(KernelAq4 { lanes: 4i64, block_bytes: 18i64 })
+  // Expected: 100 + 376 + 711 = 1187 (and strictly increasing compression throughput!)
+  geis s_f32 == 100i64
+  geis s_aq8 == 376i64
+  geis s_aq4 == 711i64
+  return s_f32 + s_aq8 + s_aq4
+}
