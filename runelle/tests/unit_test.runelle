@@ -152,14 +152,40 @@ fn write_synthetic_st(path: Int, corrupt_bounds: Int) -> Int {
 }
 
 //@needs heap
+fn ut_tmp_path(name_lit: Int) -> Int {
+  let k1 = "TMPDIR"
+  let mut base = r4_env(k1)
+  r4_free(k1)
+  if base < 0 || r4_len(base) == 0 {
+    if base >= 0 { r4_free(base) }
+    let k2 = "TEMP"
+    base = r4_env(k2)
+    r4_free(k2)
+  }
+  if base < 0 || r4_len(base) == 0 {
+    if base >= 0 { r4_free(base) }
+    let k3 = "TMP"
+    base = r4_env(k3)
+    r4_free(k3)
+  }
+  if base < 0 || r4_len(base) == 0 {
+    if base >= 0 { r4_free(base) }
+    base = "."
+  }
+  let out = path_join(base, name_lit)
+  r4_free(base)
+  r4_free(name_lit)
+  return out
+}
+
 fn main() -> Int {
   let fails = r4_alloc(4)
   r4_set32(fails, 0, 0)
   let mut passed = 0
 
   // 1. GGUF v3 valid + fail-closed corrupt overlap + bad magic
-  let p_good_gguf = "/tmp/aether_ut_good.gguf"
-  let p_bad_gguf = "/tmp/aether_ut_bad.gguf"
+  let p_good_gguf = ut_tmp_path("aether_ut_good.gguf")
+  let p_bad_gguf = ut_tmp_path("aether_ut_bad.gguf")
   write_synthetic_gguf(p_good_gguf, 0)
   write_synthetic_gguf(p_bad_gguf, 1)
   let gf = gguf_open(p_good_gguf)
@@ -175,8 +201,8 @@ fn main() -> Int {
   gguf_close(gf_bad)
 
   // 2. Safetensors valid + fail-closed corrupt data_offsets
-  let p_good_st = "/tmp/aether_ut_good.safetensors"
-  let p_bad_st = "/tmp/aether_ut_bad.safetensors"
+  let p_good_st = ut_tmp_path("aether_ut_good.safetensors")
+  let p_bad_st = ut_tmp_path("aether_ut_bad.safetensors")
   write_synthetic_st(p_good_st, 0)
   write_synthetic_st(p_bad_st, 1)
   let sf = st_open(p_good_st)
