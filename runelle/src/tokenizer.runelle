@@ -1,0 +1,291 @@
+// Aether Runelle 1.1.0: BPE Tokenizer (GGUF / vocab JSON / byte-level fallback)
+module tokenizer
+
+// Tokenizer layout (24 bytes = 6 i32 words):
+//   [0]=vocab_v (vec of owned string handles)
+//   [1]=tok_to_id (smap: token_str -> token_id)
+//   [2]=merges_map (smap: "a b" -> rank)
+//   [3]=bos_id, [4]=eos_id, [5]=pad_id
+
+//@needs heap
+export fn tok_free(tk: Int) -> Int {
+  if tk <= 0 { return 0 }
+  vec_free_owned(r4_get32(tk, 0))
+  smap_free(r4_get32(tk, 1))
+  smap_free(r4_get32(tk, 2))
+  r4_free(tk)
+  return 0
+}
+
+//@needs heap
+export fn tok_vocab_size(tk: Int) -> Int {
+  if tk <= 0 { return 0 }
+  return vec_len(r4_get32(tk, 0))
+}
+
+//@needs heap
+export fn tok_bos_id(tk: Int) -> Int { return r4_get32(tk, 3) }
+//@needs heap
+export fn tok_eos_id(tk: Int) -> Int { return r4_get32(tk, 4) }
+
+//@needs heap
+export fn tok_piece(tk: Int, id: Int) -> Int {
+  let vv = r4_get32(tk, 0)
+  if id < 0 || id >= vec_len(vv) { return 0 }
+  return vec_get(vv, id)
+}
+
+// Create deterministic byte-level BPE fallback tokenizer (256 byte tokens + special tokens)
+//@needs heap
+export fn tok_new_byte_fallback() -> Int {
+  let vv = vec_with_cap(260)
+  let t2i = smap_new()
+  let merges = smap_new()
+  let mut i = 0
+  while i < 256 {
+    let s = r4_alloc(1)
+    r4_set8(s, 0, i)
+    vec_push(vv, s)
+    smap_put(t2i, s, i)
+    i = i + 1
+  }
+  let p_pad = "<pad>"
+  let p_bos = "<bos>"
+  let p_eos = "<eos>"
+  vec_push(vv, p_pad); smap_put(t2i, p_pad, 256)
+  vec_push(vv, p_bos); smap_put(t2i, p_bos, 257)
+  vec_push(vv, p_eos); smap_put(t2i, p_eos, 258)
+  let tk = r4_alloc(24)
+  r4_set32(tk, 0, vv)
+  r4_set32(tk, 1, t2i)
+  r4_set32(tk, 2, merges)
+  r4_set32(tk, 3, 257)
+  r4_set32(tk, 4, 258)
+  r4_set32(tk, 5, 256)
+  return tk
+}
+
+//@needs heap
+export fn tok_from_gguf(gf: Int) -> Int {
+  if gguf_is_ok(gf) == 0 { return tok_new_byte_fallback() }
+  let tokens_arr = gguf_meta_sarr_lit(gf, "tokenizer.ggml.tokens")
+  if tokens_arr <= 0 || vec_len(tokens_arr) == 0 {
+    return tok_new_byte_fallback()
+  }
+  let n = vec_len(tokens_arr)
+  let vv = vec_with_cap(n)
+  let t2i = smap_new()
+  let mut i = 0
+  while i < n {
+    let s = s_clone(vec_get(tokens_arr, i))
+    vec_push(vv, s)
+    if smap_has(t2i, s) == 0 {
+      smap_put(t2i, s, i)
+    }
+    i = i + 1
+  }
+  let merges = smap_new()
+  let marr = gguf_meta_sarr_lit(gf, "tokenizer.ggml.merges")
+  if marr > 0 {
+    let mn = vec_len(marr)
+    let mut m = 0
+    while m < mn {
+      let rule = vec_get(marr, m)
+      if smap_has(merges, rule) == 0 { smap_put(merges, rule, m) }
+      m = m + 1
+    }
+  }
+  let bos = gguf_meta_i32_lit(gf, "tokenizer.ggml.bos_token_id", 1)
+  let eos = gguf_meta_i32_lit(gf, "tokenizer.ggml.eos_token_id", 2)
+  let pad = gguf_meta_i32_lit(gf, "tokenizer.ggml.padding_token_id", 0)
+  let tk = r4_alloc(24)
+  r4_set32(tk, 0, vv)
+  r4_set32(tk, 1, t2i)
+  r4_set32(tk, 2, merges)
+  r4_set32(tk, 3, u_clamp(bos, 0, n - 1))
+  r4_set32(tk, 4, u_clamp(eos, 0, n - 1))
+  r4_set32(tk, 5, u_clamp(pad, 0, n - 1))
+  return tk
+}
+
+//@needs heap
+export fn tok_from_vocab_vec(words_v: Int, merges_v: Int, bos_id: Int, eos_id: Int) -> Int {
+  let n = vec_len(words_v)
+  let vv = vec_with_cap(if n < 8 { 8 } else { n })
+  let t2i = smap_new()
+  let mut i = 0
+  while i < n {
+    let s = s_clone(vec_get(words_v, i))
+    vec_push(vv, s)
+    if smap_has(t2i, s) == 0 { smap_put(t2i, s, i) }
+    i = i + 1
+  }
+  let merges = smap_new()
+  if merges_v > 0 {
+    let mn = vec_len(merges_v)
+    let mut m = 0
+    while m < mn {
+      let rule = vec_get(merges_v, m)
+      if smap_has(merges, rule) == 0 { smap_put(merges, rule, m) }
+      m = m + 1
+    }
+  }
+  let tk = r4_alloc(24)
+  r4_set32(tk, 0, vv)
+  r4_set32(tk, 1, t2i)
+  r4_set32(tk, 2, merges)
+  r4_set32(tk, 3, bos_id)
+  r4_set32(tk, 4, eos_id)
+  r4_set32(tk, 5, 0)
+  return tk
+}
+
+// Build "a b" merge lookup key (caller frees)
+//@needs heap
+fn tok_pair_key(a: Int, b: Int) -> Int {
+  let buf = buf_new()
+  buf_push_str(buf, a)
+  buf_push_byte(buf, 32)
+  buf_push_str(buf, b)
+  let out = buf_to_str(buf)
+  buf_free(buf)
+  return out
+}
+
+// Encode UTF-8 text into a new vec of token IDs using BPE merges + vocab lookup
+//@needs heap
+export fn tok_encode(tk: Int, text: Int, add_bos: Int) -> Int {
+  let out = vec_new()
+  if add_bos != 0 {
+    let bos = r4_get32(tk, 3)
+    if bos >= 0 && bos < tok_vocab_size(tk) { vec_push(out, bos) }
+  }
+  if text <= 0 || r4_len(text) == 0 { return out }
+
+  let t2i = r4_get32(tk, 1)
+  let merges = r4_get32(tk, 2)
+  let n = r4_len(text)
+
+  // Fast exact single-token match
+  if smap_has(t2i, text) != 0 {
+    vec_push(out, smap_get(t2i, text))
+    return out
+  }
+
+  // Split into single-byte symbols
+  let syms = vec_with_cap(n)
+  let mut i = 0
+  while i < n {
+    let ch = r4_alloc(1)
+    r4_set8(ch, 0, r4_get8(text, i) & 255)
+    vec_push(syms, ch)
+    i = i + 1
+  }
+
+  // Iteratively apply lowest-rank BPE merge rule
+  if smap_len(merges) > 0 {
+    while vec_len(syms) >= 2 {
+      let sn = vec_len(syms)
+      let mut best_idx = -1
+      let mut best_rank = 2147483647
+      let mut j = 0
+      while j < sn - 1 {
+        let key = tok_pair_key(vec_get(syms, j), vec_get(syms, j + 1))
+        if smap_has(merges, key) != 0 {
+          let rk = smap_get(merges, key)
+          if rk < best_rank {
+            best_rank = rk
+            best_idx = j
+          }
+        }
+        r4_free(key)
+        j = j + 1
+      }
+      if best_idx < 0 { break }
+      let a = vec_get(syms, best_idx)
+      let b = vec_get(syms, best_idx + 1)
+      let merged = str_concat(a, b)
+      r4_free(a)
+      r4_free(b)
+      vec_set(syms, best_idx, merged)
+      // shift left
+      let mut k = best_idx + 1
+      while k < sn - 1 {
+        vec_set(syms, k, vec_get(syms, k + 1))
+        k = k + 1
+      }
+      vec_pop(syms)
+    }
+  }
+
+  // Map merged symbols to vocab ids (fallback to single-byte or 0)
+  let sn = vec_len(syms)
+  let mut p = 0
+  while p < sn {
+    let sym = vec_get(syms, p)
+    if smap_has(t2i, sym) != 0 {
+      vec_push(out, smap_get(t2i, sym))
+    } else {
+      let sl = r4_len(sym)
+      let mut b = 0
+      while b < sl {
+        let one = r4_alloc(1)
+        r4_set8(one, 0, r4_get8(sym, b) & 255)
+        if smap_has(t2i, one) != 0 {
+          vec_push(out, smap_get(t2i, one))
+        } else {
+          vec_push(out, r4_get8(sym, b) & 255)
+        }
+        r4_free(one)
+        b = b + 1
+      }
+    }
+    p = p + 1
+  }
+  vec_free_owned(syms)
+  return out
+}
+
+// Decode token ID vec back to a newly allocated string handle
+//@needs heap
+export fn tok_decode(tk: Int, ids: Int, skip_special: Int) -> Int {
+  let vv = r4_get32(tk, 0)
+  let vs = vec_len(vv)
+  let bos = r4_get32(tk, 3)
+  let eos = r4_get32(tk, 4)
+  let pad = r4_get32(tk, 5)
+  let b = buf_new()
+  let n = vec_len(ids)
+  let mut i = 0
+  while i < n {
+    let id = vec_get(ids, i)
+    if skip_special != 0 && (id == bos || id == eos || id == pad) {
+      i = i + 1
+      continue
+    }
+    if id >= 0 && id < vs {
+      let s = vec_get(vv, id)
+      let sl = r4_len(s)
+      let mut j = 0
+      while j < sl {
+        let c0 = r4_get8(s, j) & 255
+        // Decode SentencePiece U+2581 (E2 96 81) -> ' '
+        if c0 == 226 && j + 2 < sl && (r4_get8(s, j + 1) & 255) == 150 && (r4_get8(s, j + 2) & 255) == 129 {
+          buf_push_byte(b, 32)
+          j = j + 3
+        } else if c0 == 196 && j + 1 < sl && (r4_get8(s, j + 1) & 255) == 160 {
+          // Decode GPT-2 U+0120 (C4 A0) -> ' '
+          buf_push_byte(b, 32)
+          j = j + 2
+        } else {
+          buf_push_byte(b, c0)
+          j = j + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

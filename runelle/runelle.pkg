@@ -1,0 +1,26 @@
+# Aether Local LLM Inference Engine (Runelle 1.2.0)
+name = aether
+version = 1.1.0
+edition = 2026
+min_runelle = 1.2.0
+out = target/aether
+entry = src/main.runelle
+stdlib mem buf vec str hashmap path io sys64 gpu png
+runtime portable sys64 cuda
+c_src runtime/aether_host_bridge.c
+ldflags -pthread -ldl -lm
+lib src/util.runelle
+lib src/json_raw.runelle
+lib src/gguf.runelle
+lib src/safetensors.runelle
+lib src/quant.runelle
+lib src/memory_tiers.runelle
+lib src/schedulers.runelle
+lib src/tokenizer.runelle
+lib src/cuda_runner.runelle
+lib src/lora.runelle
+lib src/vision.runelle
+lib src/transformer.runelle
+lib src/sampler.runelle
+lib src/server.runelle
+test tests/unit_test.runelle

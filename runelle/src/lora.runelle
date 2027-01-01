@@ -1,0 +1,323 @@
+// Aether Runelle 1.1.0 / 1.2: GGUF LoRA Adapter Loader & Forward Apply
+// Matches src/model/output_lora.cpp:
+//   - adapter.type == "lora", tensor_count > 0
+//   - optional adapter.lora.alpha (finite, 0 <= alpha <= 1e9; scale = alpha/rank if alpha > 0 else 1.0)
+//   - *.weight.lora_a / *.weight.lora_b in F32/F16/BF16 with strict shape + finite checks
+//   - unknown or unpaired tensors fail closed
+//   - applies y += (alpha/r) * B(A(x)) during forward pass
+module lora
+
+export const LORA_OUTPUT: Int = 0
+export const LORA_Q: Int = 1
+export const LORA_K: Int = 2
+export const LORA_V: Int = 3
+export const LORA_O: Int = 4
+export const LORA_GATE: Int = 5
+export const LORA_UP: Int = 6
+export const LORA_DOWN: Int = 7
+export const LORA_QKV: Int = 8
+
+// LoraPair (32 bytes = 8 i32 words):
+//   [0]=layer (-1 for output), [1]=target (LORA_*), [2]=in_dim, [3]=out_dim,
+//   [4]=rank, [5]=scale_bits (f32), [6]=a_f32_h (rank * in_dim), [7]=b_f32_h (out_dim * rank)
+
+// LoraAdapter (24 bytes = 6 i32 words):
+//   [0]=ok (1|0), [1]=err_msg_h, [2]=path_h, [3]=alpha_bits, [4]=has_alpha, [5]=pairs_v
+
+//@needs heap
+export fn lora_free(la: Int) -> Int {
+  if la <= 0 { return 0 }
+  let err_h = r4_get32(la, 1)
+  if err_h > 0 { r4_free(err_h) }
+  let p = r4_get32(la, 2)
+  if p > 0 { r4_free(p) }
+  let pv = r4_get32(la, 5)
+  if pv > 0 {
+    let n = vec_len(pv)
+    let mut i = 0
+    while i < n {
+      let pr = vec_get(pv, i)
+      if pr > 0 {
+        let ah = r4_get32(pr, 6)
+        if ah > 0 { r4_free(ah) }
+        let bh = r4_get32(pr, 7)
+        if bh > 0 { r4_free(bh) }
+        r4_free(pr)
+      }
+      i = i + 1
+    }
+    vec_free(pv)
+  }
+  r4_free(la)
+  return 0
+}
+
+//@needs heap
+fn lora_fail(msg_lit: Int) -> Int {
+  let la = r4_alloc(24)
+  r4_set32(la, 0, 0)
+  r4_set32(la, 1, msg_lit)
+  r4_set32(la, 2, 0)
+  r4_set32(la, 3, 0)
+  r4_set32(la, 4, 0)
+  r4_set32(la, 5, 0)
+  return la
+}
+
+//@needs heap
+fn lora_target_name(t: Int) -> Int {
+  if t == LORA_OUTPUT { return "output" }
+  if t == LORA_Q { return "attn_q" }
+  if t == LORA_K { return "attn_k" }
+  if t == LORA_V { return "attn_v" }
+  if t == LORA_O { return "attn_output" }
+  if t == LORA_GATE { return "ffn_gate" }
+  if t == LORA_UP { return "ffn_up" }
+  if t == LORA_DOWN { return "ffn_down" }
+  if t == LORA_QKV { return "deltanet_qkv" }
+  return "unknown"
+}
+
+//@needs heap
+fn lora_read_tensor_f32_checked(gf: Int, ti: Int) -> Int {
+  let fmt = r4_get32(ti, 5)
+  if fmt != AE_FMT_F32 && fmt != AE_FMT_F16 && fmt != AE_FMT_BF16 {
+    return -1
+  }
+  let nd = r4_get32(ti, 1)
+  if nd != 2 { return -1 }
+  let cols = r4_get32(ti, 2)
+  let rows = r4_get32(ti, 3)
+  if cols <= 0 || rows <= 0 { return -1 }
+  if cols > 2147483647 / rows { return -1 }
+  let count = cols * rows
+  if count > 2147483647 / 4 { return -1 }
+  let raw = gguf_read_tensor_bytes(gf, ti)
+  if raw <= 0 { return -1 }
+  let dst = r4_alloc(count * 4)
+  let rc = aether_dequantize_matrix(fmt, raw, rows, cols, dst)
+  r4_free(raw)
+  if rc != 0 {
+    r4_free(dst)
+    return -1
+  }
+  if aether_vec_all_finite(dst, count) == 0 {
+    r4_free(dst)
+    return -1
+  }
+  return dst
+}
+
+// Returns 1 if absent (skip) or successfully loaded; 0 on shape/dtype/nonfinite error
+//@needs heap
+fn lora_try_add_pair(gf: Int, base_name: Int, layer: Int, target: Int, in_dim: Int, out_dim: Int, alpha_bits: Int, pairs_v: Int) -> Int {
+  let sfx_a = ".weight.lora_a"
+  let sfx_b = ".weight.lora_b"
+  let name_a = str_concat(base_name, sfx_a)
+  let name_b = str_concat(base_name, sfx_b)
+  r4_free(sfx_a)
+  r4_free(sfx_b)
+  let ta = gguf_find_tensor(gf, name_a)
+  let tb = gguf_find_tensor(gf, name_b)
+  r4_free(name_a)
+  r4_free(name_b)
+  if ta <= 0 && tb <= 0 { return 1 }
+  if ta <= 0 || tb <= 0 { return 0 }
+  if r4_get32(ta, 1) != 2 || r4_get32(tb, 1) != 2 { return 0 }
+  let a_in = r4_get32(ta, 2)
+  let a_rk = r4_get32(ta, 3)
+  let b_rk = r4_get32(tb, 2)
+  let b_out = r4_get32(tb, 3)
+  if a_in != in_dim || a_rk <= 0 || b_rk != a_rk || b_out != out_dim { return 0 }
+  let ah = lora_read_tensor_f32_checked(gf, ta)
+  if ah <= 0 { return 0 }
+  let bh = lora_read_tensor_f32_checked(gf, tb)
+  if bh <= 0 {
+    r4_free(ah)
+    return 0
+  }
+  let one = aether_f32_from_i32(1)
+  let scale_bits = if alpha_bits != 0 && aether_f32_cmp(alpha_bits, 0) > 0 {
+    aether_f32_div(alpha_bits, aether_f32_from_i32(a_rk))
+  } else {
+    one
+  }
+  let pr = r4_alloc(32)
+  r4_set32(pr, 0, layer)
+  r4_set32(pr, 1, target)
+  r4_set32(pr, 2, in_dim)
+  r4_set32(pr, 3, out_dim)
+  r4_set32(pr, 4, a_rk)
+  r4_set32(pr, 5, scale_bits)
+  r4_set32(pr, 6, ah)
+  r4_set32(pr, 7, bh)
+  vec_push(pairs_v, pr)
+  return 1
+}
+
+//@needs heap
+fn lora_try_layer_target(gf: Int, layer: Int, suffix_lit: Int, target: Int, in_dim: Int, out_dim: Int, alpha_bits: Int, pairs_v: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "blk.")
+  buf_push_i32(b, layer)
+  buf_push_byte(b, 46)
+  bp_lit(b, suffix_lit)
+  let name = buf_to_str(b)
+  buf_free(b)
+  let ok = lora_try_add_pair(gf, name, layer, target, in_dim, out_dim, alpha_bits, pairs_v)
+  r4_free(name)
+  return ok
+}
+
+// cfg_h (24 bytes): [0]=n_layers, [1]=dim, [2]=ffn_dim, [3]=q_dim, [4]=kv_dim, [5]=vocab
+//@needs heap
+export fn lora_load(path: Int, cfg_h: Int) -> Int {
+  let gf = gguf_open(path)
+  if gguf_is_ok(gf) == 0 {
+    let msg = s_clone(gguf_err_msg(gf))
+    gguf_close(gf)
+    return lora_fail(msg)
+  }
+  let atype = gguf_meta_str_lit(gf, "adapter.type")
+  let tcnt = gguf_tensor_count(gf)
+  if atype <= 0 || s_eq_lit(atype, "lora") == 0 || tcnt <= 0 {
+    gguf_close(gf)
+    return lora_fail("expected a GGUF LoRA with adapter.type == \"lora\" and non-empty tensors")
+  }
+  let has_alpha = gguf_meta_has_lit(gf, "adapter.lora.alpha")
+  let mut alpha_bits = 0
+  if has_alpha != 0 {
+    alpha_bits = gguf_meta_f32_lit(gf, "adapter.lora.alpha", -1)
+    let tmp_f = r4_alloc(4)
+    r4_set32(tmp_f, 0, alpha_bits)
+    let fin = aether_vec_all_finite(tmp_f, 1)
+    r4_free(tmp_f)
+    let max_a = aether_f32_from_i32(1000000000)
+    if fin == 0 || aether_f32_cmp(alpha_bits, 0) < 0 || aether_f32_cmp(alpha_bits, max_a) > 0 {
+      gguf_close(gf)
+      return lora_fail("invalid adapter.lora.alpha")
+    }
+  }
+
+  let n_layers = r4_get32(cfg_h, 0)
+  let h = r4_get32(cfg_h, 1)
+  let f = r4_get32(cfg_h, 2)
+  let q = r4_get32(cfg_h, 3)
+  let kv = r4_get32(cfg_h, 4)
+  let vocab = r4_get32(cfg_h, 5)
+  let pairs_v = vec_new()
+
+  let la = r4_alloc(24)
+  r4_set32(la, 0, 1)
+  r4_set32(la, 1, 0)
+  r4_set32(la, 2, s_clone(path))
+  r4_set32(la, 3, alpha_bits)
+  r4_set32(la, 4, has_alpha)
+  r4_set32(la, 5, pairs_v)
+
+  let out_nm = "output"
+  let mut ok = lora_try_add_pair(gf, out_nm, -1, LORA_OUTPUT, h, vocab, alpha_bits, pairs_v)
+  r4_free(out_nm)
+  let mut l = 0
+  while ok != 0 && l < n_layers {
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "attn_q", LORA_Q, h, q, alpha_bits, pairs_v) }
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "attn_k", LORA_K, h, kv, alpha_bits, pairs_v) }
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "attn_v", LORA_V, h, kv, alpha_bits, pairs_v) }
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "attn_output", LORA_O, q, h, alpha_bits, pairs_v) }
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "ffn_gate", LORA_GATE, h, f, alpha_bits, pairs_v) }
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "ffn_up", LORA_UP, h, f, alpha_bits, pairs_v) }
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "ffn_down", LORA_DOWN, f, h, alpha_bits, pairs_v) }
+    if ok != 0 { ok = lora_try_layer_target(gf, l, "deltanet_qkv", LORA_QKV, h, h * 3, alpha_bits, pairs_v) }
+    l = l + 1
+  }
+  gguf_close(gf)
+  if ok == 0 {
+    lora_free(la)
+    return lora_fail("invalid LoRA tensor shape, dtype, or non-finite weight")
+  }
+  if vec_len(pairs_v) * 2 != tcnt {
+    lora_free(la)
+    return lora_fail("unknown or incomplete LoRA target tensor in adapter")
+  }
+  return la
+}
+
+//@needs heap
+export fn lora_is_ok(la: Int) -> Int {
+  if la <= 0 { return 0 }
+  return r4_get32(la, 0)
+}
+
+//@needs heap
+export fn lora_err_msg(la: Int) -> Int {
+  if la <= 0 { return 0 }
+  return r4_get32(la, 1)
+}
+
+//@needs heap
+export fn lora_pair_count(la: Int) -> Int {
+  if lora_is_ok(la) == 0 { return 0 }
+  return vec_len(r4_get32(la, 5))
+}
+
+//@needs heap
+export fn lora_apply(la: Int, x_h: Int, out_h: Int, layer: Int, target: Int) -> Int {
+  if lora_is_ok(la) == 0 { return 0 }
+  let pv = r4_get32(la, 5)
+  let n = vec_len(pv)
+  let mut i = 0
+  while i < n {
+    let pr = vec_get(pv, i)
+    if r4_get32(pr, 0) == layer && r4_get32(pr, 1) == target {
+      aether_lora_apply(
+        x_h, r4_get32(pr, 6), r4_get32(pr, 7), out_h,
+        r4_get32(pr, 2), r4_get32(pr, 3), r4_get32(pr, 4), r4_get32(pr, 5)
+      )
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+//@needs heap
+export fn lora_adapters_json(la: Int) -> Int {
+  let b = buf_new()
+  if lora_is_ok(la) == 0 {
+    bp_lit(b, "{\"ok\":true,\"count\":0,\"adapters\":[]}")
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  let pv = r4_get32(la, 5)
+  let n = vec_len(pv)
+  bp_lit(b, "{\"ok\":true,\"count\":1,\"adapters\":[{\"id\":0,\"path\":")
+  bp_json_escaped(b, r4_get32(la, 2))
+  bp_lit(b, ",\"scale\":1.0,\"alpha\":")
+  bp_f32(b, r4_get32(la, 3), 4)
+  bp_lit(b, ",\"pair_count\":")
+  buf_push_i32(b, n)
+  bp_lit(b, ",\"targets\":[")
+  let mut i = 0
+  while i < n {
+    if i > 0 { buf_push_byte(b, 44) }
+    let pr = vec_get(pv, i)
+    bp_lit(b, "{\"layer\":")
+    buf_push_i32(b, r4_get32(pr, 0))
+    bp_lit(b, ",\"target\":")
+    bp_json_str_owned(b, lora_target_name(r4_get32(pr, 1)))
+    bp_lit(b, ",\"rank\":")
+    buf_push_i32(b, r4_get32(pr, 4))
+    bp_lit(b, ",\"in_dim\":")
+    buf_push_i32(b, r4_get32(pr, 2))
+    bp_lit(b, ",\"out_dim\":")
+    buf_push_i32(b, r4_get32(pr, 3))
+    bp_lit(b, ",\"scale\":")
+    bp_f32(b, r4_get32(pr, 5), 6)
+    buf_push_byte(b, 125)
+    i = i + 1
+  }
+  bp_lit(b, "]}]}")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

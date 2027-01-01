@@ -1,0 +1,886 @@
+// Aether Runelle 1.1.0 / 1.2: Fail-Closed OpenAI-Compatible HTTP/1.1 + SSE Server
+// Supports LoRA (/lora-adapters), Vision (/aether/vision & multimodal image_url),
+// live model lifecycle (/aether/load, /aether/unload), telemetry, and budget resize.
+module server
+
+const HTTP_MAX_HEADER: Int = 65536      // 64 KiB
+const HTTP_MAX_BODY: Int = 33554432     // 32 MiB
+
+// ServerState (80 bytes = 20 i32 words):
+//   [0]=model_h (owned by st), [1]=model_id_h (owned), [2]=api_key_h (owned),
+//   [3]=host_h (owned), [4]=port, [5]=requests_total, [6]=tokens_generated,
+//   [7]=speculative, [8]=draft_k, [9]=vision_h (owned), [10]=lora_h (owned),
+//   [11]=cuda_h (owned), [12]=ctx_len, [13]=kv_quant, [14]=sched_policy,
+//   [15]=vram_mb, [16]=ram_mb, [17]=nvme_mb, [18]=threads, [19]=device_mode
+
+//@needs heap
+fn http_send_resp(cs: Int, code: Int, reason_lit: Int, ctype_lit: Int, body: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "HTTP/1.1 ")
+  buf_push_i32(b, code)
+  buf_push_byte(b, 32)
+  bp_lit(b, reason_lit)
+  bp_lit(b, "\r\nContent-Type: ")
+  bp_lit(b, ctype_lit)
+  bp_lit(b, "\r\nContent-Length: ")
+  buf_push_i32(b, r4_len(body))
+  bp_lit(b, "\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n")
+  let hdr = buf_to_str(b)
+  buf_free(b)
+  aether_net_send(cs, hdr)
+  r4_free(hdr)
+  if r4_len(body) > 0 { aether_net_send(cs, body) }
+  return 0
+}
+
+//@needs heap
+fn http_send_json_err(cs: Int, code: Int, reason_lit: Int, msg_lit: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"error\":{\"message\":")
+  bp_json_str_owned(b, msg_lit)
+  bp_lit(b, "}}")
+  let body = buf_to_str(b)
+  buf_free(b)
+  http_send_resp(cs, code, reason_lit, "application/json; charset=utf-8", body)
+  r4_free(body)
+  return 0
+}
+
+//@needs heap
+fn http_find_header_value(hdrs: Int, name_lit: Int) -> Int {
+  let hn = r4_len(hdrs)
+  let mut i = 0
+  while i < hn {
+    let mut j = i
+    while j < hn && r4_get8(hdrs, j) != 10 { j = j + 1 }
+    let colon = s_find_byte(hdrs, 58, i)
+    if colon > i && colon < j {
+      let key_raw = str_slice(hdrs, i, colon)
+      let key = s_trim(key_raw)
+      r4_free(key_raw)
+      if s_eq_ci(key, name_lit) != 0 {
+        r4_free(key)
+        r4_free(name_lit)
+        let vraw = str_slice(hdrs, colon + 1, j)
+        let val = s_trim(vraw)
+        r4_free(vraw)
+        return val
+      }
+      r4_free(key)
+    }
+    i = j + 1
+  }
+  r4_free(name_lit)
+  return 0
+}
+
+//@needs heap
+fn http_check_auth(st: Int, hdrs: Int) -> Int {
+  let api_key = r4_get32(st, 2)
+  if api_key <= 0 || r4_len(api_key) == 0 { return 1 }
+  let auth = http_find_header_value(hdrs, "authorization")
+  if auth > 0 {
+    if s_starts_lit(auth, "Bearer ") != 0 || s_starts_lit(auth, "bearer ") != 0 {
+      let tok = str_slice(auth, 7, r4_len(auth))
+      let ok = s_ct_eq(tok, api_key)
+      r4_free(tok)
+      r4_free(auth)
+      if ok != 0 { return 1 }
+    } else {
+      r4_free(auth)
+    }
+  }
+  let xkey = http_find_header_value(hdrs, "x-api-key")
+  if xkey > 0 {
+    let ok = s_ct_eq(xkey, api_key)
+    r4_free(xkey)
+    if ok != 0 { return 1 }
+  }
+  return 0
+}
+
+//@needs heap
+fn srv_telemetry_json(st: Int) -> Int {
+  let m = r4_get32(st, 0)
+  let cr = r4_get32(st, 11)
+  let b = buf_new()
+  bp_lit(b, "{\"ok\":true,\"engine\":\"aether-runelle\",\"version\":\"1.1.0\",\"requests_total\":")
+  buf_push_i32(b, r4_get32(st, 5))
+  bp_lit(b, ",\"tokens_generated\":")
+  buf_push_i32(b, r4_get32(st, 6))
+  bp_lit(b, ",\"threads\":")
+  buf_push_i32(b, aether_get_threads())
+  bp_lit(b, ",\"device\":")
+  bp_json_str_owned(b, cuda_runner_backend_name(cr))
+  bp_lit(b, ",\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"lora_loaded\":")
+  if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"peak_rss_kb\":")
+  buf_push_i32(b, aether_peak_rss_kb())
+  if m > 0 {
+    bp_lit(b, ",\"memory_tiers\":")
+    bp_owned(b, tier_stats_json(r4_get32(m, 28)))
+    bp_lit(b, ",\"scheduler\":")
+    bp_owned(b, sched_report_entry_json(r4_get32(m, 27)))
+  }
+  buf_push_byte(b, 125)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// Extract text prompt and encode any multimodal image_url parts from OpenAI chat messages.
+// Returns 1 on success, 0 on invalid/remote image_url error (writing message into err_out[0]).
+//@needs heap
+fn srv_extract_chat_multimodal(st: Int, dom: Int, out_prompt_h: Int, out_tags_v: Int, err_out_h: Int) -> Int {
+  let msgs = jr_obj_get_lit(dom, "messages")
+  if msgs <= 0 || jr_kind(msgs) != JR_ARR {
+    let p = jr_as_str_ref(jr_obj_get_lit(dom, "prompt"))
+    r4_set32(out_prompt_h, 0, if p > 0 { s_clone(p) } else { "hello" })
+    return 1
+  }
+  let b = buf_new()
+  let n = jr_arr_len(msgs)
+  let loaded_ve = r4_get32(st, 9)
+  let mut tmp_ve = 0
+  let mut i = 0
+  while i < n {
+    let msg = jr_arr_get(msgs, i)
+    let cnode = jr_obj_get_lit(msg, "content")
+    if cnode > 0 && jr_kind(cnode) == JR_STR {
+      let content = jr_as_str_ref(cnode)
+      if content > 0 {
+        if buf_len(b) > 0 { buf_push_byte(b, 10) }
+        buf_push_str(b, content)
+      }
+    } else if cnode > 0 && jr_kind(cnode) == JR_ARR {
+      let pn = jr_arr_len(cnode)
+      let mut j = 0
+      while j < pn {
+        let part = jr_arr_get(cnode, j)
+        if part > 0 && jr_kind(part) == JR_OBJ {
+          let ptype = jr_as_str_ref(jr_obj_get_lit(part, "type"))
+          if ptype > 0 && s_eq_lit(ptype, "text") != 0 {
+            let txt = jr_as_str_ref(jr_obj_get_lit(part, "text"))
+            if txt > 0 {
+              if buf_len(b) > 0 { buf_push_byte(b, 10) }
+              buf_push_str(b, txt)
+            }
+          } else if ptype > 0 && s_eq_lit(ptype, "image_url") != 0 {
+            let iu_node = jr_obj_get_lit(part, "image_url")
+            let mut url = 0
+            if iu_node > 0 && jr_kind(iu_node) == JR_STR {
+              url = jr_as_str_ref(iu_node)
+            } else if iu_node > 0 && jr_kind(iu_node) == JR_OBJ {
+              url = jr_as_str_ref(jr_obj_get_lit(iu_node, "url"))
+            }
+            if url <= 0 {
+              if tmp_ve > 0 { vision_free(tmp_ve) }
+              buf_free(b)
+              r4_set32(err_out_h, 0, "image_url part missing url string")
+              return 0
+            }
+            let mut ve = loaded_ve
+            if vision_is_ok(ve) == 0 {
+              if tmp_ve <= 0 { tmp_ve = vision_create_default() }
+              ve = tmp_ve
+            }
+            let vf = vision_encode_url(ve, url)
+            if vf <= 0 || r4_get32(vf, 0) == 0 {
+              let emsg = if vf > 0 && r4_get32(vf, 1) > 0 { s_clone(r4_get32(vf, 1)) } else { "failed to decode image_url" }
+              vision_feats_free(vf)
+              if tmp_ve > 0 { vision_free(tmp_ve) }
+              buf_free(b)
+              r4_set32(err_out_h, 0, emsg)
+              return 0
+            }
+            let tag = r4_get32(vf, 9)
+            if buf_len(b) > 0 { buf_push_byte(b, 10) }
+            buf_push_str(b, tag)
+            vec_push(out_tags_v, s_clone(tag))
+            vision_feats_free(vf)
+          }
+        }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  if tmp_ve > 0 { vision_free(tmp_ve) }
+  let out = buf_to_str(b)
+  buf_free(b)
+  r4_set32(out_prompt_h, 0, out)
+  return 1
+}
+
+//@needs heap
+fn srv_handle_vision(st: Int, cs: Int, body: Int) -> Int {
+  let dom = jr_parse(body)
+  if jr_is_err(dom) != 0 || jr_kind(dom) != JR_OBJ {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "invalid vision JSON request body")
+  }
+  let mut src = jr_as_str_ref(jr_obj_get_lit(dom, "image_url"))
+  if src <= 0 { src = jr_as_str_ref(jr_obj_get_lit(dom, "url")) }
+  if src <= 0 { src = jr_as_str_ref(jr_obj_get_lit(dom, "image_base64")) }
+  if src <= 0 { src = jr_as_str_ref(jr_obj_get_lit(dom, "data")) }
+  if src <= 0 || r4_len(src) == 0 {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "missing image_url or image_base64")
+  }
+  let owned_src = s_clone(src)
+  jr_free(dom)
+
+  let loaded_ve = r4_get32(st, 9)
+  let mut tmp_ve = 0
+  let mut ve = loaded_ve
+  if vision_is_ok(ve) == 0 {
+    tmp_ve = vision_create_default()
+    ve = tmp_ve
+  }
+  let vf = vision_encode_url(ve, owned_src)
+  r4_free(owned_src)
+  if tmp_ve > 0 { vision_free(tmp_ve) }
+  let out = vision_feats_json(vf)
+  let ok = if vf > 0 && r4_get32(vf, 0) != 0 { 1 } else { 0 }
+  vision_feats_free(vf)
+  if ok != 0 {
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+  } else {
+    http_send_resp(cs, 400, "Bad Request", "application/json; charset=utf-8", out)
+  }
+  r4_free(out)
+  return 0
+}
+
+//@needs heap
+fn srv_handle_load(st: Int, cs: Int, body: Int) -> Int {
+  let dom = jr_parse(body)
+  if jr_is_err(dom) != 0 || jr_kind(dom) != JR_OBJ {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "invalid load JSON request body")
+  }
+  let mp_ref = jr_as_str_ref(jr_obj_get_lit(dom, "model"))
+  if mp_ref <= 0 || r4_len(mp_ref) == 0 {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "missing model path")
+  }
+  let model_p = s_clone(mp_ref)
+  let mid_ref = jr_as_str_ref(jr_obj_get_lit(dom, "model_id"))
+  let new_mid = if mid_ref > 0 && r4_len(mid_ref) > 0 { s_clone(mid_ref) } else { 0 }
+  let lp_ref = jr_as_str_ref(jr_obj_get_lit(dom, "lora"))
+  let lora_p = if lp_ref > 0 && r4_len(lp_ref) > 0 { s_clone(lp_ref) } else { 0 }
+  let vp_ref = jr_as_str_ref(jr_obj_get_lit(dom, "vision_model"))
+  let vis_p = if vp_ref > 0 && r4_len(vp_ref) > 0 { s_clone(vp_ref) } else { 0 }
+  let ctx = jr_as_i32(jr_obj_get_lit(dom, "ctx"), r4_get32(st, 12))
+  let mut kv_q = r4_get32(st, 13)
+  let kvs = jr_as_str_ref(jr_obj_get_lit(dom, "kv_quant"))
+  if kvs > 0 { kv_q = if s_eq_ci_lit(kvs, "aq8_0") != 0 || s_eq_ci_lit(kvs, "q8_0") != 0 { 1 } else { 0 } }
+  let mut sch_p = r4_get32(st, 14)
+  let schs = jr_as_str_ref(jr_obj_get_lit(dom, "scheduler"))
+  if schs > 0 { sch_p = sched_parse_policy(schs) }
+  let vmb = jr_as_i32(jr_obj_get_lit(dom, "vram_mb"), r4_get32(st, 15))
+  let rmb = jr_as_i32(jr_obj_get_lit(dom, "ram_mb"), r4_get32(st, 16))
+  let nmb = jr_as_i32(jr_obj_get_lit(dom, "nvme_mb"), r4_get32(st, 17))
+  let threads = jr_as_i32(jr_obj_get_lit(dom, "threads"), r4_get32(st, 18))
+  let mut dev_mode = r4_get32(st, 19)
+  let devs = jr_as_str_ref(jr_obj_get_lit(dom, "device"))
+  if devs > 0 { dev_mode = cuda_parse_device(devs) }
+  jr_free(dom)
+
+  let new_cr = cuda_runner_new(dev_mode, 0)
+  if cuda_runner_ok(new_cr) == 0 {
+    let msg = s_clone(cuda_runner_err(new_cr))
+    cuda_runner_free(new_cr)
+    if new_mid > 0 { r4_free(new_mid) }
+    if lora_p > 0 { r4_free(lora_p) }
+    if vis_p > 0 { r4_free(vis_p) }
+    r4_free(model_p)
+    return http_send_json_err(cs, 400, "Bad Request", msg)
+  }
+
+  let eff_t = aether_set_threads(threads)
+  let nm = model_load(model_p, ctx, kv_q, sch_p, vmb, rmb, nmb)
+  r4_free(model_p)
+  if model_is_ok(nm) == 0 {
+    let msg = s_clone(model_err_msg(nm))
+    model_free(nm)
+    cuda_runner_free(new_cr)
+    if new_mid > 0 { r4_free(new_mid) }
+    if lora_p > 0 { r4_free(lora_p) }
+    if vis_p > 0 { r4_free(vis_p) }
+    return http_send_json_err(cs, 400, "Bad Request", msg)
+  }
+
+  let mut new_la = 0
+  if lora_p > 0 {
+    let lcfg = r4_alloc(24)
+    model_fill_lora_cfg(nm, lcfg)
+    new_la = lora_load(lora_p, lcfg)
+    r4_free(lcfg)
+    r4_free(lora_p)
+    if lora_is_ok(new_la) == 0 {
+      let msg = s_clone(lora_err_msg(new_la))
+      lora_free(new_la)
+      model_free(nm)
+      cuda_runner_free(new_cr)
+      if new_mid > 0 { r4_free(new_mid) }
+      if vis_p > 0 { r4_free(vis_p) }
+      return http_send_json_err(cs, 400, "Bad Request", msg)
+    }
+  }
+
+  let mut new_ve = 0
+  if vis_p > 0 {
+    new_ve = vision_load(vis_p)
+    r4_free(vis_p)
+    if vision_is_ok(new_ve) == 0 {
+      let msg = s_clone(vision_err_msg(new_ve))
+      vision_free(new_ve)
+      if new_la > 0 { lora_free(new_la) }
+      model_free(nm)
+      cuda_runner_free(new_cr)
+      if new_mid > 0 { r4_free(new_mid) }
+      return http_send_json_err(cs, 400, "Bad Request", msg)
+    }
+  }
+
+  // Commit swap cleanly (fail-closed: old state untouched on any failure above)
+  let old_m = r4_get32(st, 0)
+  if old_m > 0 { model_free(old_m) }
+  let old_la = r4_get32(st, 10)
+  if old_la > 0 { lora_free(old_la) }
+  let old_cr = r4_get32(st, 11)
+  if old_cr > 0 { cuda_runner_free(old_cr) }
+  if new_ve > 0 {
+    let old_ve = r4_get32(st, 9)
+    if old_ve > 0 { vision_free(old_ve) }
+    r4_set32(st, 9, new_ve)
+  }
+  if new_mid > 0 {
+    r4_free(r4_get32(st, 1))
+    r4_set32(st, 1, new_mid)
+  }
+  model_set_lora(nm, new_la)
+  model_set_cuda(nm, new_cr)
+  model_set_threads(nm, eff_t)
+  r4_set32(st, 0, nm)
+  r4_set32(st, 10, new_la)
+  r4_set32(st, 11, new_cr)
+  r4_set32(st, 12, ctx)
+  r4_set32(st, 13, kv_q)
+  r4_set32(st, 14, sch_p)
+  r4_set32(st, 18, eff_t)
+  r4_set32(st, 19, dev_mode)
+
+  let b = buf_new()
+  bp_lit(b, "{\"ok\":true,\"loaded\":true,\"model_id\":")
+  bp_json_escaped(b, r4_get32(st, 1))
+  bp_lit(b, ",\"n_ctx\":")
+  buf_push_i32(b, r4_get32(nm, 14))
+  bp_lit(b, ",\"vocab_size\":")
+  buf_push_i32(b, r4_get32(nm, 13))
+  bp_lit(b, ",\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"lora_loaded\":")
+  if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"device\":")
+  bp_json_str_owned(b, cuda_runner_backend_name(new_cr))
+  bp_lit(b, ",\"threads\":")
+  buf_push_i32(b, eff_t)
+  buf_push_byte(b, 125)
+  let out = buf_to_str(b)
+  buf_free(b)
+  http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+  r4_free(out)
+  return 0
+}
+
+//@needs heap
+fn srv_handle_unload(st: Int, cs: Int, body: Int) -> Int {
+  let mut unload_vis = 0
+  if r4_len(body) > 0 {
+    let dom = jr_parse(body)
+    if jr_is_err(dom) == 0 && jr_kind(dom) == JR_OBJ {
+      unload_vis = jr_as_bool(jr_obj_get_lit(dom, "unload_vision"), 0)
+    }
+    jr_free(dom)
+  }
+  let old_m = r4_get32(st, 0)
+  if old_m > 0 { model_free(old_m); r4_set32(st, 0, 0) }
+  let old_la = r4_get32(st, 10)
+  if old_la > 0 { lora_free(old_la); r4_set32(st, 10, 0) }
+  if unload_vis != 0 {
+    let old_ve = r4_get32(st, 9)
+    if old_ve > 0 { vision_free(old_ve); r4_set32(st, 9, 0) }
+  }
+  let b = buf_new()
+  bp_lit(b, "{\"ok\":true,\"loaded\":false,\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"lora_loaded\":false}")
+  let out = buf_to_str(b)
+  buf_free(b)
+  http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+  r4_free(out)
+  return 0
+}
+
+//@needs heap
+fn srv_handle_chat(st: Int, cs: Int, body: Int) -> Int {
+  let m = r4_get32(st, 0)
+  if m <= 0 {
+    return http_send_json_err(cs, 503, "Service Unavailable", "no model loaded")
+  }
+  let dom = jr_parse(body)
+  if jr_is_err(dom) != 0 || jr_kind(dom) != JR_OBJ {
+    jr_free(dom)
+    return http_send_json_err(cs, 400, "Bad Request", "invalid JSON request body")
+  }
+  let stream = jr_as_bool(jr_obj_get_lit(dom, "stream"), 0)
+  let max_tok = u_clamp(jr_as_i32(jr_obj_get_lit(dom, "max_tokens"), 16), 1, 256)
+  let temp_b = jr_as_f32_bits(jr_obj_get_lit(dom, "temperature"), 0)
+  let top_k = jr_as_i32(jr_obj_get_lit(dom, "top_k"), 40)
+  let top_p_b = jr_as_f32_bits(jr_obj_get_lit(dom, "top_p"), aether_f32_from_milli(900))
+  let min_p_b = jr_as_f32_bits(jr_obj_get_lit(dom, "min_p"), 0)
+  let rep_b = jr_as_f32_bits(jr_obj_get_lit(dom, "repeat_penalty"), aether_f32_from_i32(1))
+  let seed = jr_as_i32(jr_obj_get_lit(dom, "seed"), 42)
+  let mut json_mode = 0
+  let rf = jr_obj_get_lit(dom, "response_format")
+  if rf > 0 && jr_kind(rf) == JR_OBJ {
+    let rt = jr_as_str_ref(jr_obj_get_lit(rf, "type"))
+    if rt > 0 && s_eq_lit(rt, "json_object") != 0 { json_mode = 1 }
+  }
+  let prompt_slot = r4_alloc(4)
+  let err_slot = r4_alloc(4)
+  r4_set32(prompt_slot, 0, 0)
+  r4_set32(err_slot, 0, 0)
+  let tags_v = vec_new()
+  let ex_ok = srv_extract_chat_multimodal(st, dom, prompt_slot, tags_v, err_slot)
+  jr_free(dom)
+  if ex_ok == 0 {
+    let emsg = r4_get32(err_slot, 0)
+    r4_free(prompt_slot)
+    r4_free(err_slot)
+    vec_free_owned(tags_v)
+    return http_send_json_err(cs, 400, "Bad Request", emsg)
+  }
+  let prompt_s = r4_get32(prompt_slot, 0)
+  r4_free(prompt_slot)
+  r4_free(err_slot)
+
+  let tok_h = r4_get32(m, 5)
+  let prompt_ids = tok_encode(tok_h, prompt_s, 1)
+  r4_free(prompt_s)
+
+  let params = r4_alloc(20)
+  r4_set32(params, 0, temp_b)
+  r4_set32(params, 1, top_k)
+  r4_set32(params, 2, top_p_b)
+  r4_set32(params, 3, min_p_b)
+  r4_set32(params, 4, rep_b)
+
+  let meta = r4_alloc(16)
+  let spec_cfg = (json_mode & 1) | ((r4_get32(st, 7) & 1) << 1) | ((r4_get32(st, 8) & 255) << 8)
+  let gen_v = generate_tokens(m, prompt_ids, max_tok, params, seed, spec_cfg, meta)
+  r4_free(params)
+  let p_cnt = vec_len(prompt_ids)
+  vec_free(prompt_ids)
+  let g_cnt = vec_len(gen_v)
+  r4_set32(st, 6, r4_get32(st, 6) + g_cnt)
+
+  let model_id = r4_get32(st, 1)
+  if stream != 0 {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    aether_net_send(cs, hdr)
+    r4_free(hdr)
+    let mut i = 0
+    while i < g_cnt {
+      let one = vec_new()
+      vec_push(one, vec_get(gen_v, i))
+      let piece = tok_decode(tok_h, one, 1)
+      vec_free(one)
+      let cb = buf_new()
+      bp_lit(cb, "data: {\"id\":\"chatcmpl-aether\",\"object\":\"chat.completion.chunk\",\"model\":")
+      bp_json_escaped(cb, model_id)
+      bp_lit(cb, ",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+      bp_json_str_owned(cb, piece)
+      bp_lit(cb, "},\"finish_reason\":null}]}\n\n")
+      let chunk = buf_to_str(cb)
+      buf_free(cb)
+      aether_net_send(cs, chunk)
+      r4_free(chunk)
+      i = i + 1
+    }
+    let done = "data: [DONE]\n\n"
+    aether_net_send(cs, done)
+    r4_free(done)
+  } else {
+    let text = tok_decode(tok_h, gen_v, 1)
+    let b = buf_new()
+    bp_lit(b, "{\"id\":\"chatcmpl-aether\",\"object\":\"chat.completion\",\"model\":")
+    bp_json_escaped(b, model_id)
+    bp_lit(b, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    bp_json_str_owned(b, text)
+    bp_lit(b, "},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+    buf_push_i32(b, p_cnt)
+    bp_lit(b, ",\"completion_tokens\":")
+    buf_push_i32(b, g_cnt)
+    bp_lit(b, ",\"total_tokens\":")
+    buf_push_i32(b, p_cnt + g_cnt)
+    buf_push_byte(b, 125)
+    if vec_len(tags_v) > 0 {
+      bp_lit(b, ",\"vision_tags\":[")
+      let mut ti = 0
+      while ti < vec_len(tags_v) {
+        if ti > 0 { buf_push_byte(b, 44) }
+        bp_json_escaped(b, vec_get(tags_v, ti))
+        ti = ti + 1
+      }
+      buf_push_byte(b, 93)
+    }
+    buf_push_byte(b, 125)
+    let out = buf_to_str(b)
+    buf_free(b)
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  }
+  vec_free_owned(tags_v)
+  vec_free(gen_v)
+  r4_free(meta)
+  return 0
+}
+
+//@needs heap
+fn srv_handle_conn(st: Int, cs: Int) -> Int {
+  let req_buf = buf_new()
+  let mut hdr_end = -1
+  let mut closed = 0
+  while hdr_end < 0 && buf_len(req_buf) <= HTTP_MAX_HEADER {
+    let chunk = aether_net_recv(cs, 8192, 1000)
+    if chunk < 0 { closed = 1; break }
+    let clen = r4_len(chunk)
+    if clen == 0 { r4_free(chunk); break }
+    buf_push_str(req_buf, chunk)
+    r4_free(chunk)
+    let cur = buf_to_str(req_buf)
+    hdr_end = s_find_lit(cur, "\r\n\r\n")
+    r4_free(cur)
+  }
+  if hdr_end < 0 {
+    if closed == 0 && buf_len(req_buf) > HTTP_MAX_HEADER {
+      http_send_json_err(cs, 431, "Request Header Fields Too Large", "headers exceed 64 KiB limit")
+    }
+    buf_free(req_buf)
+    return 0
+  }
+
+  let all = buf_to_str(req_buf)
+  buf_free(req_buf)
+  let total_len = r4_len(all)
+  let hdr_part = str_slice(all, 0, hdr_end)
+  let body_start = hdr_end + 4
+
+  // Reject Transfer-Encoding chunked/smuggling in fail-closed server
+  let te = http_find_header_value(hdr_part, "transfer-encoding")
+  if te > 0 {
+    r4_free(te); r4_free(hdr_part); r4_free(all)
+    return http_send_json_err(cs, 400, "Bad Request", "transfer-encoding not supported")
+  }
+  let mut content_len = 0
+  let cl_s = http_find_header_value(hdr_part, "content-length")
+  if cl_s > 0 {
+    let ok_b = r4_alloc(4)
+    content_len = s_parse_i32_strict(cl_s, ok_b)
+    let ok = r4_get32(ok_b, 0)
+    r4_free(ok_b)
+    r4_free(cl_s)
+    if ok == 0 || content_len < 0 {
+      r4_free(hdr_part); r4_free(all)
+      return http_send_json_err(cs, 400, "Bad Request", "invalid content-length")
+    }
+    if content_len > HTTP_MAX_BODY {
+      r4_free(hdr_part); r4_free(all)
+      return http_send_json_err(cs, 413, "Payload Too Large", "body exceeds 32 MiB limit")
+    }
+  }
+
+  // Parse request line
+  let line_end = s_find_byte(hdr_part, 10, 0)
+  let req_line_raw = if line_end > 0 { str_slice(hdr_part, 0, line_end) } else { s_clone(hdr_part) }
+  let req_line = s_trim(req_line_raw)
+  r4_free(req_line_raw)
+  let sp1 = s_find_byte(req_line, 32, 0)
+  let sp2 = if sp1 >= 0 { s_find_byte(req_line, 32, sp1 + 1) } else { -1 }
+  if sp1 <= 0 || sp2 <= sp1 {
+    r4_free(req_line); r4_free(hdr_part); r4_free(all)
+    return http_send_json_err(cs, 400, "Bad Request", "malformed HTTP request line")
+  }
+  let method = str_slice(req_line, 0, sp1)
+  let path_full = str_slice(req_line, sp1 + 1, sp2)
+  r4_free(req_line)
+  let qpos = s_find_byte(path_full, 63, 0)
+  let path = if qpos >= 0 { str_slice(path_full, 0, qpos) } else { s_clone(path_full) }
+  r4_free(path_full)
+
+  // Read remaining body bytes if needed
+  let body_buf = buf_new()
+  if total_len > body_start {
+    buf_push_slice(body_buf, all, body_start, total_len)
+  }
+  r4_free(all)
+  while buf_len(body_buf) < content_len {
+    let need = u_min(65536, content_len - buf_len(body_buf))
+    let chunk = aether_net_recv(cs, need, 2000)
+    if chunk < 0 { break }
+    if r4_len(chunk) == 0 { r4_free(chunk); break }
+    buf_push_str(body_buf, chunk)
+    r4_free(chunk)
+  }
+  let body = buf_to_str(body_buf)
+  buf_free(body_buf)
+
+  r4_set32(st, 5, r4_get32(st, 5) + 1)
+
+  // Unauthenticated /health check
+  if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/health") != 0 {
+    let out = "{\"status\":\"ok\",\"engine\":\"aether-runelle\",\"version\":\"1.1.0\"}"
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  } else if http_check_auth(st, hdr_part) == 0 {
+    http_send_json_err(cs, 401, "Unauthorized", "missing or invalid API key")
+  } else if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/props") != 0 {
+    let m = r4_get32(st, 0)
+    let b = buf_new()
+    bp_lit(b, "{\"engine\":\"aether-runelle\",\"version\":\"1.1.0\",\"model\":")
+    bp_json_escaped(b, r4_get32(st, 1))
+    bp_lit(b, ",\"loaded\":")
+    if m > 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+    bp_lit(b, ",\"vision_loaded\":")
+    if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+    bp_lit(b, ",\"lora_loaded\":")
+    if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+    bp_lit(b, ",\"lora_adapters\":")
+    buf_push_i32(b, if lora_is_ok(r4_get32(st, 10)) != 0 { 1 } else { 0 })
+    bp_lit(b, ",\"device\":")
+    bp_json_str_owned(b, cuda_runner_backend_name(r4_get32(st, 11)))
+    bp_lit(b, ",\"threads\":")
+    buf_push_i32(b, aether_get_threads())
+    if m > 0 {
+      bp_lit(b, ",\"n_ctx\":")
+      buf_push_i32(b, r4_get32(m, 14))
+      bp_lit(b, ",\"vocab_size\":")
+      buf_push_i32(b, r4_get32(m, 13))
+    }
+    buf_push_byte(b, 125)
+    let out = buf_to_str(b)
+    buf_free(b)
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  } else if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/lora-adapters") != 0 {
+    let out = lora_adapters_json(r4_get32(st, 10))
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  } else if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/v1/models") != 0 {
+    let b = buf_new()
+    bp_lit(b, "{\"object\":\"list\",\"data\":[{\"id\":")
+    bp_json_escaped(b, r4_get32(st, 1))
+    bp_lit(b, ",\"object\":\"model\",\"owned_by\":\"aether\"}]}")
+    let out = buf_to_str(b)
+    buf_free(b)
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/tokenize") != 0 {
+    let dom = jr_parse(body)
+    let content = jr_as_str_ref(jr_obj_get_lit(dom, "content"))
+    let m = r4_get32(st, 0)
+    let tok_h = if m > 0 { r4_get32(m, 5) } else { tok_new_byte_fallback() }
+    let empty_s = if content > 0 { 0 } else { s_empty() }
+    let ids = tok_encode(tok_h, if content > 0 { content } else { empty_s }, 0)
+    if empty_s > 0 { r4_free(empty_s) }
+    if m <= 0 { tok_free(tok_h) }
+    jr_free(dom)
+    let b = buf_new()
+    bp_lit(b, "{\"tokens\":[")
+    let mut i = 0
+    while i < vec_len(ids) {
+      if i > 0 { buf_push_byte(b, 44) }
+      buf_push_i32(b, vec_get(ids, i))
+      i = i + 1
+    }
+    bp_lit(b, "],\"count\":")
+    buf_push_i32(b, vec_len(ids))
+    buf_push_byte(b, 125)
+    vec_free(ids)
+    let out = buf_to_str(b)
+    buf_free(b)
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/v1/chat/completions") != 0 {
+    srv_handle_chat(st, cs, body)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/aether/vision") != 0 {
+    srv_handle_vision(st, cs, body)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/aether/load") != 0 {
+    srv_handle_load(st, cs, body)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/aether/unload") != 0 {
+    srv_handle_unload(st, cs, body)
+  } else if s_eq_lit(method, "GET") != 0 && s_eq_lit(path, "/aether/telemetry") != 0 {
+    let out = srv_telemetry_json(st)
+    http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+    r4_free(out)
+  } else if s_eq_lit(method, "POST") != 0 && s_eq_lit(path, "/aether/budget") != 0 {
+    let m = r4_get32(st, 0)
+    if m <= 0 {
+      http_send_json_err(cs, 503, "Service Unavailable", "no model loaded")
+    } else {
+      let dom = jr_parse(body)
+      if jr_is_err(dom) != 0 || jr_kind(dom) != JR_OBJ {
+        jr_free(dom)
+        http_send_json_err(cs, 400, "Bad Request", "invalid budget JSON")
+      } else {
+        let ttbl = r4_get32(m, 28)
+        let vmb = jr_as_i32(jr_obj_get_lit(dom, "vram_mb"), r4_get32(ttbl, 0) / 1024)
+        let rmb = jr_as_i32(jr_obj_get_lit(dom, "ram_mb"), r4_get32(ttbl, 1) / 1024)
+        let nmb = jr_as_i32(jr_obj_get_lit(dom, "nvme_mb"), r4_get32(ttbl, 2) / 1024)
+        jr_free(dom)
+        tier_resize_budget(ttbl, u_max(0, vmb) * 1024, u_max(0, rmb) * 1024, u_max(0, nmb) * 1024)
+        let out = srv_telemetry_json(st)
+        http_send_resp(cs, 200, "OK", "application/json; charset=utf-8", out)
+        r4_free(out)
+      }
+    }
+  } else {
+    http_send_json_err(cs, 404, "Not Found", "route not found")
+  }
+
+  r4_free(method)
+  r4_free(path)
+  r4_free(hdr_part)
+  r4_free(body)
+  return 0
+}
+
+// Run blocking fail-closed HTTP/1.1 + SSE server.
+// cfg_h (44 bytes = 11 i32 words, or 0 for defaults):
+//   [0]=vision_h, [1]=lora_h, [2]=cuda_h, [3]=ctx_len, [4]=kv_quant, [5]=sched_policy,
+//   [6]=vram_mb, [7]=ram_mb, [8]=nvme_mb, [9]=threads, [10]=device_mode
+// Transfers ownership of model_h, vision_h, lora_h, and cuda_h to ServerState for live load/unload.
+//@needs heap
+export fn server_run_ex(model_h: Int, model_id: Int, host: Int, port: Int, api_key: Int, speculative: Int, draft_k: Int, cfg_h: Int) -> Int {
+  let mut eff_key = s_clone(api_key)
+  if r4_len(eff_key) == 0 {
+    let ek_name = "AETHER_API_KEY"
+    let env_k = aether_env_get(ek_name)
+    r4_free(ek_name)
+    if r4_len(env_k) > 0 {
+      r4_free(eff_key)
+      eff_key = env_k
+    } else {
+      r4_free(env_k)
+    }
+  }
+  if aether_is_loopback(host) == 0 && r4_len(eff_key) == 0 {
+    r4_free(eff_key)
+    if model_h > 0 { model_free(model_h) }
+    if cfg_h > 0 {
+      let ev = r4_get32(cfg_h, 0); if ev > 0 { vision_free(ev) }
+      let el = r4_get32(cfg_h, 1); if el > 0 { lora_free(el) }
+      let ec = r4_get32(cfg_h, 2); if ec > 0 { cuda_runner_free(ec) }
+    }
+    eprintln_lit("error: refusing to bind non-loopback host without --api-key or AETHER_API_KEY")
+    return 1
+  }
+  let ls = aether_net_listen(host, port)
+  if ls <= 0 {
+    r4_free(eff_key)
+    if model_h > 0 { model_free(model_h) }
+    if cfg_h > 0 {
+      let ev = r4_get32(cfg_h, 0); if ev > 0 { vision_free(ev) }
+      let el = r4_get32(cfg_h, 1); if el > 0 { lora_free(el) }
+      let ec = r4_get32(cfg_h, 2); if ec > 0 { cuda_runner_free(ec) }
+    }
+    eprintln_lit("error: failed to bind HTTP socket")
+    return 1
+  }
+  let bound_port = aether_net_local_port(ls)
+  let st = r4_alloc(80)
+  r4_set32(st, 0, model_h)
+  r4_set32(st, 1, s_clone(model_id))
+  r4_set32(st, 2, eff_key)
+  r4_set32(st, 3, s_clone(host))
+  r4_set32(st, 4, bound_port)
+  r4_set32(st, 5, 0)
+  r4_set32(st, 6, 0)
+  r4_set32(st, 7, speculative)
+  r4_set32(st, 8, draft_k)
+  if cfg_h > 0 {
+    r4_set32(st, 9, r4_get32(cfg_h, 0))
+    r4_set32(st, 10, r4_get32(cfg_h, 1))
+    r4_set32(st, 11, r4_get32(cfg_h, 2))
+    r4_set32(st, 12, r4_get32(cfg_h, 3))
+    r4_set32(st, 13, r4_get32(cfg_h, 4))
+    r4_set32(st, 14, r4_get32(cfg_h, 5))
+    r4_set32(st, 15, r4_get32(cfg_h, 6))
+    r4_set32(st, 16, r4_get32(cfg_h, 7))
+    r4_set32(st, 17, r4_get32(cfg_h, 8))
+    r4_set32(st, 18, r4_get32(cfg_h, 9))
+    r4_set32(st, 19, r4_get32(cfg_h, 10))
+  } else {
+    r4_set32(st, 9, 0)
+    r4_set32(st, 10, 0)
+    r4_set32(st, 11, 0)
+    r4_set32(st, 12, 2048)
+    r4_set32(st, 13, 0)
+    r4_set32(st, 14, SCHED_PREDICTIVE)
+    r4_set32(st, 15, 512)
+    r4_set32(st, 16, 2048)
+    r4_set32(st, 17, 8192)
+    r4_set32(st, 18, aether_get_threads())
+    r4_set32(st, 19, DEV_AUTO)
+  }
+
+  let lb = buf_new()
+  bp_lit(lb, "{\"event\":\"listening\",\"host\":")
+  bp_json_escaped(lb, host)
+  bp_lit(lb, ",\"port\":")
+  buf_push_i32(lb, bound_port)
+  bp_lit(lb, ",\"auth_required\":")
+  if r4_len(eff_key) > 0 { bp_lit(lb, "true") } else { bp_lit(lb, "false") }
+  bp_lit(lb, ",\"vision_loaded\":")
+  if vision_is_loaded(r4_get32(st, 9)) != 0 { bp_lit(lb, "true") } else { bp_lit(lb, "false") }
+  bp_lit(lb, ",\"lora_loaded\":")
+  if lora_is_ok(r4_get32(st, 10)) != 0 { bp_lit(lb, "true") } else { bp_lit(lb, "false") }
+  bp_lit(lb, ",\"device\":")
+  bp_json_str_owned(lb, cuda_runner_backend_name(r4_get32(st, 11)))
+  bp_lit(lb, ",\"threads\":")
+  buf_push_i32(lb, aether_get_threads())
+  buf_push_byte(lb, 125)
+  println_owned(buf_to_str(lb))
+  buf_free(lb)
+
+  while aether_shutdown_requested() == 0 {
+    let cs = aether_net_accept(ls, 200)
+    if cs > 0 {
+      srv_handle_conn(st, cs)
+      aether_net_close(cs)
+    } else if cs < 0 {
+      break
+    }
+  }
+
+  aether_net_close(ls)
+  let fm = r4_get32(st, 0); if fm > 0 { model_free(fm) }
+  let fv = r4_get32(st, 9); if fv > 0 { vision_free(fv) }
+  let fl = r4_get32(st, 10); if fl > 0 { lora_free(fl) }
+  let fc = r4_get32(st, 11); if fc > 0 { cuda_runner_free(fc) }
+  r4_free(r4_get32(st, 1))
+  r4_free(r4_get32(st, 2))
+  r4_free(r4_get32(st, 3))
+  r4_free(st)
+  return 0
+}
+
+//@needs heap
+export fn server_run(model_h: Int, model_id: Int, host: Int, port: Int, api_key: Int, speculative: Int, draft_k: Int) -> Int {
+  return server_run_ex(model_h, model_id, host, port, api_key, speculative, draft_k, 0)
+}

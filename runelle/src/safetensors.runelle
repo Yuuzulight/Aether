@@ -1,0 +1,318 @@
+// Aether Runelle 1.1.0: Fail-Closed Bounds-Checked Safetensors Binary Parser
+module safetensors
+
+const ST_MAX_HEADER: Int = 67108864 // 64 MiB
+
+// Dtype -> (elem_bytes, ae_fmt)
+//@needs heap
+export fn st_dtype_info(dt: Int, out_h: Int) -> Int {
+  let mut eb = 0
+  let mut fm = -1
+  if s_eq_lit(dt, "F32") != 0 { eb = 4; fm = AE_FMT_F32 }
+  else if s_eq_lit(dt, "F16") != 0 { eb = 2; fm = AE_FMT_F16 }
+  else if s_eq_lit(dt, "BF16") != 0 { eb = 2; fm = AE_FMT_BF16 }
+  else if s_eq_lit(dt, "I8") != 0 || s_eq_lit(dt, "U8") != 0 || s_eq_lit(dt, "BOOL") != 0 { eb = 1; fm = -1 }
+  else if s_eq_lit(dt, "I16") != 0 || s_eq_lit(dt, "U16") != 0 { eb = 2; fm = -1 }
+  else if s_eq_lit(dt, "I32") != 0 || s_eq_lit(dt, "U32") != 0 { eb = 4; fm = -1 }
+  else if s_eq_lit(dt, "I64") != 0 || s_eq_lit(dt, "U64") != 0 || s_eq_lit(dt, "F64") != 0 { eb = 8; fm = -1 }
+  r4_set32(out_h, 0, eb)
+  r4_set32(out_h, 1, fm)
+  return eb
+}
+
+// Safetensors handle (32 bytes = 8 i32 words):
+//   [0]=ok, [1]=err_msg_h, [2]=mmap_h, [3]=size_lo, [4]=size_hi,
+//   [5]=payload_off, [6]=tensors_v, [7]=header_len
+// Tensor entry (40 bytes = 10 i32 words):
+//   [0]=name_h, [1]=dtype_h, [2]=n_dims, [3]=rows (dim0 if 2D), [4]=cols (last dim),
+//   [5]=ae_fmt, [6]=start_off, [7]=end_off, [8]=byte_size, [9]=0
+
+//@needs heap
+export fn st_close(sf: Int) -> Int {
+  if sf <= 0 { return 0 }
+  let e = r4_get32(sf, 1)
+  if e > 0 { r4_free(e) }
+  let mh = r4_get32(sf, 2)
+  if mh > 0 { aether_mmap_close(mh) }
+  let tv = r4_get32(sf, 6)
+  if tv > 0 {
+    let n = vec_len(tv)
+    let mut i = 0
+    while i < n {
+      let ti = vec_get(tv, i)
+      if ti > 0 {
+        let nm = r4_get32(ti, 0)
+        if nm > 0 { r4_free(nm) }
+        let dt = r4_get32(ti, 1)
+        if dt > 0 { r4_free(dt) }
+        r4_free(ti)
+      }
+      i = i + 1
+    }
+    vec_free(tv)
+  }
+  r4_free(sf)
+  return 0
+}
+
+//@needs heap
+fn st_fail(msg_lit: Int) -> Int {
+  let sf = r4_alloc(32)
+  let mut i = 0
+  while i < 8 { r4_set32(sf, i, 0); i = i + 1 }
+  r4_set32(sf, 1, msg_lit)
+  return sf
+}
+
+//@needs heap
+fn st_verify_no_overlap(tv: Int) -> Int {
+  let n = vec_len(tv)
+  let mut i = 0
+  while i < n {
+    let a = vec_get(tv, i)
+    let as0 = r4_get32(a, 6)
+    let ae0 = r4_get32(a, 7)
+    if ae0 > as0 {
+      let mut j = i + 1
+      while j < n {
+        let b = vec_get(tv, j)
+        let bs0 = r4_get32(b, 6)
+        let be0 = r4_get32(b, 7)
+        if be0 > bs0 && as0 < be0 && bs0 < ae0 { return 0 }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+export fn st_open(path: Int) -> Int {
+  let mh = aether_mmap_open(path)
+  if mh <= 0 { return st_fail("failed to open safetensors file") }
+  let slo = aether_mmap_size_lo(mh)
+  let shi = aether_mmap_size_hi(mh)
+  if shi == 0 && u_u32_lt(slo, 8) != 0 {
+    aether_mmap_close(mh)
+    return st_fail("safetensors file shorter than 8-byte header length")
+  }
+  let hdr8 = aether_mmap_read(mh, 0, 0, 8)
+  if hdr8 <= 0 {
+    aether_mmap_close(mh)
+    return st_fail("failed to read safetensors header length")
+  }
+  let hlen = rd_u32_le(hdr8, 0)
+  let hlen_hi = rd_u32_le(hdr8, 4)
+  r4_free(hdr8)
+  if hlen_hi != 0 || hlen <= 0 || hlen > ST_MAX_HEADER {
+    aether_mmap_close(mh)
+    return st_fail("safetensors header length exceeds safety limit")
+  }
+  if shi == 0 && (hlen + 8 > slo || hlen + 8 < 8) {
+    aether_mmap_close(mh)
+    return st_fail("safetensors header exceeds file bounds")
+  }
+  let hjson = aether_mmap_read(mh, 8, 0, hlen)
+  if hjson <= 0 {
+    aether_mmap_close(mh)
+    return st_fail("failed to read safetensors JSON header")
+  }
+  let dom = jr_parse(hjson)
+  r4_free(hjson)
+  if jr_is_err(dom) != 0 || jr_kind(dom) != JR_OBJ {
+    jr_free(dom)
+    aether_mmap_close(mh)
+    return st_fail("malformed safetensors JSON header (or depth > 64)")
+  }
+
+  let payload_off = 8 + hlen
+  let payload_sz = if shi == 0 { slo - payload_off } else { 2147483647 }
+  let tv = vec_new()
+  let dinfo = r4_alloc(8)
+  let n = jr_obj_len(dom)
+  let mut i = 0
+  while i < n {
+    let k = jr_obj_key_at(dom, i)
+    let v = jr_obj_val_at(dom, i)
+    if s_eq_lit(k, "__metadata__") == 0 {
+      if jr_kind(v) != JR_OBJ {
+        r4_free(dinfo); vec_free(tv); jr_free(dom); aether_mmap_close(mh)
+        return st_fail("safetensors tensor entry is not an object")
+      }
+      let dt_node = jr_obj_get_lit(v, "dtype")
+      let sh_node = jr_obj_get_lit(v, "shape")
+      let of_node = jr_obj_get_lit(v, "data_offsets")
+      let dt_ref = jr_as_str_ref(dt_node)
+      if dt_ref <= 0 || jr_kind(sh_node) != JR_ARR || jr_kind(of_node) != JR_ARR || jr_arr_len(of_node) != 2 {
+        r4_free(dinfo); vec_free(tv); jr_free(dom); aether_mmap_close(mh)
+        return st_fail("safetensors tensor missing dtype, shape, or data_offsets")
+      }
+      let eb = st_dtype_info(dt_ref, dinfo)
+      if eb <= 0 {
+        r4_free(dinfo); vec_free(tv); jr_free(dom); aether_mmap_close(mh)
+        return st_fail("unsupported safetensors dtype")
+      }
+      let ae_fmt = r4_get32(dinfo, 1)
+      let nd = jr_arr_len(sh_node)
+      let mut numel = 1
+      let mut rows = 1
+      let mut cols = 1
+      let mut d = 0
+      while d < nd {
+        let dim = jr_as_i32(jr_arr_get(sh_node, d), -1)
+        if dim < 0 || (dim > 0 && numel > 2147483647 / dim) {
+          r4_free(dinfo); vec_free(tv); jr_free(dom); aether_mmap_close(mh)
+          return st_fail("safetensors shape dimension invalid or overflow")
+        }
+        if d == 0 { rows = dim }
+        cols = dim
+        numel = numel * dim
+        d = d + 1
+      }
+      if nd == 1 { rows = 1 }
+      if nd == 0 { numel = 1; rows = 1; cols = 1 }
+      if numel > 2147483647 / eb {
+        r4_free(dinfo); vec_free(tv); jr_free(dom); aether_mmap_close(mh)
+        return st_fail("safetensors tensor byte size overflow")
+      }
+      let exp_bytes = numel * eb
+      let start_off = jr_as_i32(jr_arr_get(of_node, 0), -1)
+      let end_off = jr_as_i32(jr_arr_get(of_node, 1), -1)
+      if start_off < 0 || end_off < start_off || end_off > payload_sz || (end_off - start_off) != exp_bytes {
+        r4_free(dinfo); vec_free(tv); jr_free(dom); aether_mmap_close(mh)
+        return st_fail("safetensors data_offsets out of bounds or size mismatch")
+      }
+      let ti = r4_alloc(40)
+      r4_set32(ti, 0, s_clone(k))
+      r4_set32(ti, 1, s_clone(dt_ref))
+      r4_set32(ti, 2, nd)
+      r4_set32(ti, 3, rows)
+      r4_set32(ti, 4, cols)
+      r4_set32(ti, 5, ae_fmt)
+      r4_set32(ti, 6, start_off)
+      r4_set32(ti, 7, end_off)
+      r4_set32(ti, 8, exp_bytes)
+      r4_set32(ti, 9, 0)
+      vec_push(tv, ti)
+    }
+    i = i + 1
+  }
+  r4_free(dinfo)
+  jr_free(dom)
+
+  if st_verify_no_overlap(tv) == 0 {
+    let n2 = vec_len(tv)
+    let mut k = 0
+    while k < n2 {
+      let ti = vec_get(tv, k)
+      r4_free(r4_get32(ti, 0))
+      r4_free(r4_get32(ti, 1))
+      r4_free(ti)
+      k = k + 1
+    }
+    vec_free(tv)
+    aether_mmap_close(mh)
+    return st_fail("overlapping safetensors tensor byte ranges")
+  }
+
+  let sf = r4_alloc(32)
+  r4_set32(sf, 0, 1)
+  r4_set32(sf, 1, 0)
+  r4_set32(sf, 2, mh)
+  r4_set32(sf, 3, slo)
+  r4_set32(sf, 4, shi)
+  r4_set32(sf, 5, payload_off)
+  r4_set32(sf, 6, tv)
+  r4_set32(sf, 7, hlen)
+  return sf
+}
+
+//@needs heap
+export fn st_is_ok(sf: Int) -> Int {
+  if sf <= 0 { return 0 }
+  return r4_get32(sf, 0)
+}
+
+//@needs heap
+export fn st_err_msg(sf: Int) -> Int {
+  if sf <= 0 { return 0 }
+  return r4_get32(sf, 1)
+}
+
+//@needs heap
+export fn st_tensor_count(sf: Int) -> Int {
+  if st_is_ok(sf) == 0 { return 0 }
+  return vec_len(r4_get32(sf, 6))
+}
+
+//@needs heap
+export fn st_tensor_at(sf: Int, idx: Int) -> Int {
+  return vec_get(r4_get32(sf, 6), idx)
+}
+
+//@needs heap
+export fn st_read_tensor_bytes(sf: Int, ti: Int) -> Int {
+  if st_is_ok(sf) == 0 || ti <= 0 { return -1 }
+  let off = r4_get32(sf, 5) + r4_get32(ti, 6)
+  return aether_mmap_read(r4_get32(sf, 2), off, 0, r4_get32(ti, 8))
+}
+
+//@needs heap
+export fn st_sha256_hex(sf: Int) -> Int {
+  if st_is_ok(sf) == 0 { return s_empty() }
+  return aether_mmap_sha256_hex(r4_get32(sf, 2))
+}
+
+//@needs heap
+export fn st_inspect_json(sf: Int, path: Int, include_sha: Int) -> Int {
+  let b = buf_new()
+  if st_is_ok(sf) == 0 {
+    bp_lit(b, "{\"format\":\"safetensors\",\"ok\":false,\"error\":")
+    bp_json_escaped(b, st_err_msg(sf))
+    bp_lit(b, "}")
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  bp_lit(b, "{\"format\":\"safetensors\",\"ok\":true,\"path\":")
+  bp_json_escaped(b, path)
+  bp_lit(b, ",\"header_bytes\":")
+  buf_push_i32(b, r4_get32(sf, 7))
+  bp_lit(b, ",\"file_size\":")
+  buf_push_i32(b, r4_get32(sf, 3))
+  bp_lit(b, ",\"tensor_count\":")
+  let tc = st_tensor_count(sf)
+  buf_push_i32(b, tc)
+  if include_sha != 0 {
+    bp_lit(b, ",\"sha256\":")
+    bp_json_str_owned(b, st_sha256_hex(sf))
+  }
+  bp_lit(b, ",\"tensors\":[")
+  let mut i = 0
+  while i < tc {
+    if i > 0 { buf_push_byte(b, 44) }
+    let ti = st_tensor_at(sf, i)
+    bp_lit(b, "{\"name\":")
+    bp_json_escaped(b, r4_get32(ti, 0))
+    bp_lit(b, ",\"dtype\":")
+    bp_json_escaped(b, r4_get32(ti, 1))
+    bp_lit(b, ",\"shape\":[")
+    let nd = r4_get32(ti, 2)
+    if nd >= 2 {
+      buf_push_i32(b, r4_get32(ti, 3))
+      buf_push_byte(b, 44)
+      buf_push_i32(b, r4_get32(ti, 4))
+    } else if nd == 1 {
+      buf_push_i32(b, r4_get32(ti, 4))
+    }
+    bp_lit(b, "],\"bytes\":")
+    buf_push_i32(b, r4_get32(ti, 8))
+    buf_push_byte(b, 125)
+    i = i + 1
+  }
+  bp_lit(b, "]}")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

@@ -1,0 +1,320 @@
+// Aether Runelle 1.1.0: 5 Expert Placement & Prefetch Schedulers
+// Policies: static, lru, lfu, cost_aware, predictive (Markov co-activation prefetch)
+// Invariant: schedulers NEVER alter the router's selected top-k expert ids.
+module schedulers
+
+export const SCHED_STATIC: Int = 0
+export const SCHED_LRU: Int = 1
+export const SCHED_LFU: Int = 2
+export const SCHED_COST_AWARE: Int = 3
+export const SCHED_PREDICTIVE: Int = 4
+
+//@needs heap
+export fn sched_parse_policy(name: Int) -> Int {
+  if s_eq_ci_lit(name, "static") != 0 { return SCHED_STATIC }
+  if s_eq_ci_lit(name, "lru") != 0 { return SCHED_LRU }
+  if s_eq_ci_lit(name, "lfu") != 0 { return SCHED_LFU }
+  if s_eq_ci_lit(name, "cost_aware") != 0 || s_eq_ci_lit(name, "cost-aware") != 0 { return SCHED_COST_AWARE }
+  if s_eq_ci_lit(name, "predictive") != 0 { return SCHED_PREDICTIVE }
+  return SCHED_PREDICTIVE
+}
+
+//@needs heap
+export fn sched_policy_name(pol: Int) -> Int {
+  if pol == SCHED_STATIC { return "static" }
+  if pol == SCHED_LRU { return "lru" }
+  if pol == SCHED_LFU { return "lfu" }
+  if pol == SCHED_COST_AWARE { return "cost_aware" }
+  return "predictive"
+}
+
+// ExpertScheduler layout (64 bytes = 16 i32 words):
+//   [0]=policy, [1]=n_experts, [2]=vram_cap (slots), [3]=ram_cap (slots)
+//   [4]=tick, [5]=last_expert (-1 if none)
+//   [6]=vram_hits, [7]=ram_hits, [8]=nvme_misses, [9]=evictions, [10]=prefetches
+//   [11]=tier_arr (i32 * n_experts: 0=VRAM, 1=RAM, 2=NVMe)
+//   [12]=last_used_arr (i32 * n_experts)
+//   [13]=freq_arr (i32 * n_experts)
+//   [14]=cost_arr (i32 * n_experts: relative reload cost / size weight)
+//   [15]=markov_arr (i32 * n_experts * n_experts, capped n_experts <= 64)
+
+//@needs heap
+export fn sched_new(policy: Int, n_experts: Int, vram_cap: Int, ram_cap: Int) -> Int {
+  let ne = u_clamp(n_experts, 1, 64)
+  let vc = u_clamp(vram_cap, 1, ne)
+  let rc = u_clamp(ram_cap, 0, ne)
+  let s = r4_alloc(64)
+  r4_set32(s, 0, policy)
+  r4_set32(s, 1, ne)
+  r4_set32(s, 2, vc)
+  r4_set32(s, 3, rc)
+  r4_set32(s, 4, 1)
+  r4_set32(s, 5, -1)
+  r4_set32(s, 6, 0)
+  r4_set32(s, 7, 0)
+  r4_set32(s, 8, 0)
+  r4_set32(s, 9, 0)
+  r4_set32(s, 10, 0)
+  let tiers = r4_alloc(ne * 4)
+  let last_u = r4_alloc(ne * 4)
+  let freq = r4_alloc(ne * 4)
+  let cost = r4_alloc(ne * 4)
+  let markov = r4_alloc(ne * ne * 4)
+  let mut i = 0
+  while i < ne {
+    let init_t = if i < vc { TIER_VRAM } else if i < vc + rc { TIER_RAM } else { TIER_NVME }
+    r4_set32(tiers, i, init_t)
+    r4_set32(last_u, i, 0)
+    r4_set32(freq, i, 0)
+    r4_set32(cost, i, 10 + (i % 5) * 3)
+    i = i + 1
+  }
+  let mut m = 0
+  while m < ne * ne {
+    r4_set32(markov, m, 0)
+    m = m + 1
+  }
+  r4_set32(s, 11, tiers)
+  r4_set32(s, 12, last_u)
+  r4_set32(s, 13, freq)
+  r4_set32(s, 14, cost)
+  r4_set32(s, 15, markov)
+  return s
+}
+
+//@needs heap
+export fn sched_free(s: Int) -> Int {
+  if s <= 0 { return 0 }
+  r4_free(r4_get32(s, 11))
+  r4_free(r4_get32(s, 12))
+  r4_free(r4_get32(s, 13))
+  r4_free(r4_get32(s, 14))
+  r4_free(r4_get32(s, 15))
+  r4_free(s)
+  return 0
+}
+
+//@needs heap
+fn sched_count_tier(s: Int, tier: Int) -> Int {
+  let ne = r4_get32(s, 1)
+  let tiers = r4_get32(s, 11)
+  let mut cnt = 0
+  let mut i = 0
+  while i < ne {
+    if r4_get32(tiers, i) == tier { cnt = cnt + 1 }
+    i = i + 1
+  }
+  return cnt
+}
+
+//@needs heap
+fn sched_pick_victim(s: Int, tier: Int, exclude_e: Int) -> Int {
+  let pol = r4_get32(s, 0)
+  let ne = r4_get32(s, 1)
+  let tick = r4_get32(s, 4)
+  let tiers = r4_get32(s, 11)
+  let last_u = r4_get32(s, 12)
+  let freq = r4_get32(s, 13)
+  let cost = r4_get32(s, 14)
+  let mut best = -1
+  let mut best_score = 2147483647
+  let mut best_lu = 2147483647
+  let mut i = 0
+  while i < ne {
+    if r4_get32(tiers, i) == tier && i != exclude_e {
+      let lu = r4_get32(last_u, i)
+      let fr = r4_get32(freq, i)
+      let cs = r4_get32(cost, i)
+      let mut score = lu
+      if pol == SCHED_LRU {
+        score = lu
+      } else if pol == SCHED_LFU {
+        score = fr
+      } else if pol == SCHED_COST_AWARE {
+        let age = u_max(1, tick - lu)
+        score = (fr * cs * 64) / age
+      } else if pol == SCHED_PREDICTIVE {
+        let age = u_max(1, tick - lu)
+        score = (fr * 64) / age + lu
+      }
+      if best < 0 || score < best_score || (score == best_score && lu < best_lu) {
+        best = i
+        best_score = score
+        best_lu = lu
+      }
+    }
+    i = i + 1
+  }
+  return best
+}
+
+//@needs heap
+fn sched_promote_to_vram(s: Int, e: Int, is_prefetch: Int) -> Int {
+  let tiers = r4_get32(s, 11)
+  let cur = r4_get32(tiers, e)
+  if cur == TIER_VRAM { return 0 }
+  let vc = r4_get32(s, 2)
+  let rc = r4_get32(s, 3)
+  if sched_count_tier(s, TIER_VRAM) >= vc {
+    let vic = sched_pick_victim(s, TIER_VRAM, e)
+    if vic < 0 { return 0 }
+    if rc > 0 {
+      if sched_count_tier(s, TIER_RAM) >= rc {
+        let rvic = sched_pick_victim(s, TIER_RAM, vic)
+        if rvic >= 0 {
+          r4_set32(tiers, rvic, TIER_NVME)
+          r4_set32(s, 9, r4_get32(s, 9) + 1)
+        }
+      }
+      r4_set32(tiers, vic, TIER_RAM)
+    } else {
+      r4_set32(tiers, vic, TIER_NVME)
+    }
+    r4_set32(s, 9, r4_get32(s, 9) + 1)
+  }
+  r4_set32(tiers, e, TIER_VRAM)
+  if is_prefetch != 0 {
+    r4_set32(s, 10, r4_get32(s, 10) + 1)
+  }
+  return 1
+}
+
+// Access an expert id (read-only w.r.t. routing decision). Returns the same expert id.
+//@needs heap
+export fn sched_access(s: Int, expert_id: Int) -> Int {
+  let ne = r4_get32(s, 1)
+  if expert_id < 0 || expert_id >= ne { return expert_id }
+  let tick = r4_get32(s, 4) + 1
+  r4_set32(s, 4, tick)
+  let pol = r4_get32(s, 0)
+  let tiers = r4_get32(s, 11)
+  let last_u = r4_get32(s, 12)
+  let freq = r4_get32(s, 13)
+  let markov = r4_get32(s, 15)
+
+  let prev_e = r4_get32(s, 5)
+  if prev_e >= 0 && prev_e < ne {
+    let idx = prev_e * ne + expert_id
+    r4_set32(markov, idx, r4_get32(markov, idx) + 1)
+  }
+
+  let cur_tier = r4_get32(tiers, expert_id)
+  if cur_tier == TIER_VRAM {
+    r4_set32(s, 6, r4_get32(s, 6) + 1)
+  } else if cur_tier == TIER_RAM {
+    r4_set32(s, 7, r4_get32(s, 7) + 1)
+  } else {
+    r4_set32(s, 8, r4_get32(s, 8) + 1)
+  }
+  r4_set32(last_u, expert_id, tick)
+  r4_set32(freq, expert_id, r4_get32(freq, expert_id) + 1)
+  r4_set32(s, 5, expert_id)
+
+  if pol != SCHED_STATIC && cur_tier != TIER_VRAM {
+    sched_promote_to_vram(s, expert_id, 0)
+  }
+
+  // Predictive Markov co-activation prefetch (never alters top-k routing)
+  if pol == SCHED_PREDICTIVE {
+    let mut best_next = -1
+    let mut best_cnt = 1 // require at least 2 observed transitions
+    let mut j = 0
+    while j < ne {
+      if j != expert_id {
+        let cnt = r4_get32(markov, expert_id * ne + j)
+        if cnt > best_cnt {
+          best_cnt = cnt
+          best_next = j
+        }
+      }
+      j = j + 1
+    }
+    if best_next >= 0 && r4_get32(tiers, best_next) != TIER_VRAM {
+      sched_promote_to_vram(s, best_next, 1)
+    }
+  }
+  return expert_id
+}
+
+//@needs heap
+export fn sched_report_entry_json(s: Int) -> Int {
+  let vh = r4_get32(s, 6)
+  let rh = r4_get32(s, 7)
+  let nm = r4_get32(s, 8)
+  let total = vh + rh + nm
+  let hit_rate_b = if total > 0 { aether_f32_div(aether_f32_from_i32(vh), aether_f32_from_i32(total)) } else { 0 }
+  let lat_us = vh * 5 + rh * 45 + nm * 320
+  let b = buf_new()
+  bp_lit(b, "{\"policy\":")
+  bp_json_str_owned(b, sched_policy_name(r4_get32(s, 0)))
+  bp_lit(b, ",\"vram_hits\":")
+  buf_push_i32(b, vh)
+  bp_lit(b, ",\"ram_hits\":")
+  buf_push_i32(b, rh)
+  bp_lit(b, ",\"nvme_misses\":")
+  buf_push_i32(b, nm)
+  bp_lit(b, ",\"evictions\":")
+  buf_push_i32(b, r4_get32(s, 9))
+  bp_lit(b, ",\"prefetches\":")
+  buf_push_i32(b, r4_get32(s, 10))
+  bp_lit(b, ",\"hit_rate\":")
+  bp_f32(b, hit_rate_b, 4)
+  bp_lit(b, ",\"effective_latency_us\":")
+  buf_push_i32(b, lat_us)
+  bp_lit(b, ",\"routing_unchanged\":true}")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// Run deterministic multi-phase MoE co-activation trace across all 5 schedulers
+//@needs heap
+export fn eval_schedulers_json() -> Int {
+  let n_exp = 16
+  let vram_cap = 4
+  let ram_cap = 6
+  let trace = vec_with_cap(256)
+  // Phase 1: repeating Markov chain (2->7->11->14) mixed with hot expert 2
+  let mut r = 0
+  while r < 24 {
+    vec_push(trace, 2); vec_push(trace, 7); vec_push(trace, 11); vec_push(trace, 14)
+    r = r + 1
+  }
+  // Phase 2: shifted working set (5->9->12->15)
+  r = 0
+  while r < 24 {
+    vec_push(trace, 5); vec_push(trace, 9); vec_push(trace, 12); vec_push(trace, 15)
+    r = r + 1
+  }
+  // Phase 3: interleaved chains + cold spike
+  r = 0
+  while r < 16 {
+    vec_push(trace, 2); vec_push(trace, 7); vec_push(trace, 5); vec_push(trace, 9)
+    vec_push(trace, (r * 3) % n_exp)
+    r = r + 1
+  }
+
+  let b = buf_new()
+  bp_lit(b, "{\"ok\":true,\"experts\":16,\"vram_slots\":4,\"ram_slots\":6,\"trace_len\":")
+  buf_push_i32(b, vec_len(trace))
+  bp_lit(b, ",\"routing_unchanged\":true,\"results\":[")
+  let mut pol = 0
+  while pol < 5 {
+    if pol > 0 { buf_push_byte(b, 44) }
+    let s = sched_new(pol, n_exp, vram_cap, ram_cap)
+    let mut i = 0
+    while i < vec_len(trace) {
+      let e = vec_get(trace, i)
+      sched_access(s, e)
+      i = i + 1
+    }
+    bp_owned(b, sched_report_entry_json(s))
+    sched_free(s)
+    pol = pol + 1
+  }
+  bp_lit(b, "]}")
+  vec_free(trace)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}

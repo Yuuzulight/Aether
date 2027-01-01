@@ -1,0 +1,1082 @@
+// Aether Runelle 1.1.0: Transformer Engine (Dense + GQA + RoPE + SwiGLU + MoE + GatedDeltaNet + Q8_0 KV Cache)
+module transformer
+
+// TensorRef (24 bytes = 6 i32 words):
+//   [0]=fmt (AE_FMT_*), [1]=off_lo, [2]=off_hi, [3]=rows, [4]=cols, [5]=byte_size
+
+//@needs heap
+fn tr_new(fmt: Int, off_lo: Int, off_hi: Int, rows: Int, cols: Int, bsz: Int) -> Int {
+  let r = r4_alloc(24)
+  r4_set32(r, 0, fmt)
+  r4_set32(r, 1, off_lo)
+  r4_set32(r, 2, off_hi)
+  r4_set32(r, 3, rows)
+  r4_set32(r, 4, cols)
+  r4_set32(r, 5, bsz)
+  return r
+}
+
+// Helper: build indexed tensor name string like "blk.0.attn_q.weight"
+//@needs heap
+fn tr_layer_name(pfx_lit: Int, layer: Int, sfx_lit: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, pfx_lit)
+  buf_push_i32(b, layer)
+  bp_lit(b, sfx_lit)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn tr_expert_name(layer: Int, mid_lit: Int, expert: Int, sfx_lit: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "blk.")
+  buf_push_i32(b, layer)
+  bp_lit(b, mid_lit)
+  buf_push_i32(b, expert)
+  bp_lit(b, sfx_lit)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// Lookup tensor from GGUF or Safetensors into a newly allocated TensorRef (or 0 if absent).
+// source_kind: 0=gguf, 1=safetensors
+//@needs heap
+fn tr_lookup_name(src_kind: Int, src_obj: Int, name: Int) -> Int {
+  if src_kind == 0 {
+    let ti = gguf_find_tensor(src_obj, name)
+    if ti <= 0 { return 0 }
+    let fmt = r4_get32(ti, 5)
+    if fmt < 0 { return 0 }
+    let lh = r4_alloc(8)
+    gguf_tensor_abs_off(src_obj, ti, lh)
+    let nd = r4_get32(ti, 1)
+    let cols = r4_get32(ti, 2)
+    let rows = if nd >= 2 { r4_get32(ti, 3) } else { 1 }
+    let ref_h = tr_new(fmt, r4_get32(lh, 0), r4_get32(lh, 1), rows, cols, r4_get32(ti, 8))
+    r4_free(lh)
+    return ref_h
+  } else {
+    let tc = st_tensor_count(src_obj)
+    let mut i = 0
+    while i < tc {
+      let ti = st_tensor_at(src_obj, i)
+      if str_eq(r4_get32(ti, 0), name) != 0 {
+        let fmt = r4_get32(ti, 5)
+        if fmt < 0 { return 0 }
+        let abs_off = r4_get32(src_obj, 5) + r4_get32(ti, 6)
+        return tr_new(fmt, abs_off, 0, r4_get32(ti, 3), r4_get32(ti, 4), r4_get32(ti, 8))
+      }
+      i = i + 1
+    }
+    return 0
+  }
+}
+
+//@needs heap
+fn tr_lookup_lit(src_kind: Int, src_obj: Int, lit: Int) -> Int {
+  let r = tr_lookup_name(src_kind, src_obj, lit)
+  r4_free(lit)
+  return r
+}
+
+//@needs heap
+fn tr_lookup_either(src_kind: Int, src_obj: Int, name1: Int, name2: Int) -> Int {
+  let r1 = tr_lookup_name(src_kind, src_obj, name1)
+  r4_free(name1)
+  if r1 > 0 {
+    r4_free(name2)
+    return r1
+  }
+  let r2 = tr_lookup_name(src_kind, src_obj, name2)
+  r4_free(name2)
+  return r2
+}
+
+// Read 1D weight tensor into an owned f32 buffer of length expected_len (or ones if absent)
+//@needs heap
+fn tr_load_norm_f32(mh: Int, tr: Int, expected_len: Int) -> Int {
+  let out = r4_alloc(expected_len * 4)
+  if tr <= 0 {
+    let one = aether_f32_from_i32(1)
+    let mut i = 0
+    while i < expected_len { r4_set32(out, i, one); i = i + 1 }
+    return out
+  }
+  let raw = aether_mmap_read(mh, r4_get32(tr, 1), r4_get32(tr, 2), r4_get32(tr, 5))
+  if raw > 0 {
+    aether_dequantize_row(r4_get32(tr, 0), raw, 0, out, expected_len)
+    r4_free(raw)
+  }
+  return out
+}
+
+// Layer handle (64 bytes = 16 i32 words):
+//   [0]=attn_norm_f32, [1]=ffn_norm_f32,
+//   [2]=wq_tr, [3]=wk_tr, [4]=wv_tr, [5]=wo_tr,
+//   [6]=wgate_tr, [7]=wup_tr, [8]=wdown_tr,
+//   [9]=moe_router_tr, [10]=exp_gate_v, [11]=exp_up_v, [12]=exp_down_v,
+//   [13]=deltanet_qkv_tr, [14]=dn_state_f32 (dim*dim), [15]=dn_snap_f32 (rollback copy)
+
+// Model handle (128 bytes = 32 i32 words):
+//   [0]=ok, [1]=err_msg_h, [2]=src_kind (0=gguf,1=st), [3]=src_obj, [4]=mmap_h,
+//   [5]=tok_h, [6]=arch_h, [7]=n_layers, [8]=dim, [9]=n_heads, [10]=n_kv_heads,
+//   [11]=head_dim, [12]=ffn_dim, [13]=vocab_size, [14]=ctx_len,
+//   [15]=n_experts, [16]=top_k_experts, [17]=rope_base_bits, [18]=rms_eps_bits,
+//   [19]=kv_quant (0=f32, 1=aq8_0), [20]=kv_len,
+//   [21]=embd_tr, [22]=out_norm_f32, [23]=lm_head_tr,
+//   [24]=layers_v, [25]=k_cache_v, [26]=v_cache_v,
+//   [27]=sched_h, [28]=tier_tbl_h,
+//   [29]=scratch_h (vec of preallocated f32 buffers: x,xb,xb2,q,k,v,hb,hb2,logits,router,attn_out),
+//   [30]=dn_snap_pos, [31]=kv_row_bytes,
+//   [32]=lora_h (borrowed), [33]=cuda_h (borrowed), [34]=threads, [35]=device_mode
+
+//@needs heap
+fn tr_free_ref(r: Int) -> Int {
+  if r > 0 { r4_free(r) }
+  return 0
+}
+
+//@needs heap
+fn tr_free_ref_vec(v: Int) -> Int {
+  if v <= 0 { return 0 }
+  let n = vec_len(v)
+  let mut i = 0
+  while i < n {
+    tr_free_ref(vec_get(v, i))
+    i = i + 1
+  }
+  vec_free(v)
+  return 0
+}
+
+//@needs heap
+export fn model_free(m: Int) -> Int {
+  if m <= 0 { return 0 }
+  let err_h = r4_get32(m, 1)
+  if err_h > 0 { r4_free(err_h) }
+  let tok_h = r4_get32(m, 5)
+  if tok_h > 0 { tok_free(tok_h) }
+  let arch_h = r4_get32(m, 6)
+  if arch_h > 0 { r4_free(arch_h) }
+  tr_free_ref(r4_get32(m, 21))
+  let on = r4_get32(m, 22)
+  if on > 0 { r4_free(on) }
+  tr_free_ref(r4_get32(m, 23))
+  let lv = r4_get32(m, 24)
+  if lv > 0 {
+    let n = vec_len(lv)
+    let mut i = 0
+    while i < n {
+      let ly = vec_get(lv, i)
+      if ly > 0 {
+        let an = r4_get32(ly, 0); if an > 0 { r4_free(an) }
+        let fn2 = r4_get32(ly, 1); if fn2 > 0 { r4_free(fn2) }
+        tr_free_ref(r4_get32(ly, 2))
+        tr_free_ref(r4_get32(ly, 3))
+        tr_free_ref(r4_get32(ly, 4))
+        tr_free_ref(r4_get32(ly, 5))
+        tr_free_ref(r4_get32(ly, 6))
+        tr_free_ref(r4_get32(ly, 7))
+        tr_free_ref(r4_get32(ly, 8))
+        tr_free_ref(r4_get32(ly, 9))
+        tr_free_ref_vec(r4_get32(ly, 10))
+        tr_free_ref_vec(r4_get32(ly, 11))
+        tr_free_ref_vec(r4_get32(ly, 12))
+        tr_free_ref(r4_get32(ly, 13))
+        let ds = r4_get32(ly, 14); if ds > 0 { r4_free(ds) }
+        let sn = r4_get32(ly, 15); if sn > 0 { r4_free(sn) }
+        r4_free(ly)
+      }
+      i = i + 1
+    }
+    vec_free(lv)
+  }
+  let kc = r4_get32(m, 25); if kc > 0 { vec_free_owned(kc) }
+  let vc = r4_get32(m, 26); if vc > 0 { vec_free_owned(vc) }
+  let sc = r4_get32(m, 27); if sc > 0 { sched_free(sc) }
+  let tt = r4_get32(m, 28); if tt > 0 { tier_table_free(tt) }
+  let scr = r4_get32(m, 29); if scr > 0 { vec_free_owned(scr) }
+  let sk = r4_get32(m, 2)
+  let so = r4_get32(m, 3)
+  if so > 0 {
+    if sk == 0 { gguf_close(so) } else { st_close(so) }
+  }
+  r4_free(m)
+  return 0
+}
+
+//@needs heap
+fn model_fail(msg_lit: Int) -> Int {
+  let m = r4_alloc(160)
+  let mut i = 0
+  while i < 40 { r4_set32(m, i, 0); i = i + 1 }
+  r4_set32(m, 1, msg_lit)
+  return m
+}
+
+//@needs heap
+export fn model_is_ok(m: Int) -> Int {
+  if m <= 0 { return 0 }
+  return r4_get32(m, 0)
+}
+
+//@needs heap
+export fn model_err_msg(m: Int) -> Int {
+  if m <= 0 { return 0 }
+  return r4_get32(m, 1)
+}
+
+//@needs heap
+export fn model_kv_reset(m: Int) -> Int {
+  r4_set32(m, 20, 0)
+  r4_set32(m, 30, 0)
+  let lv = r4_get32(m, 24)
+  let nl = vec_len(lv)
+  let dim = r4_get32(m, 8)
+  let mut l = 0
+  while l < nl {
+    let ly = vec_get(lv, l)
+    let ds = r4_get32(ly, 14)
+    if ds > 0 {
+      let mut i = 0
+      while i < dim * dim { r4_set32(ds, i, 0); i = i + 1 }
+    }
+    l = l + 1
+  }
+  return 0
+}
+
+// Save DeltaNet recurrent state snapshot at current position for exact rollback
+//@needs heap
+export fn model_kv_snapshot(m: Int) -> Int {
+  r4_set32(m, 30, r4_get32(m, 20))
+  let lv = r4_get32(m, 24)
+  let nl = vec_len(lv)
+  let dim = r4_get32(m, 8)
+  let mut l = 0
+  while l < nl {
+    let ly = vec_get(lv, l)
+    let ds = r4_get32(ly, 14)
+    let sn = r4_get32(ly, 15)
+    if ds > 0 && sn > 0 {
+      r4_copy(sn, 0, ds, 0, dim * dim * 4)
+    }
+    l = l + 1
+  }
+  return 0
+}
+
+// Roll back KV cache length (and DeltaNet state if matching snapshot) to new_len
+//@needs heap
+export fn model_kv_rollback(m: Int, new_len: Int) -> Int {
+  let cur = r4_get32(m, 20)
+  let clamped = u_clamp(new_len, 0, cur)
+  r4_set32(m, 20, clamped)
+  if clamped == r4_get32(m, 30) {
+    let lv = r4_get32(m, 24)
+    let nl = vec_len(lv)
+    let dim = r4_get32(m, 8)
+    let mut l = 0
+    while l < nl {
+      let ly = vec_get(lv, l)
+      let ds = r4_get32(ly, 14)
+      let sn = r4_get32(ly, 15)
+      if ds > 0 && sn > 0 {
+        r4_copy(ds, 0, sn, 0, dim * dim * 4)
+      }
+      l = l + 1
+    }
+  }
+  return clamped
+}
+
+// Load a model from GGUF or Safetensors file/dir.
+// kv_quant: 0=none(f32), 1=aq8_0; sched_policy: SCHED_*
+//@needs heap
+export fn model_load(path: Int, ctx_limit: Int, kv_quant: Int, sched_policy: Int, vram_mb: Int, ram_mb: Int, nvme_mb: Int) -> Int {
+  let resolved = resolve_model_file(path)
+  if resolved <= 0 { return model_fail("model file not found") }
+  let is_st = s_ends_lit(resolved, ".safetensors")
+  let mut src_kind = 0
+  let mut src_obj = 0
+  let mut mh = 0
+  let mut arch = 0
+  let mut n_layers = 1
+  let mut dim = 32
+  let mut n_heads = 2
+  let mut n_kv = 2
+  let mut ffn_dim = 64
+  let mut vocab = 259
+  let mut ctx_len = 512
+  let mut n_exp = 0
+  let mut top_k = 0
+  let mut rope_base = aether_f32_from_i32(10000)
+  let mut rms_eps = aether_f32_from_micro(10) // 1e-5
+  let mut tok_h = 0
+
+  if is_st != 0 {
+    src_kind = 1
+    src_obj = st_open(resolved)
+    if st_is_ok(src_obj) == 0 {
+      r4_free(resolved)
+      let msg = s_clone(st_err_msg(src_obj))
+      st_close(src_obj)
+      return model_fail(msg)
+    }
+    mh = r4_get32(src_obj, 2)
+    arch = s_clone("llama")
+    // Read optional config.json beside model.safetensors
+    let dir = path_dirname(resolved)
+    let cfg_path = u_path_join_lit(dir, "config.json")
+    r4_free(dir)
+    if aether_file_exists(cfg_path) != 0 {
+      let ctxt = aether_file_read_max(cfg_path, 1048576)
+      if ctxt > 0 {
+        let dom = jr_parse(ctxt)
+        r4_free(ctxt)
+        if jr_is_err(dom) == 0 && jr_kind(dom) == JR_OBJ {
+          let mt = jr_as_str_ref(jr_obj_get_lit(dom, "model_type"))
+          if mt > 0 { r4_free(arch); arch = s_clone(mt) }
+          n_layers = jr_as_i32(jr_obj_get_lit(dom, "num_hidden_layers"), n_layers)
+          dim = jr_as_i32(jr_obj_get_lit(dom, "hidden_size"), dim)
+          n_heads = jr_as_i32(jr_obj_get_lit(dom, "num_attention_heads"), n_heads)
+          n_kv = jr_as_i32(jr_obj_get_lit(dom, "num_key_value_heads"), n_heads)
+          ffn_dim = jr_as_i32(jr_obj_get_lit(dom, "intermediate_size"), ffn_dim)
+          vocab = jr_as_i32(jr_obj_get_lit(dom, "vocab_size"), vocab)
+          ctx_len = jr_as_i32(jr_obj_get_lit(dom, "max_position_embeddings"), ctx_len)
+          n_exp = jr_as_i32(jr_obj_get_lit(dom, "num_local_experts"), 0)
+          top_k = jr_as_i32(jr_obj_get_lit(dom, "num_experts_per_tok"), 0)
+          rope_base = jr_as_f32_bits(jr_obj_get_lit(dom, "rope_theta"), rope_base)
+          rms_eps = jr_as_f32_bits(jr_obj_get_lit(dom, "rms_norm_eps"), rms_eps)
+        }
+        jr_free(dom)
+      }
+    }
+    r4_free(cfg_path)
+    // Infer dim/vocab from embedding tensor if config.json omitted
+    let emb_probe = tr_lookup_either(1, src_obj, s_clone("token_embd.weight"), s_clone("model.embed_tokens.weight"))
+    if emb_probe > 0 {
+      vocab = r4_get32(emb_probe, 3)
+      dim = r4_get32(emb_probe, 4)
+      r4_free(emb_probe)
+    }
+    tok_h = tok_new_byte_fallback()
+  } else {
+    src_kind = 0
+    src_obj = gguf_open(resolved)
+    if gguf_is_ok(src_obj) == 0 {
+      r4_free(resolved)
+      let msg = s_clone(gguf_err_msg(src_obj))
+      gguf_close(src_obj)
+      return model_fail(msg)
+    }
+    mh = r4_get32(src_obj, 2)
+    let a = gguf_meta_str_lit(src_obj, "general.architecture")
+    arch = if a > 0 { s_clone(a) } else { s_clone("llama") }
+    let pfx_nl = s_cat_free_both(s_clone(arch), s_clone(".block_count"))
+    let pfx_dim = s_cat_free_both(s_clone(arch), s_clone(".embedding_length"))
+    let pfx_nh = s_cat_free_both(s_clone(arch), s_clone(".attention.head_count"))
+    let pfx_nkv = s_cat_free_both(s_clone(arch), s_clone(".attention.head_count_kv"))
+    let pfx_ffn = s_cat_free_both(s_clone(arch), s_clone(".feed_forward_length"))
+    let pfx_ctx = s_cat_free_both(s_clone(arch), s_clone(".context_length"))
+    let pfx_exp = s_cat_free_both(s_clone(arch), s_clone(".expert_count"))
+    let pfx_topk = s_cat_free_both(s_clone(arch), s_clone(".expert_used_count"))
+    let pfx_rope = s_cat_free_both(s_clone(arch), s_clone(".rope.freq_base"))
+    let pfx_eps = s_cat_free_both(s_clone(arch), s_clone(".attention.layer_norm_rms_epsilon"))
+
+    let i_nl = gguf_find_meta_idx(src_obj, pfx_nl)
+    if i_nl >= 0 { n_layers = vec_get(r4_get32(src_obj, 11), i_nl) }
+    else { n_layers = gguf_meta_i32_lit(src_obj, "llama.block_count", 1) }
+
+    let i_dim = gguf_find_meta_idx(src_obj, pfx_dim)
+    if i_dim >= 0 { dim = vec_get(r4_get32(src_obj, 11), i_dim) }
+    else { dim = gguf_meta_i32_lit(src_obj, "llama.embedding_length", 32) }
+
+    let i_nh = gguf_find_meta_idx(src_obj, pfx_nh)
+    if i_nh >= 0 { n_heads = vec_get(r4_get32(src_obj, 11), i_nh) }
+    else { n_heads = gguf_meta_i32_lit(src_obj, "llama.attention.head_count", 2) }
+
+    let i_nkv = gguf_find_meta_idx(src_obj, pfx_nkv)
+    if i_nkv >= 0 { n_kv = vec_get(r4_get32(src_obj, 11), i_nkv) }
+    else { n_kv = gguf_meta_i32_lit(src_obj, "llama.attention.head_count_kv", n_heads) }
+
+    let i_ffn = gguf_find_meta_idx(src_obj, pfx_ffn)
+    if i_ffn >= 0 { ffn_dim = vec_get(r4_get32(src_obj, 11), i_ffn) }
+    else { ffn_dim = gguf_meta_i32_lit(src_obj, "llama.feed_forward_length", dim * 2) }
+
+    let i_ctx = gguf_find_meta_idx(src_obj, pfx_ctx)
+    if i_ctx >= 0 { ctx_len = vec_get(r4_get32(src_obj, 11), i_ctx) }
+    else { ctx_len = gguf_meta_i32_lit(src_obj, "llama.context_length", 512) }
+
+    let i_exp = gguf_find_meta_idx(src_obj, pfx_exp)
+    if i_exp >= 0 { n_exp = vec_get(r4_get32(src_obj, 11), i_exp) }
+    let i_topk = gguf_find_meta_idx(src_obj, pfx_topk)
+    if i_topk >= 0 { top_k = vec_get(r4_get32(src_obj, 11), i_topk) }
+
+    let i_rope = gguf_find_meta_idx(src_obj, pfx_rope)
+    if i_rope >= 0 { rope_base = vec_get(r4_get32(src_obj, 12), i_rope) }
+    let i_eps = gguf_find_meta_idx(src_obj, pfx_eps)
+    if i_eps >= 0 { rms_eps = vec_get(r4_get32(src_obj, 12), i_eps) }
+
+    r4_free(pfx_nl); r4_free(pfx_dim); r4_free(pfx_nh); r4_free(pfx_nkv)
+    r4_free(pfx_ffn); r4_free(pfx_ctx); r4_free(pfx_exp); r4_free(pfx_topk)
+    r4_free(pfx_rope); r4_free(pfx_eps)
+
+    let emb_probe = tr_lookup_lit(0, src_obj, "token_embd.weight")
+    if emb_probe > 0 {
+      vocab = r4_get32(emb_probe, 3)
+      dim = r4_get32(emb_probe, 4)
+      r4_free(emb_probe)
+    }
+    tok_h = tok_from_gguf(src_obj)
+  }
+  r4_free(resolved)
+
+  if ctx_limit > 0 && ctx_limit < ctx_len { ctx_len = ctx_limit }
+  ctx_len = u_clamp(ctx_len, 16, 4096)
+  if n_heads <= 0 { n_heads = 1 }
+  if n_kv <= 0 || (n_heads % n_kv) != 0 { n_kv = n_heads }
+  let head_dim = dim / n_heads
+  if head_dim <= 0 {
+    tok_free(tok_h); r4_free(arch)
+    if src_kind == 0 { gguf_close(src_obj) } else { st_close(src_obj) }
+    return model_fail("invalid model head_dim")
+  }
+  let mut eff_kv_q = kv_quant
+  let kv_dim = n_kv * head_dim
+  if eff_kv_q == 1 && (kv_dim % 32) != 0 { eff_kv_q = 0 }
+
+  let embd_tr = tr_lookup_either(src_kind, src_obj, s_clone("token_embd.weight"), s_clone("model.embed_tokens.weight"))
+  if embd_tr <= 0 {
+    tok_free(tok_h); r4_free(arch)
+    if src_kind == 0 { gguf_close(src_obj) } else { st_close(src_obj) }
+    return model_fail("model missing token_embd.weight / model.embed_tokens.weight")
+  }
+  let on_tr = tr_lookup_either(src_kind, src_obj, s_clone("output_norm.weight"), s_clone("model.norm.weight"))
+  let out_norm_f32 = tr_load_norm_f32(mh, on_tr, dim)
+  tr_free_ref(on_tr)
+  let lm_head_tr = tr_lookup_either(src_kind, src_obj, s_clone("output.weight"), s_clone("lm_head.weight"))
+
+  let layers_v = vec_with_cap(if n_layers < 4 { 4 } else { n_layers })
+  let k_cache_v = vec_with_cap(if n_layers < 4 { 4 } else { n_layers })
+  let v_cache_v = vec_with_cap(if n_layers < 4 { 4 } else { n_layers })
+  let kv_row_bytes = if eff_kv_q == 1 { aether_quant_row_bytes(AE_FMT_AQ8_0, kv_dim) } else { kv_dim * 4 }
+  let mut max_ffn = ffn_dim
+
+  let mut l = 0
+  while l < n_layers {
+    let ly = r4_alloc(64)
+    let mut z = 0
+    while z < 16 { r4_set32(ly, z, 0); z = z + 1 }
+
+    let an_tr = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".attn_norm.weight"), tr_layer_name("model.layers.", l, ".input_layernorm.weight"))
+    let fn_tr = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".ffn_norm.weight"), tr_layer_name("model.layers.", l, ".post_attention_layernorm.weight"))
+    r4_set32(ly, 0, tr_load_norm_f32(mh, an_tr, dim))
+    r4_set32(ly, 1, tr_load_norm_f32(mh, fn_tr, dim))
+    tr_free_ref(an_tr); tr_free_ref(fn_tr)
+
+    let wq = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".attn_q.weight"), tr_layer_name("model.layers.", l, ".self_attn.q_proj.weight"))
+    let wk = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".attn_k.weight"), tr_layer_name("model.layers.", l, ".self_attn.k_proj.weight"))
+    let wv = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".attn_v.weight"), tr_layer_name("model.layers.", l, ".self_attn.v_proj.weight"))
+    let wo = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".attn_output.weight"), tr_layer_name("model.layers.", l, ".self_attn.o_proj.weight"))
+    r4_set32(ly, 2, wq); r4_set32(ly, 3, wk); r4_set32(ly, 4, wv); r4_set32(ly, 5, wo)
+
+    let wg = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".ffn_gate.weight"), tr_layer_name("model.layers.", l, ".mlp.gate_proj.weight"))
+    let wu = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".ffn_up.weight"), tr_layer_name("model.layers.", l, ".mlp.up_proj.weight"))
+    let wd = tr_lookup_either(src_kind, src_obj, tr_layer_name("blk.", l, ".ffn_down.weight"), tr_layer_name("model.layers.", l, ".mlp.down_proj.weight"))
+    if wg > 0 && r4_get32(wg, 3) > max_ffn { max_ffn = r4_get32(wg, 3) }
+    r4_set32(ly, 6, wg); r4_set32(ly, 7, wu); r4_set32(ly, 8, wd)
+
+    let dn = tr_lookup_name(src_kind, src_obj, tr_layer_name("blk.", l, ".deltanet_qkv.weight"))
+    if dn > 0 {
+      r4_set32(ly, 13, dn)
+      let st_buf = r4_alloc(dim * dim * 4)
+      let sn_buf = r4_alloc(dim * dim * 4)
+      let mut zi = 0
+      while zi < dim * dim { r4_set32(st_buf, zi, 0); r4_set32(sn_buf, zi, 0); zi = zi + 1 }
+      r4_set32(ly, 14, st_buf)
+      r4_set32(ly, 15, sn_buf)
+    }
+
+    let router = tr_lookup_name(src_kind, src_obj, tr_layer_name("blk.", l, ".ffn_gate_inp.weight"))
+    if router > 0 && n_exp > 0 {
+      r4_set32(ly, 9, router)
+      let eg = vec_with_cap(n_exp)
+      let eu = vec_with_cap(n_exp)
+      let ed = vec_with_cap(n_exp)
+      let mut e = 0
+      while e < n_exp {
+        let eg_t = tr_lookup_name(src_kind, src_obj, tr_expert_name(l, ".ffn_gate.", e, ".weight"))
+        let eu_t = tr_lookup_name(src_kind, src_obj, tr_expert_name(l, ".ffn_up.", e, ".weight"))
+        let ed_t = tr_lookup_name(src_kind, src_obj, tr_expert_name(l, ".ffn_down.", e, ".weight"))
+        if eg_t > 0 && r4_get32(eg_t, 3) > max_ffn { max_ffn = r4_get32(eg_t, 3) }
+        vec_push(eg, eg_t)
+        vec_push(eu, eu_t)
+        vec_push(ed, ed_t)
+        e = e + 1
+      }
+      r4_set32(ly, 10, eg); r4_set32(ly, 11, eu); r4_set32(ly, 12, ed)
+    } else if router > 0 {
+      r4_free(router)
+    }
+
+    vec_push(layers_v, ly)
+    vec_push(k_cache_v, r4_alloc(ctx_len * kv_row_bytes))
+    vec_push(v_cache_v, r4_alloc(ctx_len * kv_row_bytes))
+    l = l + 1
+  }
+
+  let eff_exp = if n_exp > 0 { n_exp } else { 1 }
+  let eff_vram_slots = if n_exp > 0 { u_max(1, n_exp / 2) } else { 1 }
+  let sched_h = sched_new(sched_policy, eff_exp, eff_vram_slots, eff_exp)
+
+  let vb = if vram_mb > 0 { vram_mb } else { 512 }
+  let rb = if ram_mb > 0 { ram_mb } else { 2048 }
+  let nb = if nvme_mb > 0 { nvme_mb } else { 8192 }
+  let tier_tbl_h = tier_table_new(vb * 1024, rb * 1024, nb * 1024)
+  // Register layers as resident pages in the 3-tier table
+  let mut pl = 0
+  while pl < n_layers {
+    tier_access(tier_tbl_h, 1000 + pl, 64, 1)
+    pl = pl + 1
+  }
+
+  let scr = vec_with_cap(12)
+  vec_push(scr, r4_alloc(dim * 4))        // [0] x
+  vec_push(scr, r4_alloc(dim * 4))        // [1] xb
+  vec_push(scr, r4_alloc(dim * 4))        // [2] xb2
+  vec_push(scr, r4_alloc(dim * 4))        // [3] q
+  vec_push(scr, r4_alloc(kv_dim * 4))     // [4] k
+  vec_push(scr, r4_alloc(kv_dim * 4))     // [5] v
+  vec_push(scr, r4_alloc(max_ffn * 4))    // [6] hb
+  vec_push(scr, r4_alloc(max_ffn * 4))    // [7] hb2
+  vec_push(scr, r4_alloc(vocab * 4))      // [8] logits
+  vec_push(scr, r4_alloc(eff_exp * 4))    // [9] router_logits
+  vec_push(scr, r4_alloc(dim * 4))        // [10] attn_out / moe_acc
+  vec_push(scr, r4_alloc(dim * 3 * 4))    // [11] deltanet qkv
+
+  let m = r4_alloc(160)
+  r4_set32(m, 0, 1)
+  r4_set32(m, 1, 0)
+  r4_set32(m, 2, src_kind)
+  r4_set32(m, 3, src_obj)
+  r4_set32(m, 4, mh)
+  r4_set32(m, 5, tok_h)
+  r4_set32(m, 6, arch)
+  r4_set32(m, 7, n_layers)
+  r4_set32(m, 8, dim)
+  r4_set32(m, 9, n_heads)
+  r4_set32(m, 10, n_kv)
+  r4_set32(m, 11, head_dim)
+  r4_set32(m, 12, ffn_dim)
+  r4_set32(m, 13, vocab)
+  r4_set32(m, 14, ctx_len)
+  r4_set32(m, 15, n_exp)
+  r4_set32(m, 16, if top_k > 0 { top_k } else if n_exp > 0 { 2 } else { 0 })
+  r4_set32(m, 17, rope_base)
+  r4_set32(m, 18, rms_eps)
+  r4_set32(m, 19, eff_kv_q)
+  r4_set32(m, 20, 0)
+  r4_set32(m, 21, embd_tr)
+  r4_set32(m, 22, out_norm_f32)
+  r4_set32(m, 23, lm_head_tr)
+  r4_set32(m, 24, layers_v)
+  r4_set32(m, 25, k_cache_v)
+  r4_set32(m, 26, v_cache_v)
+  r4_set32(m, 27, sched_h)
+  r4_set32(m, 28, tier_tbl_h)
+  r4_set32(m, 29, scr)
+  r4_set32(m, 30, 0)
+  r4_set32(m, 31, kv_row_bytes)
+  r4_set32(m, 32, 0) // lora_h (borrowed)
+  r4_set32(m, 33, 0) // cuda_h (borrowed)
+  r4_set32(m, 34, aether_get_threads())
+  r4_set32(m, 35, DEV_AUTO)
+  r4_set32(m, 36, 0)
+  r4_set32(m, 37, 0)
+  r4_set32(m, 38, 0)
+  r4_set32(m, 39, 0)
+  return m
+}
+
+//@needs heap
+export fn model_set_lora(m: Int, la: Int) -> Int {
+  if m <= 0 { return 0 }
+  r4_set32(m, 32, la)
+  return la
+}
+
+//@needs heap
+export fn model_get_lora(m: Int) -> Int {
+  if m <= 0 { return 0 }
+  return r4_get32(m, 32)
+}
+
+//@needs heap
+export fn model_fill_lora_cfg(m: Int, cfg_h: Int) -> Int {
+  if m <= 0 || cfg_h <= 0 { return 0 }
+  let hd = r4_get32(m, 11)
+  r4_set32(cfg_h, 0, r4_get32(m, 7))                 // n_layers
+  r4_set32(cfg_h, 1, r4_get32(m, 8))                 // dim
+  r4_set32(cfg_h, 2, r4_get32(m, 12))                // ffn_dim
+  r4_set32(cfg_h, 3, r4_get32(m, 9) * hd)            // q_dim
+  r4_set32(cfg_h, 4, r4_get32(m, 10) * hd)           // kv_dim
+  r4_set32(cfg_h, 5, r4_get32(m, 13))                // vocab
+  return 1
+}
+
+//@needs heap
+export fn model_set_cuda(m: Int, cr: Int) -> Int {
+  if m <= 0 { return 0 }
+  r4_set32(m, 33, cr)
+  if cr > 0 { r4_set32(m, 35, r4_get32(cr, 0)) }
+  return cr
+}
+
+//@needs heap
+export fn model_set_threads(m: Int, n: Int) -> Int {
+  let eff = aether_set_threads(n)
+  if m > 0 { r4_set32(m, 34, eff) }
+  return eff
+}
+
+//@needs heap
+fn model_matvec_tr(mh: Int, tr: Int, x_h: Int, out_h: Int) -> Int {
+  if tr <= 0 { return -1 }
+  return aether_matvec_mmap(
+    r4_get32(tr, 0), mh, r4_get32(tr, 1), r4_get32(tr, 2),
+    r4_get32(tr, 3), r4_get32(tr, 4), x_h, out_h
+  )
+}
+
+//@needs heap
+fn model_gemm_tr(mh: Int, tr: Int, x_batch_h: Int, out_h: Int) -> Int {
+  if tr <= 0 { return -1 }
+  return aether_gemm_mmap(
+    r4_get32(tr, 0), mh, r4_get32(tr, 1), r4_get32(tr, 2),
+    r4_get32(tr, 3), r4_get32(tr, 4), x_batch_h, out_h
+  )
+}
+
+// Run one forward step for token_id at current KV cache position pos.
+// Writes logits into model's scratch[8] and returns that handle.
+//@needs heap
+export fn model_forward_step(m: Int, token_id: Int) -> Int {
+  let mh = r4_get32(m, 4)
+  let nl = r4_get32(m, 7)
+  let dim = r4_get32(m, 8)
+  let n_heads = r4_get32(m, 9)
+  let n_kv = r4_get32(m, 10)
+  let head_dim = r4_get32(m, 11)
+  let kv_dim = n_kv * head_dim
+  let vocab = r4_get32(m, 13)
+  let ctx_len = r4_get32(m, 14)
+  let n_exp = r4_get32(m, 15)
+  let top_k = r4_get32(m, 16)
+  let rope_base = r4_get32(m, 17)
+  let rms_eps = r4_get32(m, 18)
+  let kv_quant = r4_get32(m, 19)
+  let pos = r4_get32(m, 20)
+  let kv_rb = r4_get32(m, 31)
+  let lora = r4_get32(m, 32)
+  let scr = r4_get32(m, 29)
+  let x = vec_get(scr, 0)
+  let xb = vec_get(scr, 1)
+  let xb2 = vec_get(scr, 2)
+  let q = vec_get(scr, 3)
+  let k = vec_get(scr, 4)
+  let v = vec_get(scr, 5)
+  let hb = vec_get(scr, 6)
+  let hb2 = vec_get(scr, 7)
+  let logits = vec_get(scr, 8)
+  let rlogits = vec_get(scr, 9)
+  let acc = vec_get(scr, 10)
+  let dnqkv = vec_get(scr, 11)
+
+  let tid = u_clamp(token_id, 0, vocab - 1)
+  let emb_tr = r4_get32(m, 21)
+  aether_embed_lookup_mmap(r4_get32(emb_tr, 0), mh, r4_get32(emb_tr, 1), r4_get32(emb_tr, 2), tid, dim, x)
+
+  let eff_pos = if pos >= ctx_len { ctx_len - 1 } else { pos }
+  let seq_len = eff_pos + 1
+  let nh_nkv = (n_heads << 16) | n_kv
+  let attn_scale = aether_f32_div(aether_f32_from_i32(1), aether_f32_sqrt(aether_f32_from_i32(head_dim)))
+  let decay = aether_f32_from_milli(900)
+  let lr = aether_f32_from_milli(100)
+
+  let lv = r4_get32(m, 24)
+  let kcv = r4_get32(m, 25)
+  let vcv = r4_get32(m, 26)
+  let sched = r4_get32(m, 27)
+  let ttbl = r4_get32(m, 28)
+
+  let mut l = 0
+  while l < nl {
+    let ly = vec_get(lv, l)
+    tier_access(ttbl, 1000 + l, 64, 1)
+    tier_kv_bind(ttbl, l, eff_pos / 16, 2000 + l * 64 + (eff_pos / 16))
+
+    aether_rmsnorm(x, r4_get32(ly, 0), dim, rms_eps, xb)
+
+    let dn_tr = r4_get32(ly, 13)
+    if dn_tr > 0 {
+      // Hybrid GatedDeltaNet recurrent layer
+      model_matvec_tr(mh, dn_tr, xb, dnqkv)
+      if lora > 0 { lora_apply(lora, xb, dnqkv, l, LORA_QKV) }
+      aether_gated_deltanet_step(dnqkv, r4_get32(ly, 14), dim, decay, lr, xb2)
+      aether_vec_add_inplace(x, xb2, dim)
+    } else {
+      let wq = r4_get32(ly, 2)
+      let wk = r4_get32(ly, 3)
+      let wv = r4_get32(ly, 4)
+      let wo = r4_get32(ly, 5)
+      if wq > 0 && wk > 0 && wv > 0 && wo > 0 {
+        model_matvec_tr(mh, wq, xb, q)
+        if lora > 0 { lora_apply(lora, xb, q, l, LORA_Q) }
+        model_matvec_tr(mh, wk, xb, k)
+        if lora > 0 { lora_apply(lora, xb, k, l, LORA_K) }
+        model_matvec_tr(mh, wv, xb, v)
+        if lora > 0 { lora_apply(lora, xb, v, l, LORA_V) }
+        aether_rope(q, n_heads, head_dim, eff_pos, rope_base)
+        aether_rope(k, n_kv, head_dim, eff_pos, rope_base)
+
+        let kc = vec_get(kcv, l)
+        let vc = vec_get(vcv, l)
+        if kv_quant == 1 {
+          aether_quantize_row(AE_FMT_AQ8_0, k, kc, eff_pos * kv_rb, kv_dim)
+          aether_quantize_row(AE_FMT_AQ8_0, v, vc, eff_pos * kv_rb, kv_dim)
+          aether_gqa_attn_q8_step(q, kc, vc, seq_len, nh_nkv, head_dim, attn_scale, acc)
+        } else {
+          r4_copy(kc, eff_pos * kv_rb, k, 0, kv_dim * 4)
+          r4_copy(vc, eff_pos * kv_rb, v, 0, kv_dim * 4)
+          aether_gqa_attn_step(q, kc, vc, seq_len, nh_nkv, head_dim, attn_scale, acc)
+        }
+        model_matvec_tr(mh, wo, acc, xb2)
+        if lora > 0 { lora_apply(lora, acc, xb2, l, LORA_O) }
+        aether_vec_add_inplace(x, xb2, dim)
+      }
+    }
+
+    // FFN or Top-K MoE block
+    aether_rmsnorm(x, r4_get32(ly, 1), dim, rms_eps, xb)
+    let router = r4_get32(ly, 9)
+    if router > 0 && n_exp > 0 && top_k > 0 {
+      model_matvec_tr(mh, router, xb, rlogits)
+      let kk = u_min(top_k, n_exp)
+      let idx_h = r4_alloc(kk * 4)
+      let val_h = r4_alloc(kk * 4)
+      aether_topk_indices(rlogits, n_exp, kk, idx_h, val_h)
+      aether_softmax_inplace(val_h, kk)
+      let mut zi = 0
+      while zi < dim { r4_set32(acc, zi, 0); zi = zi + 1 }
+      let eg_v = r4_get32(ly, 10)
+      let eu_v = r4_get32(ly, 11)
+      let ed_v = r4_get32(ly, 12)
+      let mut j = 0
+      while j < kk {
+        let eid = sched_access(sched, r4_get32(idx_h, j))
+        let wt = r4_get32(val_h, j)
+        let egt = vec_get(eg_v, eid)
+        let eut = vec_get(eu_v, eid)
+        let edt = vec_get(ed_v, eid)
+        if egt > 0 && eut > 0 && edt > 0 {
+          let inter = r4_get32(egt, 3)
+          model_matvec_tr(mh, egt, xb, hb)
+          model_matvec_tr(mh, eut, xb, hb2)
+          aether_silu_mul(hb, hb2, inter, hb)
+          model_matvec_tr(mh, edt, hb, xb2)
+          aether_vec_scale_inplace(xb2, dim, wt)
+          aether_vec_add_inplace(acc, xb2, dim)
+        }
+        j = j + 1
+      }
+      r4_free(idx_h)
+      r4_free(val_h)
+      aether_vec_add_inplace(x, acc, dim)
+    } else {
+      let wg = r4_get32(ly, 6)
+      let wu = r4_get32(ly, 7)
+      let wd = r4_get32(ly, 8)
+      if wg > 0 && wu > 0 && wd > 0 {
+        let inter = r4_get32(wg, 3)
+        model_matvec_tr(mh, wg, xb, hb)
+        if lora > 0 { lora_apply(lora, xb, hb, l, LORA_GATE) }
+        model_matvec_tr(mh, wu, xb, hb2)
+        if lora > 0 { lora_apply(lora, xb, hb2, l, LORA_UP) }
+        aether_silu_mul(hb, hb2, inter, hb)
+        model_matvec_tr(mh, wd, hb, xb2)
+        if lora > 0 { lora_apply(lora, hb, xb2, l, LORA_DOWN) }
+        aether_vec_add_inplace(x, xb2, dim)
+      }
+    }
+    l = l + 1
+  }
+
+  aether_rmsnorm(x, r4_get32(m, 22), dim, rms_eps, xb)
+  let lm_head = r4_get32(m, 23)
+  let head_tr = if lm_head > 0 { lm_head } else { emb_tr }
+  model_matvec_tr(mh, head_tr, xb, logits)
+  if lora > 0 { lora_apply(lora, xb, logits, -1, LORA_OUTPUT) }
+  if pos < ctx_len { r4_set32(m, 20, pos + 1) }
+  return logits
+}
+
+// Batched prefill via parallel row-tiled aether_gemm_mmap for dense Llama layers (n >= 2, F32 KV).
+//@needs heap
+fn model_is_dense_f32kv(m: Int) -> Int {
+  if r4_get32(m, 19) != 0 { return 0 }
+  if r4_get32(m, 15) > 0 { return 0 }
+  let lv = r4_get32(m, 24)
+  let nl = vec_len(lv)
+  let mut l = 0
+  while l < nl {
+    let ly = vec_get(lv, l)
+    if r4_get32(ly, 13) > 0 || r4_get32(ly, 9) > 0 { return 0 }
+    l = l + 1
+  }
+  return 1
+}
+
+//@needs heap
+export fn model_forward_tokens_batched(m: Int, tokens_v: Int) -> Int {
+  let n = vec_len(tokens_v)
+  let mh = r4_get32(m, 4)
+  let nl = r4_get32(m, 7)
+  let dim = r4_get32(m, 8)
+  let n_heads = r4_get32(m, 9)
+  let n_kv = r4_get32(m, 10)
+  let head_dim = r4_get32(m, 11)
+  let kv_dim = n_kv * head_dim
+  let vocab = r4_get32(m, 13)
+  let ctx_len = r4_get32(m, 14)
+  let rope_base = r4_get32(m, 17)
+  let rms_eps = r4_get32(m, 18)
+  let kv_rb = r4_get32(m, 31)
+  let lora = r4_get32(m, 32)
+  let scr = r4_get32(m, 29)
+  let logits = vec_get(scr, 8)
+  let emb_tr = r4_get32(m, 21)
+  let nh_nkv = (n_heads << 16) | n_kv
+  let attn_scale = aether_f32_div(aether_f32_from_i32(1), aether_f32_sqrt(aether_f32_from_i32(head_dim)))
+
+  let eff_n = u_min(n, ctx_len)
+  let xb_all = r4_alloc(eff_n * dim * 4)
+  let x_all = r4_alloc(eff_n * dim * 4)
+  let tmp_row = r4_alloc(dim * 4)
+  let mut t = 0
+  while t < eff_n {
+    let tid = u_clamp(vec_get(tokens_v, t), 0, vocab - 1)
+    aether_embed_lookup_mmap(r4_get32(emb_tr, 0), mh, r4_get32(emb_tr, 1), r4_get32(emb_tr, 2), tid, dim, tmp_row)
+    r4_copy(x_all, t * dim * 4, tmp_row, 0, dim * 4)
+    t = t + 1
+  }
+
+  let lv = r4_get32(m, 24)
+  let kcv = r4_get32(m, 25)
+  let vcv = r4_get32(m, 26)
+  let ttbl = r4_get32(m, 28)
+  let q_all = r4_alloc(eff_n * dim * 4)
+  let k_all = r4_alloc(eff_n * kv_dim * 4)
+  let v_all = r4_alloc(eff_n * kv_dim * 4)
+  let acc_all = r4_alloc(eff_n * dim * 4)
+  let xb2_all = r4_alloc(eff_n * dim * 4)
+  let q_one = r4_alloc(dim * 4)
+  let k_one = r4_alloc(kv_dim * 4)
+  let v_one = r4_alloc(kv_dim * 4)
+  let o_one = r4_alloc(dim * 4)
+  let ffn_cap = r4_len(vec_get(scr, 6)) / 4
+  let hb_all = r4_alloc(eff_n * ffn_cap * 4)
+  let hb2_all = r4_alloc(eff_n * ffn_cap * 4)
+  let hb_one = r4_alloc(ffn_cap * 4)
+  let hb2_one = r4_alloc(ffn_cap * 4)
+
+  let mut l = 0
+  while l < nl {
+    let ly = vec_get(lv, l)
+    tier_access(ttbl, 1000 + l, 64, 1)
+    let an = r4_get32(ly, 0)
+    let fn_w = r4_get32(ly, 1)
+    let mut ti = 0
+    while ti < eff_n {
+      r4_copy(tmp_row, 0, x_all, ti * dim * 4, dim * 4)
+      aether_rmsnorm(tmp_row, an, dim, rms_eps, o_one)
+      r4_copy(xb_all, ti * dim * 4, o_one, 0, dim * 4)
+      ti = ti + 1
+    }
+
+    let wq = r4_get32(ly, 2)
+    let wk = r4_get32(ly, 3)
+    let wv = r4_get32(ly, 4)
+    let wo = r4_get32(ly, 5)
+    if wq > 0 && wk > 0 && wv > 0 && wo > 0 {
+      model_gemm_tr(mh, wq, xb_all, q_all)
+      model_gemm_tr(mh, wk, xb_all, k_all)
+      model_gemm_tr(mh, wv, xb_all, v_all)
+      let kc = vec_get(kcv, l)
+      let vc = vec_get(vcv, l)
+      ti = 0
+      while ti < eff_n {
+        r4_copy(q_one, 0, q_all, ti * dim * 4, dim * 4)
+        r4_copy(k_one, 0, k_all, ti * kv_dim * 4, kv_dim * 4)
+        r4_copy(v_one, 0, v_all, ti * kv_dim * 4, kv_dim * 4)
+        if lora > 0 {
+          r4_copy(tmp_row, 0, xb_all, ti * dim * 4, dim * 4)
+          lora_apply(lora, tmp_row, q_one, l, LORA_Q)
+          lora_apply(lora, tmp_row, k_one, l, LORA_K)
+          lora_apply(lora, tmp_row, v_one, l, LORA_V)
+        }
+        aether_rope(q_one, n_heads, head_dim, ti, rope_base)
+        aether_rope(k_one, n_kv, head_dim, ti, rope_base)
+        r4_copy(kc, ti * kv_rb, k_one, 0, kv_dim * 4)
+        r4_copy(vc, ti * kv_rb, v_one, 0, kv_dim * 4)
+        aether_gqa_attn_step(q_one, kc, vc, ti + 1, nh_nkv, head_dim, attn_scale, o_one)
+        r4_copy(acc_all, ti * dim * 4, o_one, 0, dim * 4)
+        tier_kv_bind(ttbl, l, ti / 16, 2000 + l * 64 + (ti / 16))
+        ti = ti + 1
+      }
+      model_gemm_tr(mh, wo, acc_all, xb2_all)
+      ti = 0
+      while ti < eff_n {
+        r4_copy(tmp_row, 0, x_all, ti * dim * 4, dim * 4)
+        r4_copy(o_one, 0, xb2_all, ti * dim * 4, dim * 4)
+        if lora > 0 {
+          r4_copy(q_one, 0, acc_all, ti * dim * 4, dim * 4)
+          lora_apply(lora, q_one, o_one, l, LORA_O)
+        }
+        aether_vec_add_inplace(tmp_row, o_one, dim)
+        r4_copy(x_all, ti * dim * 4, tmp_row, 0, dim * 4)
+        ti = ti + 1
+      }
+    }
+
+    ti = 0
+    while ti < eff_n {
+      r4_copy(tmp_row, 0, x_all, ti * dim * 4, dim * 4)
+      aether_rmsnorm(tmp_row, fn_w, dim, rms_eps, o_one)
+      r4_copy(xb_all, ti * dim * 4, o_one, 0, dim * 4)
+      ti = ti + 1
+    }
+    let wg = r4_get32(ly, 6)
+    let wu = r4_get32(ly, 7)
+    let wd = r4_get32(ly, 8)
+    if wg > 0 && wu > 0 && wd > 0 {
+      let inter = r4_get32(wg, 3)
+      let hb_l = if inter == ffn_cap { hb_all } else { r4_alloc(eff_n * inter * 4) }
+      let hb2_l = if inter == ffn_cap { hb2_all } else { r4_alloc(eff_n * inter * 4) }
+      model_gemm_tr(mh, wg, xb_all, hb_l)
+      model_gemm_tr(mh, wu, xb_all, hb2_l)
+      ti = 0
+      while ti < eff_n {
+        r4_copy(hb_one, 0, hb_l, ti * inter * 4, inter * 4)
+        r4_copy(hb2_one, 0, hb2_l, ti * inter * 4, inter * 4)
+        if lora > 0 {
+          r4_copy(tmp_row, 0, xb_all, ti * dim * 4, dim * 4)
+          lora_apply(lora, tmp_row, hb_one, l, LORA_GATE)
+          lora_apply(lora, tmp_row, hb2_one, l, LORA_UP)
+        }
+        aether_silu_mul(hb_one, hb2_one, inter, hb_one)
+        r4_copy(hb_l, ti * inter * 4, hb_one, 0, inter * 4)
+        ti = ti + 1
+      }
+      model_gemm_tr(mh, wd, hb_l, xb2_all)
+      ti = 0
+      while ti < eff_n {
+        r4_copy(tmp_row, 0, x_all, ti * dim * 4, dim * 4)
+        r4_copy(o_one, 0, xb2_all, ti * dim * 4, dim * 4)
+        if lora > 0 {
+          r4_copy(hb_one, 0, hb_l, ti * inter * 4, inter * 4)
+          lora_apply(lora, hb_one, o_one, l, LORA_DOWN)
+        }
+        aether_vec_add_inplace(tmp_row, o_one, dim)
+        r4_copy(x_all, ti * dim * 4, tmp_row, 0, dim * 4)
+        ti = ti + 1
+      }
+      if hb_l != hb_all { r4_free(hb_l) }
+      if hb2_l != hb2_all { r4_free(hb2_l) }
+    }
+    l = l + 1
+  }
+
+  // Final RMSNorm + lm_head on the last token
+  r4_copy(tmp_row, 0, x_all, (eff_n - 1) * dim * 4, dim * 4)
+  aether_rmsnorm(tmp_row, r4_get32(m, 22), dim, rms_eps, o_one)
+  let lm_head = r4_get32(m, 23)
+  let head_tr = if lm_head > 0 { lm_head } else { emb_tr }
+  model_matvec_tr(mh, head_tr, o_one, logits)
+  if lora > 0 { lora_apply(lora, o_one, logits, -1, LORA_OUTPUT) }
+  r4_set32(m, 20, eff_n)
+
+  r4_free(xb_all); r4_free(x_all); r4_free(tmp_row)
+  r4_free(q_all); r4_free(k_all); r4_free(v_all); r4_free(acc_all); r4_free(xb2_all)
+  r4_free(q_one); r4_free(k_one); r4_free(v_one); r4_free(o_one)
+  r4_free(hb_all); r4_free(hb2_all); r4_free(hb_one); r4_free(hb2_one)
+  return logits
+}
+
+//@needs heap
+export fn model_forward_tokens(m: Int, tokens_v: Int) -> Int {
+  model_kv_reset(m)
+  let ttbl = r4_get32(m, 28)
+  let ph = tier_prefix_hash(tokens_v, vec_len(tokens_v))
+  let _hit = tier_prefix_lookup(ttbl, ph)
+  let n = vec_len(tokens_v)
+  let mut logits = vec_get(r4_get32(m, 29), 8)
+  if n >= 2 && model_is_dense_f32kv(m) != 0 {
+    logits = model_forward_tokens_batched(m, tokens_v)
+  } else {
+    let mut i = 0
+    while i < n {
+      logits = model_forward_step(m, vec_get(tokens_v, i))
+      i = i + 1
+    }
+  }
+  tier_prefix_store(ttbl, ph, 9000)
+  return logits
+}
+
+//@needs heap
+export fn model_forward_json(m: Int, tokens_v: Int, top_k: Int) -> Int {
+  let logits = model_forward_tokens(m, tokens_v)
+  let vocab = r4_get32(m, 13)
+  let kk = u_clamp(top_k, 1, vocab)
+  let idx_h = r4_alloc(kk * 4)
+  let val_h = r4_alloc(kk * 4)
+  aether_topk_indices(logits, vocab, kk, idx_h, val_h)
+  let b = buf_new()
+  bp_lit(b, "{\"ok\":true,\"architecture\":")
+  bp_json_escaped(b, r4_get32(m, 6))
+  bp_lit(b, ",\"layers\":")
+  buf_push_i32(b, r4_get32(m, 7))
+  bp_lit(b, ",\"dim\":")
+  buf_push_i32(b, r4_get32(m, 8))
+  bp_lit(b, ",\"vocab_size\":")
+  buf_push_i32(b, vocab)
+  bp_lit(b, ",\"kv_quant\":")
+  if r4_get32(m, 19) == 1 { bp_lit(b, "\"aq8_0\"") } else { bp_lit(b, "\"none\"") }
+  bp_lit(b, ",\"seq_len\":")
+  buf_push_i32(b, vec_len(tokens_v))
+  bp_lit(b, ",\"top_k\":[")
+  let tok_h = r4_get32(m, 5)
+  let mut i = 0
+  while i < kk {
+    if i > 0 { buf_push_byte(b, 44) }
+    let tid = r4_get32(idx_h, i)
+    bp_lit(b, "{\"token_id\":")
+    buf_push_i32(b, tid)
+    bp_lit(b, ",\"logit\":")
+    bp_f32(b, r4_get32(val_h, i), 5)
+    bp_lit(b, ",\"piece\":")
+    bp_json_escaped(b, tok_piece(tok_h, tid))
+    buf_push_byte(b, 125)
+    i = i + 1
+  }
+  bp_lit(b, "]}")
+  r4_free(idx_h)
+  r4_free(val_h)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
