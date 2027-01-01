@@ -1,0 +1,516 @@
+// Aether Stage-6c Core Module: Three-Tier Paged Memory Table (VRAM / Host RAM / NVMe)
+// Native 64-bit u64 budgets (no 32-bit 2 GiB cap), strict single-tier residency invariant,
+// live budget resizing, 64-bit FNV-1a prefix cache & 64-bit KV page mapping.
+// Pure Runelle 2.0 Stage-6c (zero Stage-4 runtime dependencies).
+module aether_memory_tiers
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+
+export enum MemoryTier {
+  TierNone,
+  TierVram,
+  TierRam,
+  TierNvme,
+}
+
+export enum TierRes {
+  Ok(i64),
+  Err(i64),
+}
+
+// 6-field hidden-sret telemetry snapshot exported across .rmi
+export struct TierSnapshot {
+  vram_used: u64,
+  ram_used: u64,
+  nvme_used: u64,
+  evictions: u64,
+  promotions: u64,
+  page_count: u64,
+}
+
+// Table header layout (16 x 8 bytes = 128 bytes):
+//   [0]=vram_budget, [1]=ram_budget, [2]=nvme_budget
+//   [3]=vram_used,   [4]=ram_used,   [5]=nvme_used
+//   [6]=tick,        [7]=evictions,  [8]=promotions
+//   [9]=prefix_hits, [10]=prefix_misses
+//   [11]=page_count, [12]=page_cap,  [13]=pages_h (Handle)
+//   [14]=prefix_h (Handle: fixed 256-slot open table, 2 words/slot: [hash, page_id])
+//   [15]=kv_h     (Handle: fixed 256-slot open table, 2 words/slot: [key, page_id])
+//
+// Each page entry in pages_h (6 x 8 bytes = 48 bytes):
+//   [0]=page_id, [1]=bytes, [2]=tier_code (0=VRAM, 1=RAM, 2=NVMe),
+//   [3]=last_tick, [4]=freq, [5]=pinned
+
+const HDR_VRAM_BUDGET: u64 = 0u64
+const HDR_RAM_BUDGET: u64 = 1u64
+const HDR_NVME_BUDGET: u64 = 2u64
+const HDR_VRAM_USED: u64 = 3u64
+const HDR_RAM_USED: u64 = 4u64
+const HDR_NVME_USED: u64 = 5u64
+const HDR_TICK: u64 = 6u64
+const HDR_EVICTIONS: u64 = 7u64
+const HDR_PROMOTIONS: u64 = 8u64
+const HDR_PREFIX_HITS: u64 = 9u64
+const HDR_PREFIX_MISSES: u64 = 10u64
+const HDR_PAGE_COUNT: u64 = 11u64
+const HDR_PAGE_CAP: u64 = 12u64
+const HDR_PAGES_H: u64 = 13u64
+const HDR_PREFIX_H: u64 = 14u64
+const HDR_KV_H: u64 = 15u64
+
+const TC_NONE: i64 = -1
+const TC_VRAM: i64 = 0
+const TC_RAM: i64 = 1
+const TC_NVME: i64 = 2
+
+const MAX_PAGES: u64 = 256u64
+const MAP_SLOTS: u64 = 256u64
+
+const TERR_CAPACITY_FULL: i64 = 201
+const TERR_INVALID_PAGE: i64 = 202
+
+export fn tier_to_code(t: MemoryTier) -> i64 {
+  return match t {
+    MemoryTier::TierNone => TC_NONE,
+    MemoryTier::TierVram => TC_VRAM,
+    MemoryTier::TierRam => TC_RAM,
+    MemoryTier::TierNvme => TC_NVME,
+  }
+}
+
+export fn tier_from_code(c: i64) -> MemoryTier {
+  return match c {
+    0i64 => MemoryTier::TierVram,
+    1i64 => MemoryTier::TierRam,
+    2i64 => MemoryTier::TierNvme,
+    _ => MemoryTier::TierNone,
+  }
+}
+
+fn hdr_get(t: Handle, idx: u64) -> i64 {
+  let mut v: i64 = 0i64
+  tether t as p, n {
+    v = ptr_get64(p, idx, n / 8u64)
+  }
+  return v
+}
+
+fn hdr_set(t: Handle, idx: u64, v: i64) -> i64 {
+  tether t as p, n {
+    ptr_set64(p, idx, n / 8u64, v)
+  }
+  return 0i64
+}
+
+export fn tier_table_new(vram_b: u64, ram_b: u64, nvme_b: u64) -> Handle {
+  let t: Handle = r6_alloc(16u64 * 8u64)
+  let pages_h: Handle = r6_alloc(MAX_PAGES * 6u64 * 8u64)
+  let prefix_h: Handle = r6_alloc(MAP_SLOTS * 2u64 * 8u64)
+  let kv_h: Handle = r6_alloc(MAP_SLOTS * 2u64 * 8u64)
+
+  // Initialize map slots with -1 sentinel for page_id
+  tether prefix_h as pp, np {
+    let lp: u64 = np / 8u64
+    let mut i: u64 = 0u64
+    while i < MAP_SLOTS {
+      ptr_set64(pp, i * 2u64, lp, 0i64)
+      ptr_set64(pp, i * 2u64 + 1u64, lp, -1i64)
+      i = i + 1u64
+    }
+  }
+  tether kv_h as pk, nk {
+    let lk: u64 = nk / 8u64
+    let mut i: u64 = 0u64
+    while i < MAP_SLOTS {
+      ptr_set64(pk, i * 2u64, lk, 0i64)
+      ptr_set64(pk, i * 2u64 + 1u64, lk, -1i64)
+      i = i + 1u64
+    }
+  }
+
+  tether t as p, n {
+    let l: u64 = n / 8u64
+    ptr_set64(p, HDR_VRAM_BUDGET, l, i64(vram_b))
+    ptr_set64(p, HDR_RAM_BUDGET, l, i64(ram_b))
+    ptr_set64(p, HDR_NVME_BUDGET, l, i64(nvme_b))
+    ptr_set64(p, HDR_VRAM_USED, l, 0i64)
+    ptr_set64(p, HDR_RAM_USED, l, 0i64)
+    ptr_set64(p, HDR_NVME_USED, l, 0i64)
+    ptr_set64(p, HDR_TICK, l, 1i64)
+    ptr_set64(p, HDR_EVICTIONS, l, 0i64)
+    ptr_set64(p, HDR_PROMOTIONS, l, 0i64)
+    ptr_set64(p, HDR_PREFIX_HITS, l, 0i64)
+    ptr_set64(p, HDR_PREFIX_MISSES, l, 0i64)
+    ptr_set64(p, HDR_PAGE_COUNT, l, 0i64)
+    ptr_set64(p, HDR_PAGE_CAP, l, i64(MAX_PAGES))
+    ptr_set64(p, HDR_PAGES_H, l, i64(u64(pages_h)))
+    ptr_set64(p, HDR_PREFIX_H, l, i64(u64(prefix_h)))
+    ptr_set64(p, HDR_KV_H, l, i64(u64(kv_h)))
+  }
+  return t
+}
+
+export fn tier_table_free(t: Handle) -> i64 {
+  let pages_h: Handle = Handle(u64(hdr_get(t, HDR_PAGES_H)))
+  let prefix_h: Handle = Handle(u64(hdr_get(t, HDR_PREFIX_H)))
+  let kv_h: Handle = Handle(u64(hdr_get(t, HDR_KV_H)))
+  r6_free(pages_h)
+  r6_free(prefix_h)
+  r6_free(kv_h)
+  r6_free(t)
+  return 0i64
+}
+
+fn tt_find_idx(t: Handle, page_id: i64) -> i64 {
+  let cnt: u64 = u64(hdr_get(t, HDR_PAGE_COUNT))
+  let pages_h: Handle = Handle(u64(hdr_get(t, HDR_PAGES_H)))
+  let mut found: i64 = -1i64
+  tether pages_h as p, n {
+    let l: u64 = n / 8u64
+    let mut i: u64 = 0u64
+    while i < cnt {
+      if ptr_get64(p, i * 6u64, l) == page_id {
+        found = i64(i)
+        break
+      }
+      i = i + 1u64
+    }
+  }
+  return found
+}
+
+fn tt_used_add(t: Handle, tier_code: i64, delta: i64) -> i64 {
+  if tier_code == TC_VRAM {
+    hdr_set(t, HDR_VRAM_USED, hdr_get(t, HDR_VRAM_USED) + delta)
+  } else if tier_code == TC_RAM {
+    hdr_set(t, HDR_RAM_USED, hdr_get(t, HDR_RAM_USED) + delta)
+  } else if tier_code == TC_NVME {
+    hdr_set(t, HDR_NVME_USED, hdr_get(t, HDR_NVME_USED) + delta)
+  }
+  return 0i64
+}
+
+fn tt_pick_victim_idx(t: Handle, tier_code: i64, exclude_id: i64) -> i64 {
+  let cnt: u64 = u64(hdr_get(t, HDR_PAGE_COUNT))
+  let pages_h: Handle = Handle(u64(hdr_get(t, HDR_PAGES_H)))
+  let mut best: i64 = -1i64
+  let mut best_tick: i64 = 9223372036854775807i64
+  tether pages_h as p, n {
+    let l: u64 = n / 8u64
+    let mut i: u64 = 0u64
+    while i < cnt {
+      let base: u64 = i * 6u64
+      let pid: i64 = ptr_get64(p, base, l)
+      let tr: i64 = ptr_get64(p, base + 2u64, l)
+      let pinned: i64 = ptr_get64(p, base + 5u64, l)
+      if tr == tier_code && pid != exclude_id && pinned == 0i64 {
+        let tk: i64 = ptr_get64(p, base + 3u64, l)
+        if tk < best_tick {
+          best_tick = tk
+          best = i64(i)
+        }
+      }
+      i = i + 1u64
+    }
+  }
+  return best
+}
+
+fn tt_demote_idx(t: Handle, idx: i64) -> i64 {
+  let pages_h: Handle = Handle(u64(hdr_get(t, HDR_PAGES_H)))
+  let base: u64 = u64(idx) * 6u64
+  let mut pid: i64 = 0i64
+  let mut bytes: i64 = 0i64
+  let mut cur: i64 = 0i64
+  tether pages_h as p, n {
+    let l: u64 = n / 8u64
+    pid = ptr_get64(p, base, l)
+    bytes = ptr_get64(p, base + 1u64, l)
+    cur = ptr_get64(p, base + 2u64, l)
+  }
+
+  if cur == TC_VRAM {
+    let ram_budget: u64 = u64(hdr_get(t, HDR_RAM_BUDGET))
+    while u64(hdr_get(t, HDR_RAM_USED)) + u64(bytes) > ram_budget {
+      let vic: i64 = tt_pick_victim_idx(t, TC_RAM, pid)
+      if vic < 0i64 { break }
+      let vbase: u64 = u64(vic) * 6u64
+      let mut vb: i64 = 0i64
+      tether pages_h as p, n {
+        let l: u64 = n / 8u64
+        vb = ptr_get64(p, vbase + 1u64, l)
+        ptr_set64(p, vbase + 2u64, l, TC_NVME)
+      }
+      tt_used_add(t, TC_RAM, -vb)
+      tt_used_add(t, TC_NVME, vb)
+      hdr_set(t, HDR_EVICTIONS, hdr_get(t, HDR_EVICTIONS) + 1i64)
+    }
+    let next_tier: i64 = if u64(hdr_get(t, HDR_RAM_USED)) + u64(bytes) <= ram_budget { TC_RAM } else { TC_NVME }
+    tt_used_add(t, TC_VRAM, -bytes)
+    tt_used_add(t, next_tier, bytes)
+    tether pages_h as p, n {
+      ptr_set64(p, base + 2u64, n / 8u64, next_tier)
+    }
+    hdr_set(t, HDR_EVICTIONS, hdr_get(t, HDR_EVICTIONS) + 1i64)
+    return 1i64
+  } else if cur == TC_RAM {
+    tt_used_add(t, TC_RAM, -bytes)
+    tt_used_add(t, TC_NVME, bytes)
+    tether pages_h as p, n {
+      ptr_set64(p, base + 2u64, n / 8u64, TC_NVME)
+    }
+    hdr_set(t, HDR_EVICTIONS, hdr_get(t, HDR_EVICTIONS) + 1i64)
+    return 1i64
+  }
+  return 0i64
+}
+
+fn tt_enforce_budgets(t: Handle, exclude_id: i64) -> i64 {
+  while u64(hdr_get(t, HDR_VRAM_USED)) > u64(hdr_get(t, HDR_VRAM_BUDGET)) {
+    let vic: i64 = tt_pick_victim_idx(t, TC_VRAM, exclude_id)
+    if vic < 0i64 { break }
+    tt_demote_idx(t, vic)
+  }
+  while u64(hdr_get(t, HDR_RAM_USED)) > u64(hdr_get(t, HDR_RAM_BUDGET)) {
+    let vic: i64 = tt_pick_victim_idx(t, TC_RAM, exclude_id)
+    if vic < 0i64 { break }
+    tt_demote_idx(t, vic)
+  }
+  return 0i64
+}
+
+export fn tier_get_residency(t: Handle, page_id: i64) -> MemoryTier {
+  let idx: i64 = tt_find_idx(t, page_id)
+  if idx < 0i64 { return MemoryTier::TierNone }
+  let pages_h: Handle = Handle(u64(hdr_get(t, HDR_PAGES_H)))
+  let mut code: i64 = TC_NONE
+  tether pages_h as p, n {
+    code = ptr_get64(p, u64(idx) * 6u64 + 2u64, n / 8u64)
+  }
+  return tier_from_code(code)
+}
+
+// Register or touch a page; returns previous tier code in TierRes::Ok(prev_code)
+export fn tier_access(t: Handle, page_id: i64, bytes: u64, promote_vram: i64) -> TierRes {
+  if page_id < 0i64 || bytes == 0u64 {
+    return TierRes::Err(TERR_INVALID_PAGE)
+  }
+  let tick: i64 = hdr_get(t, HDR_TICK) + 1i64
+  hdr_set(t, HDR_TICK, tick)
+  let pages_h: Handle = Handle(u64(hdr_get(t, HDR_PAGES_H)))
+  let mut idx: i64 = tt_find_idx(t, page_id)
+  let vram_budget: u64 = u64(hdr_get(t, HDR_VRAM_BUDGET))
+
+  if idx < 0i64 {
+    let cnt: u64 = u64(hdr_get(t, HDR_PAGE_COUNT))
+    let cap: u64 = u64(hdr_get(t, HDR_PAGE_CAP))
+    if cnt >= cap {
+      return TierRes::Err(TERR_CAPACITY_FULL)
+    }
+    idx = i64(cnt)
+    hdr_set(t, HDR_PAGE_COUNT, i64(cnt + 1u64))
+    tether pages_h as p, n {
+      let l: u64 = n / 8u64
+      let base: u64 = cnt * 6u64
+      ptr_set64(p, base, l, page_id)
+      ptr_set64(p, base + 1u64, l, i64(bytes))
+      ptr_set64(p, base + 2u64, l, TC_NVME)
+      ptr_set64(p, base + 3u64, l, tick)
+      ptr_set64(p, base + 4u64, l, 1i64)
+      ptr_set64(p, base + 5u64, l, 0i64)
+    }
+    tt_used_add(t, TC_NVME, i64(bytes))
+    if promote_vram != 0i64 && bytes <= vram_budget {
+      while u64(hdr_get(t, HDR_VRAM_USED)) + bytes > vram_budget {
+        let vic: i64 = tt_pick_victim_idx(t, TC_VRAM, page_id)
+        if vic < 0i64 { break }
+        tt_demote_idx(t, vic)
+      }
+      if u64(hdr_get(t, HDR_VRAM_USED)) + bytes <= vram_budget {
+        tt_used_add(t, TC_NVME, -i64(bytes))
+        tt_used_add(t, TC_VRAM, i64(bytes))
+        tether pages_h as p, n {
+          ptr_set64(p, cnt * 6u64 + 2u64, n / 8u64, TC_VRAM)
+        }
+        hdr_set(t, HDR_PROMOTIONS, hdr_get(t, HDR_PROMOTIONS) + 1i64)
+      }
+    }
+    return TierRes::Ok(TC_NONE)
+  }
+
+  let base: u64 = u64(idx) * 6u64
+  let mut prev_tier: i64 = TC_NONE
+  let mut cur_bytes: u64 = bytes
+  tether pages_h as p, n {
+    let l: u64 = n / 8u64
+    cur_bytes = u64(ptr_get64(p, base + 1u64, l))
+    prev_tier = ptr_get64(p, base + 2u64, l)
+    ptr_set64(p, base + 3u64, l, tick)
+    ptr_set64(p, base + 4u64, l, ptr_get64(p, base + 4u64, l) + 1i64)
+  }
+  if promote_vram != 0i64 && prev_tier != TC_VRAM && cur_bytes <= vram_budget {
+    while u64(hdr_get(t, HDR_VRAM_USED)) + cur_bytes > vram_budget {
+      let vic: i64 = tt_pick_victim_idx(t, TC_VRAM, page_id)
+      if vic < 0i64 { break }
+      tt_demote_idx(t, vic)
+    }
+    if u64(hdr_get(t, HDR_VRAM_USED)) + cur_bytes <= vram_budget {
+      tt_used_add(t, prev_tier, -i64(cur_bytes))
+      tt_used_add(t, TC_VRAM, i64(cur_bytes))
+      tether pages_h as p, n {
+        ptr_set64(p, base + 2u64, n / 8u64, TC_VRAM)
+      }
+      hdr_set(t, HDR_PROMOTIONS, hdr_get(t, HDR_PROMOTIONS) + 1i64)
+    }
+  }
+  return TierRes::Ok(prev_tier)
+}
+
+export fn tier_resize_budget(t: Handle, new_vram: u64, new_ram: u64, new_nvme: u64) -> TierRes {
+  hdr_set(t, HDR_VRAM_BUDGET, i64(new_vram))
+  hdr_set(t, HDR_RAM_BUDGET, i64(new_ram))
+  hdr_set(t, HDR_NVME_BUDGET, i64(new_nvme))
+  tt_enforce_budgets(t, -1i64)
+  return TierRes::Ok(0i64)
+}
+
+// Native 64-bit FNV-1a prefix hash over token IDs stored in a 64-bit Handle
+export fn tier_prefix_hash64(tokens_h: Handle, count: u64) -> u64 {
+  let mut h: u64 = 14695981039346656037u64
+  tether tokens_h as p, n {
+    let l: u64 = n / 8u64
+    let lim: u64 = if count < l { count } else { l }
+    let mut i: u64 = 0u64
+    while i < lim {
+      let tok: u64 = u64(ptr_get64(p, i, l))
+      h = (h ^ tok) * 1099511628211u64
+      i = i + 1u64
+    }
+  }
+  return if h == 0u64 { 1u64 } else { h }
+}
+
+fn map_put_u64(map_h: Handle, key: u64, val: i64) -> i64 {
+  let k: u64 = if key == 0u64 { 1u64 } else { key }
+  tether map_h as p, n {
+    let l: u64 = n / 8u64
+    let mut slot: u64 = k & (MAP_SLOTS - 1u64)
+    let mut step: u64 = 0u64
+    while step < MAP_SLOTS {
+      let cur_k: u64 = u64(ptr_get64(p, slot * 2u64, l))
+      if cur_k == 0u64 || cur_k == k {
+        ptr_set64(p, slot * 2u64, l, i64(k))
+        ptr_set64(p, slot * 2u64 + 1u64, l, val)
+        return 1i64
+      }
+      slot = (slot + 1u64) & (MAP_SLOTS - 1u64)
+      step = step + 1u64
+    }
+  }
+  return 0i64
+}
+
+fn map_get_u64(map_h: Handle, key: u64) -> i64 {
+  let k: u64 = if key == 0u64 { 1u64 } else { key }
+  tether map_h as p, n {
+    let l: u64 = n / 8u64
+    let mut slot: u64 = k & (MAP_SLOTS - 1u64)
+    let mut step: u64 = 0u64
+    while step < MAP_SLOTS {
+      let cur_k: u64 = u64(ptr_get64(p, slot * 2u64, l))
+      if cur_k == 0u64 { return -1i64 }
+      if cur_k == k { return ptr_get64(p, slot * 2u64 + 1u64, l) }
+      slot = (slot + 1u64) & (MAP_SLOTS - 1u64)
+      step = step + 1u64
+    }
+  }
+  return -1i64
+}
+
+export fn tier_prefix_store(t: Handle, hash_key: u64, kv_page_id: i64) -> i64 {
+  let prefix_h: Handle = Handle(u64(hdr_get(t, HDR_PREFIX_H)))
+  return map_put_u64(prefix_h, hash_key, kv_page_id)
+}
+
+export fn tier_prefix_lookup(t: Handle, hash_key: u64) -> i64 {
+  let prefix_h: Handle = Handle(u64(hdr_get(t, HDR_PREFIX_H)))
+  let val: i64 = map_get_u64(prefix_h, hash_key)
+  if val >= 0i64 {
+    hdr_set(t, HDR_PREFIX_HITS, hdr_get(t, HDR_PREFIX_HITS) + 1i64)
+  } else {
+    hdr_set(t, HDR_PREFIX_MISSES, hdr_get(t, HDR_PREFIX_MISSES) + 1i64)
+  }
+  return val
+}
+
+export fn tier_kv_bind(t: Handle, layer: u64, page_no: u64, page_id: i64) -> i64 {
+  let key: u64 = ((layer & 4294967295u64) << 32u64) | (page_no & 4294967295u64)
+  let kv_h: Handle = Handle(u64(hdr_get(t, HDR_KV_H)))
+  return map_put_u64(kv_h, key, page_id)
+}
+
+export fn tier_kv_lookup(t: Handle, layer: u64, page_no: u64) -> i64 {
+  let key: u64 = ((layer & 4294967295u64) << 32u64) | (page_no & 4294967295u64)
+  let kv_h: Handle = Handle(u64(hdr_get(t, HDR_KV_H)))
+  return map_get_u64(kv_h, key)
+}
+
+// Verify strict single-tier residency invariant & budget compliance
+export fn tier_verify_invariant(t: Handle) -> i64 {
+  let cnt: u64 = u64(hdr_get(t, HDR_PAGE_COUNT))
+  let pages_h: Handle = Handle(u64(hdr_get(t, HDR_PAGES_H)))
+  let mut u0: u64 = 0u64
+  let mut u1: u64 = 0u64
+  let mut u2: u64 = 0u64
+  let mut ok: i64 = 1i64
+
+  tether pages_h as p, n {
+    let l: u64 = n / 8u64
+    let mut i: u64 = 0u64
+    while i < cnt {
+      let base: u64 = i * 6u64
+      let pid: i64 = ptr_get64(p, base, l)
+      let b: u64 = u64(ptr_get64(p, base + 1u64, l))
+      let tr: i64 = ptr_get64(p, base + 2u64, l)
+      // Check uniqueness of page_id across all resident pages
+      let mut j: u64 = 0u64
+      while j < i {
+        if ptr_get64(p, j * 6u64, l) == pid { ok = 0i64 }
+        j = j + 1u64
+      }
+      if tr == TC_VRAM { u0 = u0 + b }
+      else if tr == TC_RAM { u1 = u1 + b }
+      else if tr == TC_NVME { u2 = u2 + b }
+      else { ok = 0i64 }
+      i = i + 1u64
+    }
+  }
+  if ok == 0i64 { return 0i64 }
+  if u0 != u64(hdr_get(t, HDR_VRAM_USED)) { return 0i64 }
+  if u1 != u64(hdr_get(t, HDR_RAM_USED)) { return 0i64 }
+  if u2 != u64(hdr_get(t, HDR_NVME_USED)) { return 0i64 }
+  if u0 > u64(hdr_get(t, HDR_VRAM_BUDGET)) { return 0i64 }
+  if u1 > u64(hdr_get(t, HDR_RAM_BUDGET)) { return 0i64 }
+  return 1i64
+}
+
+export fn tier_snapshot(t: Handle) -> TierSnapshot {
+  return TierSnapshot {
+    vram_used: u64(hdr_get(t, HDR_VRAM_USED)),
+    ram_used: u64(hdr_get(t, HDR_RAM_USED)),
+    nvme_used: u64(hdr_get(t, HDR_NVME_USED)),
+    evictions: u64(hdr_get(t, HDR_EVICTIONS)),
+    promotions: u64(hdr_get(t, HDR_PROMOTIONS)),
+    page_count: u64(hdr_get(t, HDR_PAGE_COUNT)),
+  }
+}
+
+export fn tier_prefix_hits(t: Handle) -> u64 {
+  return u64(hdr_get(t, HDR_PREFIX_HITS))
+}
+
+export fn tier_prefix_misses(t: Handle) -> u64 {
+  return u64(hdr_get(t, HDR_PREFIX_MISSES))
+}

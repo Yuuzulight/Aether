@@ -1,0 +1,609 @@
+// Aether Stage-6c Core Module: Quantization Formats, Native SIMD Tensor Kernels,
+// FWHT Incoherence Transform, LoRA Projection & Differential Error Metrics.
+// Pure Runelle 2.0 Stage-6c (zero Stage-4 runtime dependencies).
+module aether_quant
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_len(h: Handle) -> u64
+extern fn r6_get8(h: Handle, idx: u64) -> i64
+extern fn r6_set8(h: Handle, idx: u64, v: i64) -> i64
+extern fn r6_getf32(h: Handle, idx: u64) -> f32
+extern fn r6_setf32(h: Handle, idx: u64, v: f32) -> i64
+extern fn r6_getf64(h: Handle, idx: u64) -> f64
+extern fn r6_setf64(h: Handle, idx: u64, v: f64) -> i64
+
+// Aether quantization format registry (exhaustive match across all formats)
+export enum QuantFormat {
+  FmtF32,
+  FmtF16,
+  FmtBF16,
+  FmtAQ8_0,
+  FmtAQ4_0,
+  FmtAQ2_0,
+  FmtQ4_K,
+  FmtQ6_K,
+  FmtTrellis2,
+}
+
+// Result enum exported across .rmi boundary for '?' error propagation
+export enum QuantRes {
+  Ok(i64),
+  Err(i64),
+}
+
+// 4-field differential error summary (uses Stage-6c hidden-sret ABI across .rmi)
+export struct QuantStats {
+  max_abs: f64,
+  rmse: f64,
+  cosine_sim: f64,
+  count: i64,
+}
+
+// Error codes
+const QERR_INVALID_DIM: i64 = 101
+const QERR_UNALIGNED_COLS: i64 = 102
+const QERR_BUFFER_TOO_SMALL: i64 = 103
+const QERR_INVALID_RANK: i64 = 104
+
+fn abs_f64(x: f64) -> f64 {
+  return if x < 0.0 { -x } else { x }
+}
+
+fn round_i64(x: f64) -> i64 {
+  return if x >= 0.0 { i64_from_f64(x + 0.5) } else { i64_from_f64(x - 0.5) }
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  return v
+}
+
+fn u8_to_i8(b: i64) -> i64 {
+  return if b >= 128i64 { b - 256i64 } else { b }
+}
+
+// Block element count per quantization format
+export fn quant_block_size(fmt: QuantFormat) -> i64 {
+  return match fmt {
+    QuantFormat::FmtF32 => 1i64,
+    QuantFormat::FmtF16 => 1i64,
+    QuantFormat::FmtBF16 => 1i64,
+    QuantFormat::FmtAQ8_0 => 32i64,
+    QuantFormat::FmtAQ4_0 => 32i64,
+    QuantFormat::FmtAQ2_0 => 32i64,
+    QuantFormat::FmtQ4_K => 256i64,
+    QuantFormat::FmtQ6_K => 256i64,
+    QuantFormat::FmtTrellis2 => 32i64,
+  }
+}
+
+// Bytes per quantized block (matches Aether / GGML wire layouts)
+export fn quant_type_bytes(fmt: QuantFormat) -> i64 {
+  return match fmt {
+    QuantFormat::FmtF32 => 4i64,
+    QuantFormat::FmtF16 => 2i64,
+    QuantFormat::FmtBF16 => 2i64,
+    QuantFormat::FmtAQ8_0 => 34i64,
+    QuantFormat::FmtAQ4_0 => 18i64,
+    QuantFormat::FmtAQ2_0 => 12i64,
+    QuantFormat::FmtQ4_K => 144i64,
+    QuantFormat::FmtQ6_K => 210i64,
+    QuantFormat::FmtTrellis2 => 12i64,
+  }
+}
+
+// Checked row byte size for a quantized matrix with 'cols' elements per row
+export fn quant_row_bytes(fmt: QuantFormat, cols: i64) -> QuantRes {
+  if cols <= 0i64 {
+    return QuantRes::Err(QERR_INVALID_DIM)
+  }
+  let bs: i64 = quant_block_size(fmt)
+  if (cols % bs) != 0i64 {
+    return QuantRes::Err(QERR_UNALIGNED_COLS)
+  }
+  let tb: i64 = quant_type_bytes(fmt)
+  return QuantRes::Ok((cols / bs) * tb)
+}
+
+// Checked total matrix byte size using '?' propagation
+export fn quant_matrix_bytes(fmt: QuantFormat, rows: i64, cols: i64) -> QuantRes {
+  if rows <= 0i64 {
+    return QuantRes::Err(QERR_INVALID_DIM)
+  }
+  let rb: i64 = quant_row_bytes(fmt, cols)?
+  return QuantRes::Ok(rows * rb)
+}
+
+// Native 128-bit v4f32 SIMD dot product over two f32 Handle buffers (4 lanes/iter)
+export fn dot_f32_simd(a_h: Handle, b_h: Handle, n: u64) -> f64 {
+  let mut acc: v4f32 = v4f32_splat(0.0f32)
+  let mut i: u64 = 0u64
+  while i + 4u64 <= n {
+    let va: v4f32 = v4f32_make(
+      r6_getf32(a_h, i),
+      r6_getf32(a_h, i + 1u64),
+      r6_getf32(a_h, i + 2u64),
+      r6_getf32(a_h, i + 3u64)
+    )
+    let vb: v4f32 = v4f32_make(
+      r6_getf32(b_h, i),
+      r6_getf32(b_h, i + 1u64),
+      r6_getf32(b_h, i + 2u64),
+      r6_getf32(b_h, i + 3u64)
+    )
+    acc = acc + va * vb
+    i = i + 4u64
+  }
+  let mut total: f64 = f64_from_f32(v4f32_hsum(acc))
+  while i < n {
+    total = total + f64_from_f32(r6_getf32(a_h, i)) * f64_from_f32(r6_getf32(b_h, i))
+    i = i + 1u64
+  }
+  return total
+}
+
+// Zero-copy tethered v2f64 SIMD dot product over two f64 Handle buffers (2 lanes/iter)
+export fn dot_f64_simd(a_h: Handle, b_h: Handle, n: u64) -> f64 {
+  let mut total: f64 = 0.0
+  tether a_h as pa, na {
+    tether b_h as pb, nb {
+      let la: u64 = na / 8u64
+      let lb: u64 = nb / 8u64
+      geis n <= la
+      geis n <= lb
+      let mut acc: v2f64 = v2f64_splat(0.0)
+      let mut i: u64 = 0u64
+      while i + 2u64 <= n {
+        let va: v2f64 = v2f64_make(ptr_getf64(pa, i, la), ptr_getf64(pa, i + 1u64, la))
+        let vb: v2f64 = v2f64_make(ptr_getf64(pb, i, lb), ptr_getf64(pb, i + 1u64, lb))
+        acc = acc + va * vb
+        i = i + 2u64
+      }
+      total = v2f64_hsum(acc)
+      while i < n {
+        total = total + ptr_getf64(pa, i, la) * ptr_getf64(pb, i, lb)
+        i = i + 1u64
+      }
+    }
+  }
+  return total
+}
+
+// Llama-style RMSNorm using tethered zero-copy f64 views and v2f64 SIMD reduction
+export fn rmsnorm_f64_simd(out_h: Handle, x_h: Handle, w_h: Handle, n: u64, eps: f64) -> QuantRes {
+  if n == 0u64 {
+    return QuantRes::Err(QERR_INVALID_DIM)
+  }
+  if r6_len(out_h) < n * 8u64 || r6_len(x_h) < n * 8u64 || r6_len(w_h) < n * 8u64 {
+    return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+  }
+  let mut sum_sq: f64 = 0.0
+  tether x_h as px, nx {
+    let lx: u64 = nx / 8u64
+    let mut acc: v2f64 = v2f64_splat(0.0)
+    let mut i: u64 = 0u64
+    while i + 2u64 <= n {
+      let vx: v2f64 = v2f64_make(ptr_getf64(px, i, lx), ptr_getf64(px, i + 1u64, lx))
+      acc = acc + vx * vx
+      i = i + 2u64
+    }
+    sum_sq = v2f64_hsum(acc)
+    while i < n {
+      let v: f64 = ptr_getf64(px, i, lx)
+      sum_sq = sum_sq + v * v
+      i = i + 1u64
+    }
+  }
+  let mean_sq: f64 = sum_sq / f64_from_u64(n)
+  let inv_rms: f64 = 1.0 / sqrt(mean_sq + eps)
+  let vinv: v2f64 = v2f64_splat(inv_rms)
+  tether out_h as po, no {
+    tether x_h as px, nx {
+      tether w_h as pw, nw {
+        let lo: u64 = no / 8u64
+        let lx: u64 = nx / 8u64
+        let lw: u64 = nw / 8u64
+        let mut i: u64 = 0u64
+        while i + 2u64 <= n {
+          let vx: v2f64 = v2f64_make(ptr_getf64(px, i, lx), ptr_getf64(px, i + 1u64, lx))
+          let vw: v2f64 = v2f64_make(ptr_getf64(pw, i, lw), ptr_getf64(pw, i + 1u64, lw))
+          let vy: v2f64 = vx * vinv * vw
+          ptr_setf64(po, i, lo, v2f64_lo(vy))
+          ptr_setf64(po, i + 1u64, lo, v2f64_hi(vy))
+          i = i + 2u64
+        }
+        while i < n {
+          let y: f64 = ptr_getf64(px, i, lx) * inv_rms * ptr_getf64(pw, i, lw)
+          ptr_setf64(po, i, lo, y)
+          i = i + 1u64
+        }
+      }
+    }
+  }
+  return QuantRes::Ok(i64(n))
+}
+
+// ============================================================================
+// Native Stage-6c AQ8_0 (32 weights/block: 8-byte f64 scale + 32 signed i8 = 40 B)
+// ============================================================================
+
+export fn aq8_0_quantize_blocks(src_f64: Handle, dst_q8: Handle, n_blocks: u64) -> QuantRes {
+  if n_blocks == 0u64 { return QuantRes::Err(QERR_INVALID_DIM) }
+  if r6_len(src_f64) < n_blocks * 32u64 * 8u64 || r6_len(dst_q8) < n_blocks * 40u64 {
+    return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+  }
+  tether src_f64 as ps, ns {
+    tether dst_q8 as pd, nd {
+      let ls: u64 = ns / 8u64
+      let ld64: u64 = nd / 8u64
+      let mut blk: u64 = 0u64
+      while blk < n_blocks {
+        let sbase: u64 = blk * 32u64
+        let mut amax: f64 = 0.0
+        let mut j: u64 = 0u64
+        while j < 32u64 {
+          let a: f64 = abs_f64(ptr_getf64(ps, sbase + j, ls))
+          if a > amax { amax = a }
+          j = j + 1u64
+        }
+        let scale: f64 = if amax > 0.0 { amax / 127.0 } else { 0.0 }
+        let inv_scale: f64 = if scale > 0.0 { 1.0 / scale } else { 0.0 }
+        // Store 8-byte f64 scale at word blk*5 (byte offset blk*40)
+        ptr_setf64(pd, blk * 5u64, ld64, scale)
+        let qbyte_base: u64 = blk * 40u64 + 8u64
+        j = 0u64
+        while j < 32u64 {
+          let q: i64 = clamp_i64(round_i64(ptr_getf64(ps, sbase + j, ls) * inv_scale), -127i64, 127i64)
+          let qb: i64 = q & 255i64
+          ptr_set8(pd, qbyte_base + j, nd, qb)
+          j = j + 1u64
+        }
+        blk = blk + 1u64
+      }
+    }
+  }
+  return QuantRes::Ok(i64(n_blocks * 32u64))
+}
+
+export fn aq8_0_dequantize_blocks(src_q8: Handle, dst_f64: Handle, n_blocks: u64) -> QuantRes {
+  if n_blocks == 0u64 { return QuantRes::Err(QERR_INVALID_DIM) }
+  if r6_len(src_q8) < n_blocks * 40u64 || r6_len(dst_f64) < n_blocks * 32u64 * 8u64 {
+    return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+  }
+  tether src_q8 as pq, nq {
+    tether dst_f64 as pd, nd {
+      let lq64: u64 = nq / 8u64
+      let ld: u64 = nd / 8u64
+      let mut blk: u64 = 0u64
+      while blk < n_blocks {
+        let scale: f64 = ptr_getf64(pq, blk * 5u64, lq64)
+        let qbase: u64 = blk * 40u64 + 8u64
+        let dbase: u64 = blk * 32u64
+        let mut j: u64 = 0u64
+        while j < 32u64 {
+          let qi: i64 = u8_to_i8(ptr_get8(pq, qbase + j, nq))
+          ptr_setf64(pd, dbase + j, ld, f64_from_i64(qi) * scale)
+          j = j + 1u64
+        }
+        blk = blk + 1u64
+      }
+    }
+  }
+  return QuantRes::Ok(i64(n_blocks * 32u64))
+}
+
+// Fused AQ8_0 x F32 dot product accelerated with 128-bit v4f32 SIMD (8 SIMD steps / block)
+export fn aq8_0_dot_f32_simd(q8_h: Handle, x_f32_h: Handle, n_blocks: u64) -> f64 {
+  let mut total: f64 = 0.0
+  tether q8_h as pq, nq {
+    let lq64: u64 = nq / 8u64
+    let mut blk: u64 = 0u64
+    while blk < n_blocks {
+      let scale: f64 = ptr_getf64(pq, blk * 5u64, lq64)
+      let qbase: u64 = blk * 40u64 + 8u64
+      let xbase: u64 = blk * 32u64
+      let mut vacc: v4f32 = v4f32_splat(0.0f32)
+      let mut j: u64 = 0u64
+      while j < 32u64 {
+        let q0: f32 = f32(u8_to_i8(ptr_get8(pq, qbase + j, nq)))
+        let q1: f32 = f32(u8_to_i8(ptr_get8(pq, qbase + j + 1u64, nq)))
+        let q2: f32 = f32(u8_to_i8(ptr_get8(pq, qbase + j + 2u64, nq)))
+        let q3: f32 = f32(u8_to_i8(ptr_get8(pq, qbase + j + 3u64, nq)))
+        let vq: v4f32 = v4f32_make(q0, q1, q2, q3)
+        let vx: v4f32 = v4f32_make(
+          r6_getf32(x_f32_h, xbase + j),
+          r6_getf32(x_f32_h, xbase + j + 1u64),
+          r6_getf32(x_f32_h, xbase + j + 2u64),
+          r6_getf32(x_f32_h, xbase + j + 3u64)
+        )
+        vacc = vacc + vq * vx
+        j = j + 4u64
+      }
+      total = total + scale * f64_from_f32(v4f32_hsum(vacc))
+      blk = blk + 1u64
+    }
+  }
+  return total
+}
+
+// ============================================================================
+// Native Stage-6c AQ4_0 (32 weights/block: 8-byte f64 scale + 16 nibble bytes = 24 B)
+// ============================================================================
+
+export fn aq4_0_quantize_blocks(src_f64: Handle, dst_q4: Handle, n_blocks: u64) -> QuantRes {
+  if n_blocks == 0u64 { return QuantRes::Err(QERR_INVALID_DIM) }
+  if r6_len(src_f64) < n_blocks * 32u64 * 8u64 || r6_len(dst_q4) < n_blocks * 24u64 {
+    return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+  }
+  tether src_f64 as ps, ns {
+    tether dst_q4 as pd, nd {
+      let ls: u64 = ns / 8u64
+      let ld64: u64 = nd / 8u64
+      let mut blk: u64 = 0u64
+      while blk < n_blocks {
+        let sbase: u64 = blk * 32u64
+        let mut amax: f64 = 0.0
+        let mut j: u64 = 0u64
+        while j < 32u64 {
+          let a: f64 = abs_f64(ptr_getf64(ps, sbase + j, ls))
+          if a > amax { amax = a }
+          j = j + 1u64
+        }
+        let scale: f64 = if amax > 0.0 { amax / 7.0 } else { 0.0 }
+        let inv_scale: f64 = if scale > 0.0 { 1.0 / scale } else { 0.0 }
+        // Store 8-byte f64 scale at word blk*3 (byte offset blk*24)
+        ptr_setf64(pd, blk * 3u64, ld64, scale)
+        let nbase: u64 = blk * 24u64 + 8u64
+        let mut k: u64 = 0u64
+        while k < 16u64 {
+          let q0: i64 = clamp_i64(round_i64(ptr_getf64(ps, sbase + k * 2u64, ls) * inv_scale), -8i64, 7i64) + 8i64
+          let q1: i64 = clamp_i64(round_i64(ptr_getf64(ps, sbase + k * 2u64 + 1u64, ls) * inv_scale), -8i64, 7i64) + 8i64
+          let packed: i64 = (q0 & 15i64) | ((q1 & 15i64) << 4i64)
+          ptr_set8(pd, nbase + k, nd, packed)
+          k = k + 1u64
+        }
+        blk = blk + 1u64
+      }
+    }
+  }
+  return QuantRes::Ok(i64(n_blocks * 32u64))
+}
+
+export fn aq4_0_dequantize_blocks(src_q4: Handle, dst_f64: Handle, n_blocks: u64) -> QuantRes {
+  if n_blocks == 0u64 { return QuantRes::Err(QERR_INVALID_DIM) }
+  if r6_len(src_q4) < n_blocks * 24u64 || r6_len(dst_f64) < n_blocks * 32u64 * 8u64 {
+    return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+  }
+  tether src_q4 as pq, nq {
+    tether dst_f64 as pd, nd {
+      let lq64: u64 = nq / 8u64
+      let ld: u64 = nd / 8u64
+      let mut blk: u64 = 0u64
+      while blk < n_blocks {
+        let scale: f64 = ptr_getf64(pq, blk * 3u64, lq64)
+        let nbase: u64 = blk * 24u64 + 8u64
+        let dbase: u64 = blk * 32u64
+        let mut k: u64 = 0u64
+        while k < 16u64 {
+          let packed: i64 = ptr_get8(pq, nbase + k, nq)
+          let q0: i64 = (packed & 15i64) - 8i64
+          let q1: i64 = ((packed >> 4i64) & 15i64) - 8i64
+          ptr_setf64(pd, dbase + k * 2u64, ld, f64_from_i64(q0) * scale)
+          ptr_setf64(pd, dbase + k * 2u64 + 1u64, ld, f64_from_i64(q1) * scale)
+          k = k + 1u64
+        }
+        blk = blk + 1u64
+      }
+    }
+  }
+  return QuantRes::Ok(i64(n_blocks * 32u64))
+}
+
+// Fused AQ4_0 x F32 dot product accelerated with 128-bit v4f32 SIMD
+export fn aq4_0_dot_f32_simd(q4_h: Handle, x_f32_h: Handle, n_blocks: u64) -> f64 {
+  let mut total: f64 = 0.0
+  tether q4_h as pq, nq {
+    let lq64: u64 = nq / 8u64
+    let mut blk: u64 = 0u64
+    while blk < n_blocks {
+      let scale: f64 = ptr_getf64(pq, blk * 3u64, lq64)
+      let nbase: u64 = blk * 24u64 + 8u64
+      let xbase: u64 = blk * 32u64
+      let mut vacc: v4f32 = v4f32_splat(0.0f32)
+      let mut k: u64 = 0u64
+      while k < 16u64 {
+        let p0: i64 = ptr_get8(pq, nbase + k, nq)
+        let p1: i64 = ptr_get8(pq, nbase + k + 1u64, nq)
+        let vq: v4f32 = v4f32_make(
+          f32((p0 & 15i64) - 8i64),
+          f32(((p0 >> 4i64) & 15i64) - 8i64),
+          f32((p1 & 15i64) - 8i64),
+          f32(((p1 >> 4i64) & 15i64) - 8i64)
+        )
+        let j: u64 = k * 2u64
+        let vx: v4f32 = v4f32_make(
+          r6_getf32(x_f32_h, xbase + j),
+          r6_getf32(x_f32_h, xbase + j + 1u64),
+          r6_getf32(x_f32_h, xbase + j + 2u64),
+          r6_getf32(x_f32_h, xbase + j + 3u64)
+        )
+        vacc = vacc + vq * vx
+        k = k + 2u64
+      }
+      total = total + scale * f64_from_f32(v4f32_hsum(vacc))
+      blk = blk + 1u64
+    }
+  }
+  return total
+}
+
+// ============================================================================
+// Orthonormal 32-point Fast Walsh-Hadamard Transform (Trellis-2 incoherence)
+// Satisfies H * H = I (exact involution up to IEEE-754 rounding)
+// ============================================================================
+
+export fn fwht32_inplace(x_h: Handle, elem_off: u64) -> QuantRes {
+  if r6_len(x_h) < (elem_off + 32u64) * 8u64 {
+    return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+  }
+  let inv_sqrt32: f64 = 1.0 / sqrt(32.0)
+  tether x_h as px, nx {
+    let lx: u64 = nx / 8u64
+    let mut step: u64 = 1u64
+    while step < 32u64 {
+      let stride: u64 = step * 2u64
+      let mut i: u64 = 0u64
+      while i < 32u64 {
+        let mut j: u64 = 0u64
+        while j < step {
+          let u: f64 = ptr_getf64(px, elem_off + i + j, lx)
+          let v: f64 = ptr_getf64(px, elem_off + i + j + step, lx)
+          ptr_setf64(px, elem_off + i + j, lx, u + v)
+          ptr_setf64(px, elem_off + i + j + step, lx, u - v)
+          j = j + 1u64
+        }
+        i = i + stride
+      }
+      step = stride
+    }
+    let mut k: u64 = 0u64
+    while k < 32u64 {
+      ptr_setf64(px, elem_off + k, lx, ptr_getf64(px, elem_off + k, lx) * inv_sqrt32)
+      k = k + 1u64
+    }
+  }
+  return QuantRes::Ok(32i64)
+}
+
+// ============================================================================
+// LoRA Projection: out += (alpha / rank) * B(A(x)) using v4f32 SIMD
+// A has shape [rank, in_dim], B has shape [out_dim, rank] (all f32 handles)
+// ============================================================================
+
+export fn lora_apply_f32_simd(
+  x_h: Handle,
+  a_h: Handle,
+  b_h: Handle,
+  out_h: Handle,
+  in_dim: u64,
+  out_dim: u64,
+  rank: u64,
+  alpha: f64
+) -> QuantRes {
+  if rank == 0u64 || in_dim == 0u64 || out_dim == 0u64 {
+    return QuantRes::Err(QERR_INVALID_RANK)
+  }
+  if r6_len(x_h) < in_dim * 4u64 || r6_len(out_h) < out_dim * 4u64 ||
+     r6_len(a_h) < rank * in_dim * 4u64 || r6_len(b_h) < out_dim * rank * 4u64 {
+    return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+  }
+  let scale: f64 = if alpha > 0.0 { alpha / f64_from_u64(rank) } else { 1.0 }
+  let mid_h: Handle = r6_alloc(rank * 8u64)
+
+  // Step 1: mid[r] = dot(A[r, :], x[:]) via v4f32 SIMD
+  let mut r: u64 = 0u64
+  while r < rank {
+    let row_off: u64 = r * in_dim
+    let mut acc: v4f32 = v4f32_splat(0.0f32)
+    let mut c: u64 = 0u64
+    while c + 4u64 <= in_dim {
+      let va: v4f32 = v4f32_make(
+        r6_getf32(a_h, row_off + c),
+        r6_getf32(a_h, row_off + c + 1u64),
+        r6_getf32(a_h, row_off + c + 2u64),
+        r6_getf32(a_h, row_off + c + 3u64)
+      )
+      let vx: v4f32 = v4f32_make(
+        r6_getf32(x_h, c),
+        r6_getf32(x_h, c + 1u64),
+        r6_getf32(x_h, c + 2u64),
+        r6_getf32(x_h, c + 3u64)
+      )
+      acc = acc + va * vx
+      c = c + 4u64
+    }
+    let mut s: f64 = f64_from_f32(v4f32_hsum(acc))
+    while c < in_dim {
+      s = s + f64_from_f32(r6_getf32(a_h, row_off + c)) * f64_from_f32(r6_getf32(x_h, c))
+      c = c + 1u64
+    }
+    r6_setf64(mid_h, r, s * scale)
+    r = r + 1u64
+  }
+
+  // Step 2: out[o] += sum_r B[o, r] * mid[r]
+  let mut o: u64 = 0u64
+  while o < out_dim {
+    let b_off: u64 = o * rank
+    let mut delta: f64 = 0.0
+    let mut rr: u64 = 0u64
+    while rr < rank {
+      delta = delta + f64_from_f32(r6_getf32(b_h, b_off + rr)) * r6_getf64(mid_h, rr)
+      rr = rr + 1u64
+    }
+    let cur: f64 = f64_from_f32(r6_getf32(out_h, o))
+    r6_setf32(out_h, o, f32_from_f64(cur + delta))
+    o = o + 1u64
+  }
+
+  r6_free(mid_h)
+  return QuantRes::Ok(i64(out_dim))
+}
+
+// ============================================================================
+// Differential Vector Error Stats (4-field hidden-sret struct across .rmi)
+// ============================================================================
+
+export fn vec_error_stats(ref_h: Handle, approx_h: Handle, n: u64) -> QuantStats {
+  let mut max_abs: f64 = 0.0
+  let mut sum_sq_err: f64 = 0.0
+  let mut dot_ab: f64 = 0.0
+  let mut norm_a: f64 = 0.0
+  let mut norm_b: f64 = 0.0
+
+  tether ref_h as pa, na {
+    tether approx_h as pb, nb {
+      let la: u64 = na / 8u64
+      let lb: u64 = nb / 8u64
+      geis n <= la
+      geis n <= lb
+      let mut i: u64 = 0u64
+      while i < n {
+        let a: f64 = ptr_getf64(pa, i, la)
+        let b: f64 = ptr_getf64(pb, i, lb)
+        let e: f64 = abs_f64(a - b)
+        if e > max_abs { max_abs = e }
+        sum_sq_err = sum_sq_err + e * e
+        dot_ab = dot_ab + a * b
+        norm_a = norm_a + a * a
+        norm_b = norm_b + b * b
+        i = i + 1u64
+      }
+    }
+  }
+
+  let rmse: f64 = if n > 0u64 { sqrt(sum_sq_err / f64_from_u64(n)) } else { 0.0 }
+  let denom: f64 = sqrt(norm_a) * sqrt(norm_b)
+  let cos_sim: f64 = if denom > 0.0 { dot_ab / denom } else { 1.0 }
+  return QuantStats {
+    max_abs: max_abs,
+    rmse: rmse,
+    cosine_sim: cos_sim,
+    count: i64(n),
+  }
+}
+
+// Helper showcasing '?' propagation with automatic LIFO tether unwind on error
+export fn quant_checked_tether_size(fmt: QuantFormat, buf_h: Handle, rows: i64, cols: i64) -> QuantRes {
+  tether buf_h as p, n {
+    let need: i64 = quant_matrix_bytes(fmt, rows, cols)?
+    let _b0: i64 = if n > 0u64 { ptr_get8(p, 0u64, n) } else { 0i64 }
+    if i64(n) < need {
+      return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+    }
+    return QuantRes::Ok(need)
+  }
+  return QuantRes::Err(QERR_BUFFER_TOO_SMALL)
+}

@@ -1,0 +1,435 @@
+// Aether Stage-6c Core Module: 5-Policy MoE Expert Placement & Predictive Markov Scheduler
+// Policies: Static, LRU, LFU, CostAware, Predictive (Markov co-activation prefetch).
+// Invariant: schedulers NEVER alter the router's selected top-k expert IDs.
+// Features: enum/match, lexical service/provide LatencyModel (cross-.rmi), 6-field sret ABI,
+// tether/ptr_get64 zero-copy state arrays, zero Stage-4 runtime calls.
+module aether_schedulers
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+
+export enum SchedPolicy {
+  PolStatic,
+  PolLru,
+  PolLfu,
+  PolCostAware,
+  PolPredictive,
+}
+
+// Exported lexical hardware latency service (injected via 'provide LatencyModel { ... }')
+export service LatencyModel {
+  fn tier_cost_us(tier_code: i64) -> i64
+}
+
+// 6-field hidden-sret metrics struct exported across .rmi
+export struct SchedMetrics {
+  vram_hits: i64,
+  ram_hits: i64,
+  nvme_misses: i64,
+  evictions: i64,
+  prefetches: i64,
+  eff_latency_us: i64,
+}
+
+const TIER_VRAM: i64 = 0
+const TIER_RAM: i64 = 1
+const TIER_NVME: i64 = 2
+
+// Scheduler header layout (16 x 8 bytes = 128 bytes):
+//   [0]=policy_code, [1]=n_experts, [2]=vram_cap, [3]=ram_cap
+//   [4]=tick, [5]=last_expert (-1 if none)
+//   [6]=vram_hits, [7]=ram_hits, [8]=nvme_misses, [9]=evictions, [10]=prefetches
+//   [11]=tiers_h, [12]=last_used_h, [13]=freq_h, [14]=cost_h, [15]=markov_h
+
+const S_POL: u64 = 0u64
+const S_NE: u64 = 1u64
+const S_VC: u64 = 2u64
+const S_RC: u64 = 3u64
+const S_TICK: u64 = 4u64
+const S_LAST: u64 = 5u64
+const S_VH: u64 = 6u64
+const S_RH: u64 = 7u64
+const S_NM: u64 = 8u64
+const S_EV: u64 = 9u64
+const S_PF: u64 = 10u64
+const S_TIERS: u64 = 11u64
+const S_LASTU: u64 = 12u64
+const S_FREQ: u64 = 13u64
+const S_COST: u64 = 14u64
+const S_MARKOV: u64 = 15u64
+
+export fn default_latency_us(tier_code: i64) -> i64 {
+  return match tier_code {
+    0i64 => 5i64,
+    1i64 => 45i64,
+    _ => 320i64,
+  }
+}
+
+export fn fast_pcie5_latency_us(tier_code: i64) -> i64 {
+  return match tier_code {
+    0i64 => 2i64,
+    1i64 => 18i64,
+    _ => 140i64,
+  }
+}
+
+fn policy_to_code(pol: SchedPolicy) -> i64 {
+  return match pol {
+    SchedPolicy::PolStatic => 0i64,
+    SchedPolicy::PolLru => 1i64,
+    SchedPolicy::PolLfu => 2i64,
+    SchedPolicy::PolCostAware => 3i64,
+    SchedPolicy::PolPredictive => 4i64,
+  }
+}
+
+fn code_to_policy(c: i64) -> SchedPolicy {
+  return match c {
+    0i64 => SchedPolicy::PolStatic,
+    1i64 => SchedPolicy::PolLru,
+    2i64 => SchedPolicy::PolLfu,
+    3i64 => SchedPolicy::PolCostAware,
+    _ => SchedPolicy::PolPredictive,
+  }
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  return v
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+  return if a > b { a } else { b }
+}
+
+fn sh_get(s: Handle, idx: u64) -> i64 {
+  let mut v: i64 = 0i64
+  tether s as p, n {
+    v = ptr_get64(p, idx, n / 8u64)
+  }
+  return v
+}
+
+fn sh_set(s: Handle, idx: u64, v: i64) -> i64 {
+  tether s as p, n {
+    ptr_set64(p, idx, n / 8u64, v)
+  }
+  return 0i64
+}
+
+export fn sched_new(policy: SchedPolicy, n_experts: i64, vram_cap: i64, ram_cap: i64) -> Handle {
+  let ne: i64 = clamp_i64(n_experts, 1i64, 64i64)
+  let vc: i64 = clamp_i64(vram_cap, 1i64, ne)
+  let rc: i64 = clamp_i64(ram_cap, 0i64, ne)
+  let s: Handle = r6_alloc(16u64 * 8u64)
+  let ne_u: u64 = u64(ne)
+
+  let tiers_h: Handle = r6_alloc(ne_u * 8u64)
+  let lastu_h: Handle = r6_alloc(ne_u * 8u64)
+  let freq_h: Handle = r6_alloc(ne_u * 8u64)
+  let cost_h: Handle = r6_alloc(ne_u * 8u64)
+  let markov_h: Handle = r6_alloc(ne_u * ne_u * 8u64)
+
+  tether tiers_h as pt, nt {
+    tether cost_h as pc, nc {
+      let lt: u64 = nt / 8u64
+      let lc: u64 = nc / 8u64
+      let mut i: i64 = 0i64
+      while i < ne {
+        let init_t: i64 = if i < vc { TIER_VRAM } else if i < vc + rc { TIER_RAM } else { TIER_NVME }
+        ptr_set64(pt, u64(i), lt, init_t)
+        ptr_set64(pc, u64(i), lc, 10i64 + (i % 5i64) * 3i64)
+        i = i + 1i64
+      }
+    }
+  }
+
+  tether s as p, n {
+    let l: u64 = n / 8u64
+    ptr_set64(p, S_POL, l, policy_to_code(policy))
+    ptr_set64(p, S_NE, l, ne)
+    ptr_set64(p, S_VC, l, vc)
+    ptr_set64(p, S_RC, l, rc)
+    ptr_set64(p, S_TICK, l, 1i64)
+    ptr_set64(p, S_LAST, l, -1i64)
+    ptr_set64(p, S_VH, l, 0i64)
+    ptr_set64(p, S_RH, l, 0i64)
+    ptr_set64(p, S_NM, l, 0i64)
+    ptr_set64(p, S_EV, l, 0i64)
+    ptr_set64(p, S_PF, l, 0i64)
+    ptr_set64(p, S_TIERS, l, i64(u64(tiers_h)))
+    ptr_set64(p, S_LASTU, l, i64(u64(lastu_h)))
+    ptr_set64(p, S_FREQ, l, i64(u64(freq_h)))
+    ptr_set64(p, S_COST, l, i64(u64(cost_h)))
+    ptr_set64(p, S_MARKOV, l, i64(u64(markov_h)))
+  }
+  return s
+}
+
+export fn sched_free(s: Handle) -> i64 {
+  r6_free(Handle(u64(sh_get(s, S_TIERS))))
+  r6_free(Handle(u64(sh_get(s, S_LASTU))))
+  r6_free(Handle(u64(sh_get(s, S_FREQ))))
+  r6_free(Handle(u64(sh_get(s, S_COST))))
+  r6_free(Handle(u64(sh_get(s, S_MARKOV))))
+  r6_free(s)
+  return 0i64
+}
+
+fn sched_count_tier(s: Handle, tier: i64) -> i64 {
+  let ne: u64 = u64(sh_get(s, S_NE))
+  let tiers_h: Handle = Handle(u64(sh_get(s, S_TIERS)))
+  let mut cnt: i64 = 0i64
+  tether tiers_h as pt, nt {
+    let lt: u64 = nt / 8u64
+    let mut i: u64 = 0u64
+    while i < ne {
+      if ptr_get64(pt, i, lt) == tier { cnt = cnt + 1i64 }
+      i = i + 1u64
+    }
+  }
+  return cnt
+}
+
+fn sched_score_victim(pol: SchedPolicy, tick: i64, lu: i64, fr: i64, cs: i64) -> i64 {
+  let age: i64 = max_i64(1i64, tick - lu)
+  return match pol {
+    SchedPolicy::PolStatic => lu,
+    SchedPolicy::PolLru => lu,
+    SchedPolicy::PolLfu => fr,
+    SchedPolicy::PolCostAware => (fr * cs * 64i64) / age,
+    SchedPolicy::PolPredictive => (fr * 64i64) / age + lu,
+  }
+}
+
+fn sched_pick_victim(s: Handle, tier: i64, exclude_e: i64) -> i64 {
+  let pol: SchedPolicy = code_to_policy(sh_get(s, S_POL))
+  let ne: i64 = sh_get(s, S_NE)
+  let tick: i64 = sh_get(s, S_TICK)
+  let tiers_h: Handle = Handle(u64(sh_get(s, S_TIERS)))
+  let lastu_h: Handle = Handle(u64(sh_get(s, S_LASTU)))
+  let freq_h: Handle = Handle(u64(sh_get(s, S_FREQ)))
+  let cost_h: Handle = Handle(u64(sh_get(s, S_COST)))
+
+  let mut best: i64 = -1i64
+  let mut best_score: i64 = 9223372036854775807i64
+  let mut best_lu: i64 = 9223372036854775807i64
+
+  tether tiers_h as pt, nt {
+    tether lastu_h as plu, nlu {
+      tether freq_h as pfr, nfr {
+        tether cost_h as pcs, ncs {
+          let lt: u64 = nt / 8u64
+          let llu: u64 = nlu / 8u64
+          let lfr: u64 = nfr / 8u64
+          let lcs: u64 = ncs / 8u64
+          let mut i: i64 = 0i64
+          while i < ne {
+            let iu: u64 = u64(i)
+            if ptr_get64(pt, iu, lt) == tier && i != exclude_e {
+              let lu: i64 = ptr_get64(plu, iu, llu)
+              let fr: i64 = ptr_get64(pfr, iu, lfr)
+              let cs: i64 = ptr_get64(pcs, iu, lcs)
+              let score: i64 = sched_score_victim(pol, tick, lu, fr, cs)
+              if best < 0i64 || score < best_score || (score == best_score && lu < best_lu) {
+                best = i
+                best_score = score
+                best_lu = lu
+              }
+            }
+            i = i + 1i64
+          }
+        }
+      }
+    }
+  }
+  return best
+}
+
+fn sched_promote_to_vram(s: Handle, e: i64, is_prefetch: i64) -> i64 {
+  let tiers_h: Handle = Handle(u64(sh_get(s, S_TIERS)))
+  let mut cur: i64 = TIER_NVME
+  tether tiers_h as pt, nt {
+    cur = ptr_get64(pt, u64(e), nt / 8u64)
+  }
+  if cur == TIER_VRAM { return 0i64 }
+  let vc: i64 = sh_get(s, S_VC)
+  let rc: i64 = sh_get(s, S_RC)
+
+  if sched_count_tier(s, TIER_VRAM) >= vc {
+    let vic: i64 = sched_pick_victim(s, TIER_VRAM, e)
+    if vic < 0i64 { return 0i64 }
+    if rc > 0i64 {
+      if sched_count_tier(s, TIER_RAM) >= rc {
+        let rvic: i64 = sched_pick_victim(s, TIER_RAM, vic)
+        if rvic >= 0i64 {
+          tether tiers_h as pt, nt {
+            ptr_set64(pt, u64(rvic), nt / 8u64, TIER_NVME)
+          }
+          sh_set(s, S_EV, sh_get(s, S_EV) + 1i64)
+        }
+      }
+      tether tiers_h as pt, nt {
+        ptr_set64(pt, u64(vic), nt / 8u64, TIER_RAM)
+      }
+    } else {
+      tether tiers_h as pt, nt {
+        ptr_set64(pt, u64(vic), nt / 8u64, TIER_NVME)
+      }
+    }
+    sh_set(s, S_EV, sh_get(s, S_EV) + 1i64)
+  }
+
+  tether tiers_h as pt, nt {
+    ptr_set64(pt, u64(e), nt / 8u64, TIER_VRAM)
+  }
+  if is_prefetch != 0i64 {
+    sh_set(s, S_PF, sh_get(s, S_PF) + 1i64)
+  }
+  return 1i64
+}
+
+// Access an expert id (read-only w.r.t. router top-k decision). Always returns expert_id unchanged!
+export fn sched_access(s: Handle, expert_id: i64) -> i64 {
+  let ne: i64 = sh_get(s, S_NE)
+  if expert_id < 0i64 || expert_id >= ne { return expert_id }
+  let tick: i64 = sh_get(s, S_TICK) + 1i64
+  sh_set(s, S_TICK, tick)
+
+  let pol_code: i64 = sh_get(s, S_POL)
+  let tiers_h: Handle = Handle(u64(sh_get(s, S_TIERS)))
+  let lastu_h: Handle = Handle(u64(sh_get(s, S_LASTU)))
+  let freq_h: Handle = Handle(u64(sh_get(s, S_FREQ)))
+  let markov_h: Handle = Handle(u64(sh_get(s, S_MARKOV)))
+
+  let prev_e: i64 = sh_get(s, S_LAST)
+  if prev_e >= 0i64 && prev_e < ne {
+    let idx: u64 = u64(prev_e * ne + expert_id)
+    tether markov_h as pm, nm {
+      let lm: u64 = nm / 8u64
+      ptr_set64(pm, idx, lm, ptr_get64(pm, idx, lm) + 1i64)
+    }
+  }
+
+  let eu: u64 = u64(expert_id)
+  let mut cur_tier: i64 = TIER_NVME
+  tether tiers_h as pt, nt {
+    cur_tier = ptr_get64(pt, eu, nt / 8u64)
+  }
+  if cur_tier == TIER_VRAM {
+    sh_set(s, S_VH, sh_get(s, S_VH) + 1i64)
+  } else if cur_tier == TIER_RAM {
+    sh_set(s, S_RH, sh_get(s, S_RH) + 1i64)
+  } else {
+    sh_set(s, S_NM, sh_get(s, S_NM) + 1i64)
+  }
+
+  tether lastu_h as plu, nlu {
+    ptr_set64(plu, eu, nlu / 8u64, tick)
+  }
+  tether freq_h as pfr, nfr {
+    let lfr: u64 = nfr / 8u64
+    ptr_set64(pfr, eu, lfr, ptr_get64(pfr, eu, lfr) + 1i64)
+  }
+  sh_set(s, S_LAST, expert_id)
+
+  if pol_code != 0i64 && cur_tier != TIER_VRAM {
+    sched_promote_to_vram(s, expert_id, 0i64)
+  }
+
+  // Predictive Markov co-activation prefetch (never alters top-k routing)
+  if pol_code == 4i64 {
+    let mut best_next: i64 = -1i64
+    let mut best_cnt: i64 = 1i64
+    tether markov_h as pm, nm {
+      let lm: u64 = nm / 8u64
+      let row_off: i64 = expert_id * ne
+      let mut j: i64 = 0i64
+      while j < ne {
+        if j != expert_id {
+          let cnt: i64 = ptr_get64(pm, u64(row_off + j), lm)
+          if cnt > best_cnt {
+            best_cnt = cnt
+            best_next = j
+          }
+        }
+        j = j + 1i64
+      }
+    }
+    if best_next >= 0i64 {
+      let mut next_tier: i64 = TIER_NVME
+      tether tiers_h as pt, nt {
+        next_tier = ptr_get64(pt, u64(best_next), nt / 8u64)
+      }
+      if next_tier != TIER_VRAM {
+        sched_promote_to_vram(s, best_next, 1i64)
+      }
+    }
+  }
+  return expert_id
+}
+
+// Compute scheduler metrics using the lexically active LatencyModel service!
+export fn sched_metrics(s: Handle) -> SchedMetrics {
+  let vh: i64 = sh_get(s, S_VH)
+  let rh: i64 = sh_get(s, S_RH)
+  let nm: i64 = sh_get(s, S_NM)
+  let ev: i64 = sh_get(s, S_EV)
+  let pf: i64 = sh_get(s, S_PF)
+  let lat: i64 = vh * LatencyModel::tier_cost_us(TIER_VRAM)
+               + rh * LatencyModel::tier_cost_us(TIER_RAM)
+               + nm * LatencyModel::tier_cost_us(TIER_NVME)
+  return SchedMetrics {
+    vram_hits: vh,
+    ram_hits: rh,
+    nvme_misses: nm,
+    evictions: ev,
+    prefetches: pf,
+    eff_latency_us: lat,
+  }
+}
+
+// Run Aether's deterministic 272-access 3-phase shifted MoE co-activation trace
+// (16 experts, 4 VRAM slots, 6 RAM slots) under the caller's active LatencyModel service.
+export fn eval_scheduler_trace(policy: SchedPolicy) -> SchedMetrics {
+  let n_exp: i64 = 16i64
+  let s: Handle = sched_new(policy, n_exp, 4i64, 6i64)
+
+  // Phase 1: repeating Markov chain (2->7->11->14) x 24 = 96 accesses
+  let mut r: i64 = 0i64
+  while r < 24i64 {
+    geis sched_access(s, 2i64) == 2i64
+    geis sched_access(s, 7i64) == 7i64
+    geis sched_access(s, 11i64) == 11i64
+    geis sched_access(s, 14i64) == 14i64
+    r = r + 1i64
+  }
+
+  // Phase 2: shifted working set (5->9->12->15) x 24 = 96 accesses
+  r = 0i64
+  while r < 24i64 {
+    geis sched_access(s, 5i64) == 5i64
+    geis sched_access(s, 9i64) == 9i64
+    geis sched_access(s, 12i64) == 12i64
+    geis sched_access(s, 15i64) == 15i64
+    r = r + 1i64
+  }
+
+  // Phase 3: interleaved chains + cold spike x 16 = 80 accesses (total 272)
+  r = 0i64
+  while r < 16i64 {
+    geis sched_access(s, 2i64) == 2i64
+    geis sched_access(s, 7i64) == 7i64
+    geis sched_access(s, 5i64) == 5i64
+    geis sched_access(s, 9i64) == 9i64
+    let cold: i64 = (r * 3i64) % n_exp
+    geis sched_access(s, cold) == cold
+    r = r + 1i64
+  }
+
+  let m: SchedMetrics = sched_metrics(s)
+  sched_free(s)
+  return m
+}
